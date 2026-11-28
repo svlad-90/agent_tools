@@ -1,6 +1,43 @@
 from __future__ import annotations
 
+import json
+import multiprocessing
+from pathlib import Path
+import threading
+
+import pytest
+
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
+from agent_tools.agent_workspace.components.task_actions.api import mutate_task_actions
+from agent_tools.agent_workspace.components.task_actions.api import TaskActionsMutation
+from agent_tools.agent_workspace.components.task_actions.src.actions import save_task_actions_data
+from agent_tools.agent_workspace.components.task_catalog.api import TaskSummary
+
+
+def _hold_task_action_mutation(
+    task_path: Path,
+    entered: object,
+    release: object,
+) -> None:
+    task = TaskSummary(
+        name=task_path.name,
+        path=task_path,
+        has_description=True,
+        has_context=False,
+        description_tokens=0,
+        context_tokens=0,
+        context_over_budget=False,
+    )
+
+    def add_child(data: dict[str, object], _config: object) -> TaskActionsMutation:
+        actions = data["actions"]
+        assert isinstance(actions, list)
+        actions.append({"id": "child", "label": "Child", "command": "true"})
+        entered.set()
+        assert release.wait(timeout=10)
+        return TaskActionsMutation(True)
+
+    mutate_task_actions(task, add_child)
 
 
 def test_gtk_task_action_shell_command_runs_in_action_cwd(tmp_path: Path) -> None:
@@ -638,8 +675,14 @@ def test_gtk_task_actions_mutator_handles_save_reload_noop_and_errors(
     gui._require_task = lambda show_dialog=True: gui.selected_task  # type: ignore[method-assign]
     gui._load_task_action_buttons = lambda: reloads.append("reload")  # type: ignore[method-assign]
     gui._update_actions_message = lambda: reloads.append("error")  # type: ignore[method-assign]
-    monkeypatch.setattr(gtk_ui_module, "load_task_actions_data", lambda _task: ({"actions": []}, []))
-    monkeypatch.setattr(gtk_ui_module, "save_task_actions_data", lambda _task, data: saved.append(dict(data)))
+    def mutate(_task, mutator):
+        data: dict[str, object] = {"actions": []}
+        result = mutator(data, None)
+        if result.changed:
+            saved.append(dict(data))
+        return result
+
+    monkeypatch.setattr(gtk_ui_module, "mutate_task_actions", mutate)
 
     assert gui._mutate_task_actions_data(lambda data: data.setdefault("changed", True) is True)
     assert saved == [{"actions": [], "changed": True}]
@@ -651,10 +694,80 @@ def test_gtk_task_actions_mutator_handles_save_reload_noop_and_errors(
     assert not gui._mutate_task_actions_data(lambda _data: False, reload_on_no_change=True)
     assert reloads == ["reload"]
 
-    monkeypatch.setattr(gtk_ui_module, "load_task_actions_data", lambda _task: ({}, ["broken"]))
+    monkeypatch.setattr(
+        gtk_ui_module,
+        "mutate_task_actions",
+        lambda _task, _mutator: TaskActionsMutation(False, ("broken",)),
+    )
     assert not gui._mutate_task_actions_data(lambda _data: True)
     assert gui.task_action_errors == ["broken"]
     assert reloads == ["reload", "error"]
+
+
+def test_task_action_mutations_serialize_across_processes(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    task_path.mkdir(parents=True)
+    actions_path = task_path / "TASK_ACTIONS.json"
+    actions_path.write_text('{"actions": []}\n', encoding="utf-8")
+    task = discover_tasks_with_context(task_path, tmp_path)
+    process_context = multiprocessing.get_context("spawn")
+    child_entered = process_context.Event()
+    release_child = process_context.Event()
+    parent_attempting = threading.Event()
+    parent_results: list[TaskActionsMutation] = []
+
+    def add_parent(data: dict[str, object], _config: object) -> TaskActionsMutation:
+        actions = data["actions"]
+        assert isinstance(actions, list)
+        actions.append({"id": "parent", "label": "Parent", "command": "true"})
+        return TaskActionsMutation(True)
+
+    def run_parent() -> None:
+        parent_attempting.set()
+        parent_results.append(mutate_task_actions(task, add_parent))
+
+    child = process_context.Process(
+        target=_hold_task_action_mutation,
+        args=(task_path, child_entered, release_child),
+    )
+    parent = threading.Thread(target=run_parent)
+    child.start()
+    assert child_entered.wait(timeout=5)
+    parent.start()
+    assert parent_attempting.wait(timeout=5)
+    assert parent.is_alive()
+    release_child.set()
+    child.join(timeout=10)
+    parent.join(timeout=10)
+
+    assert child.exitcode == 0
+    assert not parent.is_alive()
+    assert parent_results == [TaskActionsMutation(True)]
+    saved = json.loads(actions_path.read_text(encoding="utf-8"))
+    assert [action["id"] for action in saved["actions"]] == ["child", "parent"]
+
+
+def test_save_task_actions_data_keeps_original_when_replace_fails(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    task_path.mkdir(parents=True)
+    actions_path = task_path / "TASK_ACTIONS.json"
+    actions_path.write_text('{"actions": [{"id": "original"}]}\n', encoding="utf-8")
+    task = discover_tasks_with_context(task_path, tmp_path)
+
+    def fail_replace(_path: Path, _target: Path) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        save_task_actions_data(task, {"actions": []})
+
+    assert json.loads(actions_path.read_text(encoding="utf-8"))["actions"] == [
+        {"id": "original"}
+    ]
+    assert list(task_path.glob(".TASK_ACTIONS.json.*.tmp")) == []
 
 
 def test_gtk_task_action_drag_reorder_sequence_moves_one_slot_at_a_time() -> None:

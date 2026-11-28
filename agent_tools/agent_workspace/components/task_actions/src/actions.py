@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from typing import Any
+import uuid
 
 from ...task_catalog.api import TaskSummary
 
@@ -265,7 +267,17 @@ def load_task_actions_data(task: TaskSummary) -> tuple[dict[str, Any], list[str]
 def save_task_actions_data(task: TaskSummary, data: dict[str, Any]) -> None:
     path = task.path / TASK_ACTIONS_FILE
     text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    path.write_text(text, encoding="utf-8")
+    temporary_path: Path | None = None
+    try:
+        temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        with temporary_path.open("x", encoding="utf-8") as temporary:
+            temporary.write(text)
+        if path.exists():
+            temporary_path.chmod(stat.S_IMODE(path.stat().st_mode))
+        temporary_path.replace(path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
 
 
 def run_task_action(action: TaskAction) -> str:

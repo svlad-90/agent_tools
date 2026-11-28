@@ -13,7 +13,6 @@ from ..src.actions import load_task_actions
 from ..src.actions import load_task_actions_config
 from ..src.actions import load_task_actions_data
 from ..src.actions import run_task_action
-from ..src.actions import save_task_actions_data
 from ..src.actions import task_action_log_basename
 from ..src.actions import workspace_standard_task_actions
 from ..src.files import task_action_code_path
@@ -48,6 +47,8 @@ from ..src.model import shortcut_id_from_label
 from ..src.model import task_action_drag_selection_id
 from ..src.model import task_reorder_order_for_drag_edges
 from ..src.model import upsert_parameter_set_value
+from ..src.mutations import mutate_task_actions
+from ..src.mutations import TaskActionsMutation
 from ..src.state import bindings_for_action_run
 from ..src.state import parameter_button_label
 from ..src.state import parameter_values
@@ -59,6 +60,7 @@ __all__ = [
     "TaskActionMenuState",
     "TaskActionParameter",
     "TaskActionsConfig",
+    "TaskActionsMutation",
     "TaskParameterMenuState",
     "TaskShortcutMenuState",
     "PAF_HIDE_TASK_ENV_VAR",
@@ -80,6 +82,7 @@ __all__ = [
     "move_json_list_entry",
     "move_json_list_entry_before",
     "move_json_mapping_entry",
+    "mutate_task_actions",
     "parameter_button_label",
     "parameter_dialog_field_names",
     "parameter_field_type",
@@ -91,7 +94,6 @@ __all__ = [
     "reorder_json_mapping_by_ids",
     "reorder_task_action_data",
     "run_task_action",
-    "save_task_actions_data",
     "selected_parameter_value",
     "set_task_action_drag_selection",
     "shortcut_id_from_label",

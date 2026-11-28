@@ -112,7 +112,8 @@ from ...task_actions.api import bind_task_action_parameters
 from ...task_actions.api import load_task_actions
 from ...task_actions.api import load_task_actions_config
 from ...task_actions.api import load_task_actions_data
-from ...task_actions.api import save_task_actions_data
+from ...task_actions.api import mutate_task_actions
+from ...task_actions.api import TaskActionsMutation
 from ...agent_status.api import agent_output_reports_missing_session
 from ...agent_status.api import agent_status_tooltip_text
 from ...agent_status.api import AGENT_PROMPT_MARKER
@@ -4497,16 +4498,23 @@ class WorkspaceGtkGui:
         task = self._require_task(show_dialog=False)
         if task is None:
             return False
-        data, errors = load_task_actions_data(task)
-        if errors:
-            self.task_action_errors = errors
+        def apply(data: dict[str, object], _config: TaskActionsConfig) -> TaskActionsMutation:
+            return TaskActionsMutation(mutator(data))
+
+        try:
+            result = mutate_task_actions(task, apply)
+        except OSError as error:
+            self.task_action_errors = [f"{TASK_ACTIONS_FILE}: {error}"]
             self._update_actions_message()
             return False
-        if not mutator(data):
+        if result.errors:
+            self.task_action_errors = list(result.errors)
+            self._update_actions_message()
+            return False
+        if not result.changed:
             if reload_actions and reload_on_no_change:
                 self._load_task_action_buttons()
             return False
-        save_task_actions_data(task, data)
         if reload_actions:
             self._load_task_action_buttons()
         return True
@@ -4592,9 +4600,16 @@ class WorkspaceGtkGui:
                     text = getter()
                     if text:
                         value[field_name] = text
-                if _upsert_parameter_set_value(data, parameter.set_name, value_id, new_id, value) is not None:
-                    save_task_actions_data(task, data)
-                    self._load_task_action_buttons()
+                self._mutate_task_actions_data(
+                    lambda current: _upsert_parameter_set_value(
+                        current,
+                        parameter.set_name,
+                        value_id,
+                        new_id,
+                        value,
+                    )
+                    is not None
+                )
         dialog.destroy()
 
     def _parameter_field_editor(

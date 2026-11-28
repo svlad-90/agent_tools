@@ -13,8 +13,8 @@ from agent_tools.agent_workspace.components.task_actions.api import PAF_HIDE_TAS
 from agent_tools.agent_workspace.components.task_actions.api import TaskAction
 from agent_tools.agent_workspace.components.task_actions.api import bind_task_action_parameters
 from agent_tools.agent_workspace.components.task_actions.api import load_task_actions_config
-from agent_tools.agent_workspace.components.task_actions.api import load_task_actions_data
-from agent_tools.agent_workspace.components.task_actions.api import save_task_actions_data
+from agent_tools.agent_workspace.components.task_actions.api import mutate_task_actions
+from agent_tools.agent_workspace.components.task_actions.api import TaskActionsMutation
 from agent_tools.agent_workspace.components.task_catalog.api import TaskSummary
 
 
@@ -151,24 +151,19 @@ def add_action(
     parameters: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     task = _task_summary(task_dir)
-    data, errors = load_task_actions_data(task)
-    if errors:
-        raise ValueError("; ".join(errors))
-    actions = _actions_data(data)
-    if _find_action(actions, action_id) is not None:
-        raise ValueError(f"task action already exists: {action_id}")
-    entry: dict[str, object] = {
-        "id": action_id,
-        "label": label,
-        "command": command,
-        "cwd": cwd,
-    }
-    if env:
-        entry["env"] = dict(env)
-    if parameters:
-        entry["parameters"] = list(parameters)
-    actions.append(entry)
-    save_task_actions_data(task, data)
+    def add(data: dict[str, object], _config: object) -> TaskActionsMutation:
+        actions = _actions_data(data)
+        if _find_action(actions, action_id) is not None:
+            return TaskActionsMutation(False, (f"task action already exists: {action_id}",))
+        entry: dict[str, object] = {"id": action_id, "label": label, "command": command, "cwd": cwd}
+        if env:
+            entry["env"] = dict(env)
+        if parameters:
+            entry["parameters"] = list(parameters)
+        actions.append(entry)
+        return TaskActionsMutation(True)
+
+    _raise_mutation_errors(mutate_task_actions(task, add))
     return show_action(task_dir, action_id)
 
 
@@ -183,46 +178,47 @@ def update_action(
     parameters: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     task = _task_summary(task_dir)
-    data, errors = load_task_actions_data(task)
-    if errors:
-        raise ValueError("; ".join(errors))
-    action = _find_action(_actions_data(data), action_id)
-    if action is None:
-        raise ValueError(f"task action not found: {action_id}")
-    if label is not None:
-        action["label"] = label
-    if command is not None:
-        action["command"] = command
-    if cwd is not None:
-        action["cwd"] = cwd
-    if env is not None:
-        action["env"] = dict(env)
-    if parameters is not None:
-        action["parameters"] = list(parameters)
-    save_task_actions_data(task, data)
+    def update(data: dict[str, object], _config: object) -> TaskActionsMutation:
+        action = _find_action(_actions_data(data), action_id)
+        if action is None:
+            return TaskActionsMutation(False, (f"task action not found: {action_id}",))
+        if label is not None:
+            action["label"] = label
+        if command is not None:
+            action["command"] = command
+        if cwd is not None:
+            action["cwd"] = cwd
+        if env is not None:
+            action["env"] = dict(env)
+        if parameters is not None:
+            action["parameters"] = list(parameters)
+        return TaskActionsMutation(True)
+
+    _raise_mutation_errors(mutate_task_actions(task, update))
     return show_action(task_dir, action_id)
 
 
 def delete_action(task_dir: Path, action_id: str) -> dict[str, object]:
     task = _task_summary(task_dir)
-    data, errors = load_task_actions_data(task)
-    if errors:
-        raise ValueError("; ".join(errors))
-    actions = _actions_data(data)
-    before = len(actions)
-    data["actions"] = [
-        entry for entry in actions if not (isinstance(entry, dict) and entry.get("id") == action_id)
-    ]
-    removed_actions = before - len(data["actions"])
-    removed_shortcuts = _delete_shortcuts_for_action(data, action_id)
-    if not removed_actions and not removed_shortcuts:
-        raise ValueError(f"task action not found: {action_id}")
-    save_task_actions_data(task, data)
+    deleted = {"actions": 0, "shortcuts": 0}
+
+    def delete(data: dict[str, object], _config: object) -> TaskActionsMutation:
+        actions = _actions_data(data)
+        before = len(actions)
+        data["actions"] = [
+            entry for entry in actions if not (isinstance(entry, dict) and entry.get("id") == action_id)
+        ]
+        deleted["actions"] = before - len(data["actions"])
+        deleted["shortcuts"] = _delete_shortcuts_for_action(data, action_id)
+        if not deleted["actions"] and not deleted["shortcuts"]:
+            return TaskActionsMutation(False, (f"task action not found: {action_id}",))
+        return TaskActionsMutation(True)
+
+    _raise_mutation_errors(mutate_task_actions(task, delete))
     payload = list_actions(task_dir)
     payload["deleted"] = {
         "id": action_id,
-        "actions": removed_actions,
-        "shortcuts": removed_shortcuts,
+        **deleted,
     }
     return payload
 
@@ -320,6 +316,11 @@ def _actions_data(data: dict[str, object]) -> list[object]:
     if not isinstance(actions, list):
         raise ValueError("TASK_ACTIONS.json: actions must be a list")
     return actions
+
+
+def _raise_mutation_errors(result: TaskActionsMutation) -> None:
+    if result.errors:
+        raise ValueError("; ".join(result.errors))
 
 
 def _delete_shortcuts_for_action(data: dict[str, object], action_id: str) -> int:
