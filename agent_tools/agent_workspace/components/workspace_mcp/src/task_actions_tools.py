@@ -42,6 +42,16 @@ def task_actions_tools() -> list[McpTool]:
             handler=_task_actions_delete,
         ),
         McpTool(
+            name="task_actions_reorder",
+            title="Task Actions Reorder",
+            description=(
+                "Use instead of manually rearranging TASK_ACTIONS.json. Reorders "
+                "task-local GUI action buttons while preserving every action definition."
+            ),
+            input_schema=_reorder_input_schema(),
+            handler=_task_actions_reorder,
+        ),
+        McpTool(
             name="task_actions_update",
             title="Task Actions Update",
             description=(
@@ -99,6 +109,16 @@ def _task_actions_delete(context: ToolContext, arguments: JsonObject) -> ToolRes
     payload = task_actions.delete_action(task_dir, string_arg(arguments, "action"))
     return ToolResult(
         text=_delete_text(payload),
+        structured_content=payload,
+        is_error=bool(payload["errors"]),
+    )
+
+
+def _task_actions_reorder(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    task_dir = _task_dir(context, string_arg(arguments, "task"))
+    payload = task_actions.reorder_actions(task_dir, _string_list(arguments, "actions"))
+    return ToolResult(
+        text=_actions_text(payload),
         structured_content=payload,
         is_error=bool(payload["errors"]),
     )
@@ -214,6 +234,13 @@ def _object_list(arguments: JsonObject, name: str) -> list[dict[str, object]] | 
     return [dict(item) for item in value]
 
 
+def _string_list(arguments: JsonObject, name: str) -> list[str]:
+    value = arguments.get(name)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"{name} must be a list of strings")
+    return list(value)
+
+
 def _actions_text(payload: dict[str, object]) -> str:
     lines = [f"task_actions: {payload['task']}"]
     for action in payload["actions"]:
@@ -302,6 +329,21 @@ def _add_input_schema() -> JsonObject:
 def _delete_input_schema() -> JsonObject:
     schema = _show_input_schema()
     schema["description"] = "Delete the base action with this id, or a matching shortcut."
+    return schema
+
+
+def _reorder_input_schema() -> JsonObject:
+    schema = _list_input_schema()
+    schema["properties"]["actions"] = {
+        "type": "array",
+        "items": {"type": "string"},
+        "uniqueItems": True,
+        "description": (
+            "Every task-local action id exactly once, in the desired GUI button order. "
+            "Workspace-injected standard action ids must be omitted."
+        ),
+    }
+    schema["required"] = ["task", "actions"]
     return schema
 
 

@@ -121,6 +121,7 @@ def test_workspace_mcp_lists_agent_search_tools(tmp_path: Path) -> None:
         "task_actions_add",
         "task_actions_delete",
         "task_actions_list",
+        "task_actions_reorder",
         "task_actions_run",
         "task_actions_show",
         "task_actions_update",
@@ -630,6 +631,7 @@ with tempfile.TemporaryDirectory() as workspace_text:
         "task_actions_add",
         "task_actions_delete",
         "task_actions_list",
+        "task_actions_reorder",
         "task_actions_run",
         "task_actions_show",
         "task_actions_update",
@@ -928,6 +930,35 @@ def test_workspace_mcp_task_actions_adds_updates_and_deletes(tmp_path: Path) -> 
         "actions": 1,
         "shortcuts": 0,
     }
+
+
+def test_workspace_mcp_task_actions_reorders_task_local_buttons(tmp_path: Path) -> None:
+    task = tmp_path / "tasks" / "sample"
+    task.mkdir(parents=True)
+    (task / "TASK_ACTIONS.json").write_text(
+        json.dumps(
+            {
+                "actions": [
+                    {"id": "build", "label": "Build", "command": "true"},
+                    {"id": "test", "label": "Test", "command": "true"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    server = build_workspace_mcp_server(tmp_path)
+
+    response = _mcp_call(
+        server,
+        "task_actions_reorder",
+        {"task": "tasks/sample", "actions": ["test", "build"]},
+    )
+
+    assert response["result"]["isError"] is False
+    payload = response["result"]["structuredContent"]
+    assert payload["changed"] is True
+    assert payload["ordered_ids"] == ["test", "build"]
+    assert [action["id"] for action in payload["base_actions"]][-2:] == ["test", "build"]
 
 
 def test_workspace_mcp_task_actions_rejects_non_task_path(tmp_path: Path) -> None:

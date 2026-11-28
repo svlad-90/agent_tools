@@ -14,6 +14,8 @@ from agent_tools.agent_workspace.components.task_actions.api import TaskAction
 from agent_tools.agent_workspace.components.task_actions.api import bind_task_action_parameters
 from agent_tools.agent_workspace.components.task_actions.api import load_task_actions_config
 from agent_tools.agent_workspace.components.task_actions.api import mutate_task_actions
+from agent_tools.agent_workspace.components.task_actions.api import reorder_task_action_data
+from agent_tools.agent_workspace.components.task_actions.api import TaskActionsConfig
 from agent_tools.agent_workspace.components.task_actions.api import TaskActionsMutation
 from agent_tools.agent_workspace.components.task_catalog.api import TaskSummary
 
@@ -67,6 +69,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     delete_parser.add_argument("--action", required=True, help="Action id.")
     delete_parser.add_argument("--json", action="store_true", help="Render JSON.")
     delete_parser.set_defaults(func=_main_delete)
+
+    reorder_parser = subparsers.add_parser("reorder", help="Reorder task-local GUI actions.")
+    reorder_parser.add_argument("--task", required=True, help="Task directory.")
+    reorder_parser.add_argument(
+        "--action",
+        action="append",
+        required=True,
+        help="Action id in the desired order. Pass once for every task-local action.",
+    )
+    reorder_parser.add_argument("--json", action="store_true", help="Render JSON.")
+    reorder_parser.set_defaults(func=_main_reorder)
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
@@ -223,6 +236,40 @@ def delete_action(task_dir: Path, action_id: str) -> dict[str, object]:
     return payload
 
 
+def reorder_actions(task_dir: Path, ordered_ids: list[str]) -> dict[str, object]:
+    task = _task_summary(task_dir)
+
+    def reorder(data: dict[str, object], config: TaskActionsConfig) -> TaskActionsMutation:
+        task_action_ids = [
+            action.action_id for action in config.base_actions if action.source == "task"
+        ]
+        if len(ordered_ids) != len(set(ordered_ids)):
+            return TaskActionsMutation(False, ("action order must not contain duplicate ids",))
+        missing = [action_id for action_id in task_action_ids if action_id not in ordered_ids]
+        unknown = [action_id for action_id in ordered_ids if action_id not in task_action_ids]
+        if missing or unknown:
+            details = []
+            if missing:
+                details.append(f"missing ids: {', '.join(missing)}")
+            if unknown:
+                details.append(f"unknown ids: {', '.join(unknown)}")
+            return TaskActionsMutation(
+                False,
+                (
+                    "action order must contain every task-local action exactly once; "
+                    + "; ".join(details),
+                ),
+            )
+        return TaskActionsMutation(reorder_task_action_data(data, "action", ordered_ids))
+
+    result = mutate_task_actions(task, reorder)
+    _raise_mutation_errors(result)
+    payload = list_actions(task_dir)
+    payload["ordered_ids"] = list(ordered_ids)
+    payload["changed"] = result.changed
+    return payload
+
+
 def _main_list(args: argparse.Namespace) -> int:
     payload = list_actions(Path(args.task))
     _print_payload(payload, json_output=args.json)
@@ -271,6 +318,12 @@ def _main_update(args: argparse.Namespace) -> int:
 
 def _main_delete(args: argparse.Namespace) -> int:
     payload = delete_action(Path(args.task), args.action)
+    _print_payload(payload, json_output=args.json)
+    return 0
+
+
+def _main_reorder(args: argparse.Namespace) -> int:
+    payload = reorder_actions(Path(args.task), list(args.action))
     _print_payload(payload, json_output=args.json)
     return 0
 
