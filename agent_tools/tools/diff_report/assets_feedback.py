@@ -37,6 +37,21 @@ def feedback_script() -> str:
     return { port, data };
   }
 
+  function reviewFeedbackServerMatchesReport(data) {
+    if (!data.capabilities.includes("review_feedback")) {
+      return false;
+    }
+    if (window.location.protocol !== "file:" || typeof data.workspace !== "string") {
+      return true;
+    }
+    let reportPath = decodeURIComponent(window.location.pathname).replace(/\\/g, "/");
+    let workspacePath = data.workspace.replace(/\\/g, "/").replace(/\/$/, "");
+    if (/^\/[A-Za-z]:\//.test(reportPath) && /^[A-Za-z]:\//.test(workspacePath)) {
+      reportPath = reportPath.slice(1);
+    }
+    return reportPath.startsWith(`${workspacePath}/tasks/`);
+  }
+
   function artifactUrl(artifact) {
     return `http://127.0.0.1:${feedbackServer.port}/api/v1/artifact?task=${encodeURIComponent(artifact.task)}&path=${encodeURIComponent(artifact.path)}`;
   }
@@ -1707,19 +1722,35 @@ def feedback_script() -> str:
       const probePorts = feedbackServer
         ? [feedbackServer.port].concat(ports.filter(function (port) { return port !== feedbackServer.port; }))
         : ports;
+      const reviewReport = document.querySelector(
+        "meta[name='agent-workspace-review-feedback-token']"
+      );
+      let generalResult = null;
+      let reviewResult = null;
       for (const port of probePorts) {
         try {
           const result = await handshake(port);
-          feedbackServer = result;
-          showFeedbackStatus(result);
-          updateEditButton();
-          return;
+          generalResult = generalResult || result;
+          if (reviewReport && reviewFeedbackServerMatchesReport(result.data)) {
+            reviewResult = result;
+          }
+          if (generalResult && (!reviewReport || reviewResult)) {
+            break;
+          }
         } catch (_error) {
           continue;
         }
       }
-      feedbackServer = null;
-      hideFeedbackStatus();
+      feedbackServer = generalResult;
+      window.agentWorkspaceDiffFeedbackServer = reviewResult;
+      document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+        detail: reviewResult,
+      }));
+      if (generalResult) {
+        showFeedbackStatus(generalResult);
+      } else {
+        hideFeedbackStatus();
+      }
       updateEditButton();
     } finally {
       feedbackProbeInFlight = false;

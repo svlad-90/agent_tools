@@ -3,9 +3,18 @@ from __future__ import annotations
 import base64
 import json
 import re
+import secrets
 from typing import Any
 
-from .assets import copy_selection_script, diagram_script, feedback_script, html_header, story_script, theme_script
+from .assets import (
+    copy_selection_script,
+    diagram_script,
+    feedback_script,
+    html_header,
+    review_feedback_script,
+    story_script,
+    theme_script,
+)
 from .assets_plantuml_svg import plantuml_preview_svg
 from .diff_source import diff_files, diff_stats
 from .diff_parse import FileDiffMetadata, file_diff_metadata
@@ -42,7 +51,8 @@ def render_html_report(
     metadata_by_file = file_diff_metadata(source.diff_text)
     tree_file_order = _tree_file_order(diff_file_order)
     parts: list[str] = []
-    parts.append(html_header(title))
+    review_feedback_token = secrets.token_urlsafe(32) if enable_drawio_editing else None
+    parts.append(html_header(title, review_feedback_token))
     parts.append(
         f"""
 <main>
@@ -102,6 +112,7 @@ def render_html_report(
     parts.append(theme_script())
     if enable_drawio_editing:
         parts.append(feedback_script())
+        parts.append(review_feedback_script())
     parts.append("</main>\n</body>\n</html>\n")
     return "".join(parts)
 

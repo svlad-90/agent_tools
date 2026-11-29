@@ -7,6 +7,7 @@ from agent_tools.tools.diff_report.assets import (
     diagram_script,
     feedback_script,
     html_header,
+    review_feedback_script,
     story_script,
     theme_script,
 )
@@ -31,6 +32,7 @@ class AssetContractTests(unittest.TestCase):
         self.assertTrue(callable(story_script))
         self.assertTrue(callable(theme_script))
         self.assertTrue(callable(copy_selection_script))
+        self.assertTrue(callable(review_feedback_script))
 
     def test_header_exposes_layout_theme_and_settings_contracts(self) -> None:
         header = html_header("A <report>")
@@ -52,6 +54,39 @@ class AssetContractTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, header)
         self.assertNotIn(">AI</span>", header)
+
+    def test_header_embeds_report_bound_review_feedback_token(self) -> None:
+        header = html_header("Report", 'token<&"')
+
+        self.assertIn(
+            '<meta name="agent-workspace-review-feedback-token" '
+            'content="token&lt;&amp;&quot;">',
+            header,
+        )
+
+    def test_review_feedback_script_exposes_github_style_review_flow(self) -> None:
+        script = review_feedback_script()
+
+        for fragment in (
+            "review-add-button",
+            "Leave feedback for the agent...",
+            "Pending ·",
+            "Send review",
+            "/api/v1/review-feedback",
+            "report_token: tokenMeta.content",
+            "items: Array.from(drafts.values())",
+            "location.htmlFor = textarea.id",
+            "sendInFlight",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, script)
+
+        feedback = feedback_script()
+        self.assertIn("reviewFeedbackServerMatchesReport(result.data)", feedback)
+        self.assertIn('data.capabilities.includes("review_feedback")', feedback)
+        self.assertIn('reportPath.startsWith(`${workspacePath}/tasks/`)', feedback)
+        self.assertIn("generalResult = generalResult || result", feedback)
+        self.assertIn("window.agentWorkspaceDiffFeedbackServer = reviewResult", feedback)
 
     def test_theme_script_marks_windows_for_readability_calibration(self) -> None:
         script = theme_script()

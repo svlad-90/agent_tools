@@ -260,6 +260,28 @@ def stylesheet() -> str:
     .settings-option:hover { border-color: var(--link); color: var(--link); }
     .settings-option.is-active { border-color: var(--link); background: var(--settings-active-bg); color: var(--settings-active-text); box-shadow: inset 3px 0 0 var(--link); }
     .feedback-status { min-height: 34px; padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--link) 34%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--button-hover-bg) 58%, var(--panel)); color: var(--link); font: 800 13px/1.2 var(--font-stack); }
+    .diff .num { position: relative; }
+    .review-add-button { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; transform: translateY(-50%); border: 1px solid var(--link); border-radius: 5px; opacity: 0; pointer-events: none; background: var(--link); color: #fff; cursor: pointer; font: 900 17px/1 var(--font-stack); box-shadow: 0 2px 8px var(--shadow); }
+    .review-feedback-available tr[data-file]:hover .review-add-button:not(:disabled), .review-add-button:focus-visible { opacity: 1; pointer-events: auto; }
+    .review-editor-row > td, .review-draft-row > td { padding: 0; background: var(--panel); }
+    .review-editor, .review-draft-card { margin: 8px 12px 12px 62px; padding: 12px; border: 1px solid var(--link); border-radius: 7px; background: var(--panel); color: var(--text); box-shadow: 0 4px 16px var(--shadow); font-family: var(--font-stack); }
+    .review-editor-location, .review-draft-head { margin-bottom: 8px; font-size: 13px; font-weight: 800; }
+    .review-editor-input { display: block; box-sizing: border-box; width: 100%; min-height: 88px; resize: vertical; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: 14px/1.45 var(--font-stack); }
+    .review-editor-input:focus { border-color: var(--link); outline: 2px solid color-mix(in srgb, var(--link) 22%, transparent); }
+    .review-editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+    .review-primary, .review-secondary, .review-link { border-radius: 6px; cursor: pointer; font: 750 13px/1 var(--font-stack); }
+    .review-primary, .review-secondary { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); }
+    .review-primary { border-color: var(--link); background: var(--link); color: #fff; }
+    .review-secondary { background: var(--button-bg); color: var(--text); }
+    .review-primary:disabled { cursor: default; opacity: .5; }
+    .review-draft-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--link); }
+    .review-draft-text { white-space: pre-wrap; font-size: 14px; line-height: 1.45; }
+    .review-link { margin-left: 10px; padding: 3px; border: 0; background: transparent; color: var(--link); }
+    .review-link-danger { color: var(--danger); }
+    .review-submit-tray { position: fixed; z-index: 1050; right: 24px; bottom: 24px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; min-width: min(430px, calc(100vw - 32px)); padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 12px 36px var(--shadow); font-family: var(--font-stack); }
+    .review-submit-tray[hidden] { display: none; }
+    .review-submit-status { color: var(--muted); font-size: 13px; }
+    .review-submit-status.is-error { color: var(--danger); }
     .settings-scale-controls { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; gap: 8px; align-items: center; }
     .settings-scale-value { display: inline-flex; align-items: center; justify-content: center; min-width: 0; height: 34px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); font: 700 14px/1 var(--code-font-stack); }
     .settings-scale-button { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 34px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--link); cursor: pointer; font: 800 18px/1 var(--code-font-stack); }

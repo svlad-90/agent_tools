@@ -94,6 +94,7 @@ def render_diff(
                     current_file,
                     line_no,
                     target_classes_for_line(target_range, line_no),
+                    old_line=line.old_line,
                 )
             )
             active_delete_target = active_delete_target_after_line(target_range, line_no)
@@ -114,6 +115,8 @@ def render_diff(
                     str(line.old_line),
                     "",
                     line.raw,
+                    current_file,
+                    old_line=line.old_line,
                     extra_classes=delete_target_classes(active_delete_target),
                 )
             )
@@ -129,6 +132,7 @@ def render_diff(
                     current_file,
                     line_no,
                     target_classes_for_line(target_range, line_no),
+                    old_line=line.old_line,
                 )
             )
             active_delete_target = active_delete_target_after_line(target_range, line_no)
@@ -323,13 +327,18 @@ def diff_row(
     file_path: str | None = None,
     new_line: int | None = None,
     extra_classes: tuple[str, ...] = (),
+    *,
+    old_line: int | None = None,
 ) -> str:
     attrs = ""
-    if file_path is not None and new_line is not None:
-        attrs = (
-            f' id="{line_anchor(file_path, new_line)}"'
-            f' data-file="{esc(file_path)}" data-new-line="{new_line}"'
-        )
+    if file_path is not None and (new_line is not None or old_line is not None):
+        attrs = f' data-file="{esc(file_path)}"'
+        if new_line is not None:
+            attrs = f' id="{line_anchor(file_path, new_line)}"' + attrs
+        if old_line is not None:
+            attrs += f' data-old-line="{old_line}"'
+        if new_line is not None:
+            attrs += f' data-new-line="{new_line}"'
     class_name = " ".join((kind, *extra_classes))
     return (
         f'      <tr class="{class_name}" data-diff-kind="{esc(kind)}"{attrs}>'

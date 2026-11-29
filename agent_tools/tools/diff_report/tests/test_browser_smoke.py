@@ -48,6 +48,105 @@ class BrowserHarnessTests(unittest.TestCase):
 
 @unittest.skipUnless(_browser(), "Chrome-compatible browser is not available")
 class BrowserSmokeTests(unittest.TestCase):
+    def test_diff_review_comment_is_composed_and_sent_from_line_gutter(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1 +1 @@",
+                        "-old_value = 1",
+                        "+new_value = 2",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(
+                output_path=output,
+                title="Review feedback browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {capabilities: ["review_feedback"]},
+                  };
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+                    detail: window.agentWorkspaceDiffFeedbackServer,
+                  }));
+                  let submitted = null;
+                  let resolveSubmit = null;
+                  window.fetch = async function (url, options) {
+                    if (!String(url).endsWith("/api/v1/review-feedback")) {
+                      throw new Error("unexpected fetch: " + url);
+                    }
+                    submitted = JSON.parse(options.body);
+                    return new Promise(function (resolve) {
+                      resolveSubmit = function () {
+                        resolve({
+                          ok: true,
+                          status: 200,
+                          json: async function () {
+                            return {status: "delivered", destination: "codex:session-1"};
+                          },
+                        });
+                      };
+                    });
+                  };
+                  const row = document.querySelector("tr[data-file='src/demo.py'][data-new-line='1']");
+                  const add = row && row.querySelector(".review-add-button");
+                  if (!add) {
+                    return {pass: false, reason: "line review button missing"};
+                  }
+                  add.click();
+                  const input = document.querySelector(".review-editor-input");
+                  input.value = "Please keep the old behavior.";
+                  document.querySelector("[data-review-action='save']").click();
+                  const pending = document.querySelector(".review-draft-card");
+                  document.querySelector("[data-review-action='send']").click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const lockedDuringSend = add.disabled
+                    && document.querySelector("[data-review-action='send']").disabled;
+                  add.click();
+                  const editorOpenedDuringSend = Boolean(document.querySelector(".review-editor-row"));
+                  resolveSubmit();
+                  await new Promise(resolve => setTimeout(resolve, 50));
+                  return {
+                    pass: Boolean(submitted),
+                    pendingText: pending && pending.textContent,
+                    file: submitted && submitted.items[0].file,
+                    line: submitted && submitted.items[0].line,
+                    side: submitted && submitted.items[0].side,
+                    text: submitted && submitted.items[0].text,
+                    hasReportToken: Boolean(submitted && submitted.report_token),
+                    lockedDuringSend,
+                    editorOpenedDuringSend,
+                    status: document.querySelector(".review-submit-status").textContent,
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertTrue(result.get("pass"), result)
+        self.assertIn("Please keep the old behavior.", result.get("pendingText", ""))
+        self.assertEqual("src/demo.py", result.get("file"))
+        self.assertEqual(1, result.get("line"))
+        self.assertEqual("new", result.get("side"))
+        self.assertEqual("Please keep the old behavior.", result.get("text"))
+        self.assertTrue(result.get("hasReportToken"), result)
+        self.assertTrue(result.get("lockedDuringSend"), result)
+        self.assertFalse(result.get("editorOpenedDuringSend"), result)
+        self.assertEqual("Review sent to codex:session-1", result.get("status"))
+
     def test_report_json_self_test_runs_in_browser(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

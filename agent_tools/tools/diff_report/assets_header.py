@@ -54,13 +54,19 @@ def _report_logo_svg() -> str:
 </svg>"""
 
 
-def html_header(title: str) -> str:
+def html_header(title: str, review_feedback_token: str | None = None) -> str:
+    review_feedback_meta = ""
+    if review_feedback_token is not None:
+        review_feedback_meta = (
+            '  <meta name="agent-workspace-review-feedback-token" '
+            f'content="{_esc(review_feedback_token)}">\n'
+        )
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{_esc(title)}</title>
+{review_feedback_meta}  <title>{_esc(title)}</title>
   <script>
     (function () {{
       try {{
