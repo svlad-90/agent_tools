@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import urllib.error
 import urllib.request
+import uuid
 from unittest import mock
 
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
 from agent_tools.agent_workspace.components.diff_report_feedback.api import start_diff_report_feedback_server
+from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackDelivery
 
 
 def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) -> None:
@@ -21,8 +24,10 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
             "agent_diagram",
             "agent_diagram_plantuml",
             "agent_diagram_preview",
+            "review_feedback",
         ]
         assert handshake["artifact_roots"] == ["tasks/*/report/drawio"]
+        assert handshake["review_feedback"]["delivery"] == "queue"
 
         url = (
             f"{handle.base_url}/api/v1/artifact"
@@ -42,6 +47,134 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
         ) == "<mxfile />"
         assert urllib.request.urlopen(url, timeout=5).read() == b"<mxfile />"
 
+    finally:
+        handle.stop()
+
+
+def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    try:
+        response = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                "id": str(uuid.uuid4()),
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "items": [
+                    {
+                        "file": "src/service.py",
+                        "line": 42,
+                        "side": "new",
+                        "text": "Handle the empty value here.",
+                        "code": "value = parse(raw)",
+                    }
+                ],
+            },
+            expected_status=202,
+        )
+
+        assert response["status"] == "queued"
+        assert response["task"] == "tasks/sample"
+        assert response["report"] == "report/diff/review.html"
+        queue = tmp_path / response["queue"]
+        with sqlite3.connect(queue) as connection:
+            row = connection.execute(
+                "SELECT items_json, prompt, delivery_status FROM submissions"
+            ).fetchone()
+        assert json.loads(row[0])[0]["file_path"] == "src/service.py"
+        assert "src/service.py:42 (new side)" in row[1]
+        assert row[2] == "queued"
+    finally:
+        handle.stop()
+
+
+def test_diff_report_feedback_server_delivers_review_feedback_to_sink(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submissions = []
+
+    def deliver(submission):
+        submissions.append(submission)
+        return ReviewFeedbackDelivery(status="delivered", destination="codex:session-7")
+
+    handle = start_diff_report_feedback_server(tmp_path, port=0, review_feedback_sink=deliver)
+    try:
+        handshake = _json_get(f"{handle.base_url}/api/v1/handshake")
+        assert handshake["review_feedback"]["delivery"] == "agent"
+        payload = {
+            "id": str(uuid.uuid4()),
+            "report": "tasks/sample/report/diff/review.html",
+            "report_token": "report-secret",
+            "items": [
+                {"file": "src/service.py", "line": 11, "side": "old", "text": "Keep this."}
+            ],
+        }
+        response = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            payload,
+            expected_status=200,
+        )
+        repeated = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            payload,
+            expected_status=200,
+        )
+        conflict = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                **payload,
+                "items": [
+                    {
+                        "file": "src/service.py",
+                        "line": 12,
+                        "side": "old",
+                        "text": "This is different feedback.",
+                    }
+                ],
+            },
+            expected_status=409,
+        )
+
+        assert response["status"] == "delivered"
+        assert response["destination"] == "codex:session-7"
+        assert repeated == response
+        assert conflict["error"] == "feedback id was already used for different content"
+        assert len(submissions) == 1
+        assert submissions[0].task_path == tmp_path / "tasks" / "sample"
+    finally:
+        handle.stop()
+
+
+def test_diff_report_feedback_server_rejects_unauthorized_or_external_review_feedback(
+    tmp_path: Path,
+) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    payload = {
+        "id": str(uuid.uuid4()),
+        "report": report.as_uri(),
+        "report_token": "report-secret",
+        "items": [{"file": "a.py", "line": 1, "side": "new", "text": "Check this."}],
+    }
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    try:
+        _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {**payload, "report_token": "wrong"},
+            expected_status=400,
+        )
+        _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            payload,
+            origin="https://example.com",
+            expected_status=403,
+        )
+        assert not (report.parent / "review-feedback.sqlite3").exists()
     finally:
         handle.stop()
 
@@ -293,3 +426,38 @@ def test_diff_report_feedback_server_returns_diagnostic_svg_for_plantuml_preview
 
 def _json_get(url: str) -> dict[str, object]:
     return json.loads(urllib.request.urlopen(url, timeout=5).read().decode("utf-8"))
+
+
+def _json_post(
+    url: str,
+    payload: object,
+    *,
+    expected_status: int,
+    origin: str | None = None,
+) -> dict[str, object]:
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    if origin is not None:
+        headers["Origin"] = origin
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        response = urllib.request.urlopen(request, timeout=5)
+    except urllib.error.HTTPError as error:
+        assert error.code == expected_status
+        return json.loads(error.read().decode("utf-8"))
+    with response:
+        assert response.status == expected_status
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _report_html(token: str) -> str:
+    return (
+        '<html><head><meta name="agent-workspace-review-feedback-token" '
+        f'content="{token}"></head></html>'
+    )

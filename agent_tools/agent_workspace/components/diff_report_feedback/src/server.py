@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import threading
 from typing import Any
 from urllib.parse import parse_qs
@@ -18,15 +19,25 @@ from agent_tools.tools.diff_report.agent_diagram import parse_agent_diagram_sour
 from agent_tools.tools.diff_report.agent_diagram import render_plantuml_source_svg
 from agent_tools.tools.diff_report.models import DiffReportError
 
+from .review_feedback import ReviewFeedbackDelivery
+from .review_feedback import ReviewFeedbackConflictError
+from .review_feedback import ReviewFeedbackSink
+from .review_feedback import ReviewFeedbackSubmission
+from .review_feedback import accept_review_feedback_submission
+from .review_feedback import complete_review_feedback_submission
+from .review_feedback import review_feedback_submission
+
 
 DIFF_REPORT_FEEDBACK_CAPABILITIES = (
     "drawio",
     "agent_diagram",
     "agent_diagram_plantuml",
     "agent_diagram_preview",
+    "review_feedback",
 )
 DIFF_REPORT_FEEDBACK_PORTS = tuple(range(8765, 8770))
 _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
+_MAX_REVIEW_FEEDBACK_BYTES = 256 * 1024
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _ARTIFACT_ROOTS = ("tasks/*/report/drawio",)
 
@@ -49,10 +60,16 @@ class DiffReportFeedbackServerHandle:
 
 
 class DiffReportFeedbackServer(ThreadingHTTPServer):
-    def __init__(self, server_address: tuple[str, int], workspace: Path) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        workspace: Path,
+        review_feedback_sink: ReviewFeedbackSink | None = None,
+    ) -> None:
         super().__init__(server_address, DiffReportFeedbackRequestHandler)
         self.workspace = workspace.resolve()
         self.capabilities = DIFF_REPORT_FEEDBACK_CAPABILITIES
+        self.review_feedback_sink = review_feedback_sink
 
 
 class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
@@ -89,6 +106,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/agent-diagram/preview":
             self._handle_preview_agent_diagram(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/v1/review-feedback":
+            self._handle_review_feedback()
+            return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def log_message(self, _format: str, *_args: object) -> None:
@@ -101,8 +121,101 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                 "workspace": str(self.server.workspace),
                 "capabilities": list(self.server.capabilities),
                 "artifact_roots": list(_ARTIFACT_ROOTS),
+                "review_feedback": {
+                    "delivery": "agent" if self.server.review_feedback_sink is not None else "queue",
+                },
             }
         )
+
+    def _handle_review_feedback(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "review feedback request is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            submission = review_feedback_submission(self.server.workspace, payload)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            queue_path, previous_delivery = accept_review_feedback_submission(submission)
+        except ReviewFeedbackConflictError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.CONFLICT)
+            return
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        if previous_delivery is not None:
+            self._send_review_feedback_response(submission, previous_delivery, queue_path)
+            return
+
+        delivery = ReviewFeedbackDelivery(status="queued")
+        sink = self.server.review_feedback_sink
+        if sink is not None:
+            try:
+                delivery = sink(submission)
+            except Exception as error:  # noqa: BLE001 - the durable queue is the fallback boundary.
+                delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
+        if delivery.status not in {"delivered", "queued"}:
+            delivery = ReviewFeedbackDelivery(
+                status="queued",
+                error=f"unsupported delivery status: {delivery.status}",
+            )
+        try:
+            complete_review_feedback_submission(submission, delivery)
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        self._send_review_feedback_response(submission, delivery, queue_path)
+
+    def _send_review_feedback_response(
+        self,
+        submission: ReviewFeedbackSubmission,
+        delivery: ReviewFeedbackDelivery,
+        queue_path: Path,
+    ) -> None:
+        response = {
+            "ok": True,
+            "id": submission.submission_id,
+            "status": delivery.status,
+            "task": submission.task,
+            "report": submission.report,
+            "queue": self._workspace_relative(queue_path),
+        }
+        if delivery.destination is not None:
+            response["destination"] = delivery.destination
+        if delivery.error is not None:
+            response["delivery_error"] = delivery.error
+        status = HTTPStatus.OK if delivery.status == "delivered" else HTTPStatus.ACCEPTED
+        self._send_json(response, status)
+
+    def _review_feedback_request_is_authorized(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin is None or origin == "null":
+            return True
+        parsed = urlparse(origin)
+        return parsed.scheme in {"http", "https"} and parsed.hostname in {
+            "127.0.0.1",
+            "::1",
+            "localhost",
+        }
+
+    def _read_json_body(self, maximum_bytes: int) -> object:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise ValueError("Content-Length is required")
+        try:
+            size = int(raw_length)
+        except ValueError as error:
+            raise ValueError("invalid Content-Length") from error
+        if size < 1 or size > maximum_bytes:
+            raise ValueError(f"request body must be between 1 and {maximum_bytes} bytes")
+        return json.loads(self.rfile.read(size).decode("utf-8"))
 
     def _handle_get_artifact(self, query: dict[str, list[str]]) -> None:
         try:
@@ -453,12 +566,20 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             return str(path)
 
 
-def start_diff_report_feedback_server(workspace: Path, port: int | None = None) -> DiffReportFeedbackServerHandle:
+def start_diff_report_feedback_server(
+    workspace: Path,
+    port: int | None = None,
+    review_feedback_sink: ReviewFeedbackSink | None = None,
+) -> DiffReportFeedbackServerHandle:
     ports = (port,) if port is not None else DIFF_REPORT_FEEDBACK_PORTS
     last_error: OSError | None = None
     for candidate in ports:
         try:
-            server = DiffReportFeedbackServer(("127.0.0.1", candidate), workspace)
+            server = DiffReportFeedbackServer(
+                ("127.0.0.1", candidate),
+                workspace,
+                review_feedback_sink,
+            )
         except OSError as error:
             last_error = error
             continue
