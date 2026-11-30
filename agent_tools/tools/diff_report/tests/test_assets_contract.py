@@ -94,6 +94,10 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn("generalResult = generalResult || result", feedback)
         self.assertIn("window.agentWorkspaceDiffFeedbackServer = reviewResult", feedback)
 
+        styles = stylesheet()
+        self.assertIn('tr[data-file]:has(> .num:hover) .review-add-button', styles)
+        self.assertNotIn('tr[data-file]:hover .review-add-button', styles)
+
     def test_theme_script_marks_windows_for_readability_calibration(self) -> None:
         script = theme_script()
 

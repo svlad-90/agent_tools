@@ -262,7 +262,7 @@ def stylesheet() -> str:
     .feedback-status { min-height: 34px; padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--link) 34%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--button-hover-bg) 58%, var(--panel)); color: var(--link); font: 800 13px/1.2 var(--font-stack); }
     .diff .num { position: relative; }
     .review-add-button { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; transform: translateY(-50%); border: 1px solid var(--link); border-radius: 5px; opacity: 0; pointer-events: none; background: var(--link); color: #fff; cursor: pointer; font: 900 17px/1 var(--font-stack); box-shadow: 0 2px 8px var(--shadow); }
-    .review-feedback-available tr[data-file]:hover .review-add-button:not(:disabled), .review-add-button:focus-visible { opacity: 1; pointer-events: auto; }
+    .review-feedback-available tr[data-file]:has(> .num:hover) .review-add-button:not(:disabled), .review-add-button:focus-visible { opacity: 1; pointer-events: auto; }
     .review-editor-row > td, .review-draft-row > td, .review-thread-row > td { padding: 0; background: var(--panel); }
     .review-editor, .review-draft-card, .review-thread-card { margin: 8px 12px 12px 62px; padding: 12px; border: 1px solid var(--link); border-radius: 7px; background: var(--panel); color: var(--text); box-shadow: 0 4px 16px var(--shadow); font-family: var(--font-stack); }
     .review-editor-location, .review-draft-head { margin-bottom: 8px; font-size: 13px; font-weight: 800; }
