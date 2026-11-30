@@ -77,6 +77,12 @@ class AssetContractTests(unittest.TestCase):
             "items: Array.from(drafts.values())",
             "location.htmlFor = textarea.id",
             "sendInFlight",
+            "/api/v1/review-threads?",
+            "/api/v1/review-thread",
+            "Outdated review threads",
+            "context_before",
+            "resolve-thread",
+            "delete-thread",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, script)

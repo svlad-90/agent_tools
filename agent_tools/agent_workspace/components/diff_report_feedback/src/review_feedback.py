@@ -29,6 +29,7 @@ class ReviewFeedbackItem:
     side: str
     text: str
     code: str = ""
+    anchor_format: str = "diff-v1"
     context_before: tuple[str, ...] = ()
     context_after: tuple[str, ...] = ()
 
@@ -224,6 +225,8 @@ def _items_json(items: Iterable[ReviewFeedbackItem]) -> str:
             value["context_before"] = item.context_before
         if item.context_after:
             value["context_after"] = item.context_after
+        if item.anchor_format != "diff-v1":
+            value["anchor_format"] = item.anchor_format
         encoded.append(value)
     return json.dumps(
         encoded,
@@ -259,6 +262,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             original_line INTEGER NOT NULL,
             side TEXT NOT NULL,
             code TEXT NOT NULL,
+            anchor_format TEXT NOT NULL DEFAULT 'diff-v1',
             context_before_json TEXT NOT NULL,
             context_after_json TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'open',
@@ -269,6 +273,24 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         )
         """
     )
+    columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(review_threads)")
+    }
+    if "anchor_format" not in columns:
+        try:
+            connection.execute(
+                """
+                ALTER TABLE review_threads
+                ADD COLUMN anchor_format TEXT NOT NULL DEFAULT 'diff-v1'
+                """
+            )
+        except sqlite3.OperationalError:
+            migrated_columns = {
+                str(row[1])
+                for row in connection.execute("PRAGMA table_info(review_threads)")
+            }
+            if "anchor_format" not in migrated_columns:
+                raise
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS review_messages (
@@ -324,11 +346,17 @@ def list_review_threads(
         _create_schema(connection)
         rows = connection.execute(
             """
-            SELECT id, submission_id, file_path, original_line, side, code,
-                   context_before_json, context_after_json, status, created_at, updated_at
+            SELECT review_threads.id, review_threads.submission_id,
+                   review_threads.file_path, review_threads.original_line,
+                   review_threads.side, review_threads.code,
+                   review_threads.anchor_format,
+                   review_threads.context_before_json, review_threads.context_after_json,
+                   review_threads.status, review_threads.created_at,
+                   review_threads.updated_at, submissions.delivery_status
             FROM review_threads
-            WHERE report = ? AND deleted_at IS NULL
-            ORDER BY created_at, id
+            JOIN submissions ON submissions.id = review_threads.submission_id
+            WHERE review_threads.report = ? AND review_threads.deleted_at IS NULL
+            ORDER BY review_threads.created_at, review_threads.id
             """,
             (report,),
         ).fetchall()
@@ -351,9 +379,11 @@ def list_review_threads(
                     "line": row["original_line"],
                     "side": row["side"],
                     "code": row["code"],
+                    "anchor_format": row["anchor_format"],
                     "context_before": json.loads(row["context_before_json"]),
                     "context_after": json.loads(row["context_after_json"]),
                     "status": row["status"],
+                    "delivery_status": row["delivery_status"],
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                     "messages": [dict(message) for message in messages],
@@ -434,8 +464,9 @@ def _ensure_threads(
             """
             INSERT OR IGNORE INTO review_threads (
                 id, submission_id, report, file_path, original_line, side, code,
-                context_before_json, context_after_json, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                anchor_format, context_before_json, context_after_json, status,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
             """,
             (
                 thread_id,
@@ -445,6 +476,7 @@ def _ensure_threads(
                 item.line,
                 item.side,
                 item.code,
+                item.anchor_format,
                 json.dumps(item.context_before, ensure_ascii=False),
                 json.dumps(item.context_after, ensure_ascii=False),
                 submitted_at,
@@ -487,6 +519,7 @@ def _stored_feedback_item(raw: object) -> ReviewFeedbackItem:
         side=str(raw["side"]),
         text=str(raw["text"]),
         code=str(raw.get("code", "")),
+        anchor_format=str(raw.get("anchor_format", "diff-v1")),
         context_before=tuple(raw.get("context_before", ())),
         context_after=tuple(raw.get("context_after", ())),
     )
@@ -558,6 +591,7 @@ def _review_feedback_item(raw: object) -> ReviewFeedbackItem:
     side = raw.get("side")
     text = raw.get("text")
     code = raw.get("code", "")
+    anchor_format = raw.get("anchor_format", "diff-v1")
     context_before = _context_lines(raw.get("context_before", []))
     context_after = _context_lines(raw.get("context_after", []))
     if (
@@ -577,12 +611,15 @@ def _review_feedback_item(raw: object) -> ReviewFeedbackItem:
         raise ValueError("feedback text is too long")
     if not isinstance(code, str) or len(code) > REVIEW_FEEDBACK_MAX_CODE:
         raise ValueError("feedback code context is too long")
+    if anchor_format not in {"diff-v1", "source-v1"}:
+        raise ValueError("feedback anchor format is not supported")
     return ReviewFeedbackItem(
         file_path,
         line,
         side,
         text.strip(),
         code,
+        anchor_format,
         context_before,
         context_after,
     )

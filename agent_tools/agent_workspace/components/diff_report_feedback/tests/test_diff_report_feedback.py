@@ -195,6 +195,7 @@ def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_pat
                         "side": "new",
                         "text": "Handle the empty value here.",
                         "code": "value = parse(raw)",
+                        "anchor_format": "source-v1",
                         "context_before": ["if raw:"],
                         "context_after": ["return value"],
                     }
@@ -211,8 +212,10 @@ def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_pat
         thread = listed["threads"][0]
         assert thread["id"] == thread_id
         assert thread["status"] == "open"
+        assert thread["delivery_status"] == "queued"
         assert thread["context_before"] == ["if raw:"]
         assert thread["context_after"] == ["return value"]
+        assert thread["anchor_format"] == "source-v1"
         assert thread["messages"][0]["author"] == "user"
         assert thread["messages"][0]["body"] == "Handle the empty value here."
 
@@ -331,6 +334,7 @@ def test_diff_report_feedback_server_backfills_legacy_submissions(tmp_path: Path
         listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
         assert len(listed["threads"]) == 1
         assert listed["threads"][0]["file"] == "src/legacy.py"
+        assert listed["threads"][0]["anchor_format"] == "diff-v1"
         assert listed["threads"][0]["messages"][0]["body"] == "Keep the compatibility path."
 
         repeated = _json_post(

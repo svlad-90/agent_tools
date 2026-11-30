@@ -12,10 +12,14 @@ def review_feedback_script() -> str:
   }
 
   const drafts = new Map();
+  const threads = new Map();
   let activeEditor = null;
   let submissionId = null;
   let statusTimer = null;
   let sendInFlight = false;
+  let threadRequestInFlight = false;
+  let threadReloadRequested = false;
+  let loadedServerPort = null;
 
   function feedbackServer() {
     const server = window.agentWorkspaceDiffFeedbackServer;
@@ -32,11 +36,43 @@ def review_feedback_script() -> str:
     if (!file || (!newLine && !oldLine)) {
       return null;
     }
-    return {
+    const target = {
       file,
       line: newLine || oldLine,
       side: newLine ? "new" : "old",
-      code: (row.querySelector(".code") || {}).textContent || "",
+      code: rowCode(row, "source-v1"),
+      anchor_format: "source-v1",
+    };
+    const context = rowContext(target, row, target.anchor_format);
+    target.context_before = context.before;
+    target.context_after = context.after;
+    return target;
+  }
+
+  function rowsForSide(file, side) {
+    const attribute = side === "new" ? "data-new-line" : "data-old-line";
+    return Array.from(document.querySelectorAll(
+      `tr[data-file="${cssEscape(file)}"][${attribute}]`
+    ));
+  }
+
+  function rowCode(row, anchorFormat) {
+    const rendered = (row.querySelector(".code") || {}).textContent || "";
+    return anchorFormat === "source-v1" ? rendered.slice(1) : rendered;
+  }
+
+  function rowContext(target, row, anchorFormat) {
+    const rows = rowsForSide(target.file, target.side);
+    const index = rows.indexOf(row);
+    if (index < 0) {
+      return { before: [], after: [] };
+    }
+    const code = function (candidate) {
+      return rowCode(candidate, anchorFormat);
+    };
+    return {
+      before: rows.slice(Math.max(0, index - 3), index).map(code),
+      after: rows.slice(index + 1, index + 4).map(code),
     };
   }
 
@@ -208,6 +244,245 @@ def review_feedback_script() -> str:
     updateTray();
   }
 
+  function contextScore(expected, actual, fromEnd) {
+    const limit = Math.min(expected.length, actual.length);
+    let score = 0;
+    for (let offset = 1; offset <= limit; offset += 1) {
+      const expectedIndex = fromEnd ? expected.length - offset : offset - 1;
+      const actualIndex = fromEnd ? actual.length - offset : offset - 1;
+      if (expected[expectedIndex] !== actual[actualIndex]) {
+        break;
+      }
+      score += 1;
+    }
+    return score;
+  }
+
+  function locateThread(thread) {
+    const lineAttribute = thread.side === "new" ? "data-new-line" : "data-old-line";
+    const exact = document.querySelector(
+      `tr[data-file="${cssEscape(thread.file)}"][${lineAttribute}="${thread.line}"]`
+    );
+    const anchorFormat = thread.anchor_format || "diff-v1";
+    const codeFor = function (row) {
+      return rowCode(row, anchorFormat);
+    };
+    if (exact && codeFor(exact) === thread.code) {
+      return { row: exact, state: "current" };
+    }
+    const candidates = rowsForSide(thread.file, thread.side).filter(function (row) {
+      return codeFor(row) === thread.code;
+    });
+    let best = null;
+    let bestScore = 0;
+    let tied = false;
+    for (const row of candidates) {
+      const context = rowContext(thread, row, anchorFormat);
+      const score = contextScore(thread.context_before || [], context.before, true)
+        + contextScore(thread.context_after || [], context.after, false);
+      if (score > bestScore) {
+        best = row;
+        bestScore = score;
+        tied = false;
+      } else if (score === bestScore && score > 0) {
+        tied = true;
+      }
+    }
+    const expectedContext = (thread.context_before || []).length
+      + (thread.context_after || []).length;
+    const requiredScore = Math.min(2, expectedContext);
+    return best && !tied && requiredScore > 0 && bestScore >= requiredScore
+      ? { row: best, state: "relocated" }
+      : { row: null, state: "outdated" };
+  }
+
+  function threadCard(thread, positionState) {
+    const card = document.createElement("div");
+    card.className = `review-thread-card is-${thread.status} is-${positionState}`;
+    card.dataset.reviewThreadId = thread.id;
+    const head = document.createElement("div");
+    head.className = "review-thread-head";
+    const location = document.createElement("strong");
+    const positionLabel = positionState === "outdated"
+      ? "Outdated"
+      : positionState === "relocated" ? "Moved" : "Review";
+    location.textContent = `${positionLabel} · ${thread.file}:${thread.line}`;
+    const state = document.createElement("span");
+    state.className = "review-thread-state";
+    const delivery = thread.delivery_status === "queued" ? " · queued" : "";
+    state.textContent = `${thread.status}${delivery}`;
+    head.append(location, state);
+    const messages = document.createElement("div");
+    messages.className = "review-thread-messages";
+    for (const message of thread.messages || []) {
+      const item = document.createElement("div");
+      item.className = `review-thread-message is-${message.author}`;
+      const author = document.createElement("strong");
+      author.textContent = message.author === "assistant" ? "AI" : "You";
+      const body = document.createElement("div");
+      body.textContent = message.body;
+      item.append(author, body);
+      messages.append(item);
+    }
+    const actions = document.createElement("div");
+    actions.className = "review-thread-actions";
+    const stateAction = thread.status === "resolved" ? "reopen-thread" : "resolve-thread";
+    const stateButton = makeButton(
+      thread.status === "resolved" ? "Reopen" : "Resolve",
+      "review-link",
+      stateAction
+    );
+    const remove = makeButton("Delete", "review-link review-link-danger", "delete-thread");
+    stateButton.dataset.reviewThreadId = thread.id;
+    remove.dataset.reviewThreadId = thread.id;
+    stateButton.setAttribute(
+      "aria-label",
+      `${thread.status === "resolved" ? "Reopen" : "Resolve"} review thread at ${thread.file}:${thread.line}`
+    );
+    remove.setAttribute(
+      "aria-label",
+      `Delete review thread at ${thread.file}:${thread.line}`
+    );
+    actions.append(stateButton, remove);
+    card.append(head, messages, actions);
+    return card;
+  }
+
+  function removeRenderedThreads() {
+    for (const row of document.querySelectorAll(".review-thread-row")) {
+      row.remove();
+    }
+    const outdated = document.querySelector(".review-outdated-panel");
+    if (outdated) {
+      outdated.remove();
+    }
+  }
+
+  function renderThreads() {
+    removeRenderedThreads();
+    const outdated = [];
+    for (const thread of threads.values()) {
+      if (submissionId && drafts.size && thread.submission_id === submissionId) {
+        continue;
+      }
+      const position = locateThread(thread);
+      if (!position.row) {
+        outdated.push(thread);
+        continue;
+      }
+      const row = document.createElement("tr");
+      row.className = "review-thread-row";
+      const cell = document.createElement("td");
+      cell.colSpan = 3;
+      cell.append(threadCard(thread, position.state));
+      row.append(cell);
+      position.row.after(row);
+    }
+    if (outdated.length) {
+      const panel = document.createElement("section");
+      panel.className = "review-outdated-panel";
+      const heading = document.createElement("h2");
+      heading.textContent = "Outdated review threads";
+      const explanation = document.createElement("p");
+      explanation.textContent = "These comments no longer match a unique line in this report revision.";
+      panel.append(heading, explanation);
+      for (const thread of outdated) {
+        panel.append(threadCard(thread, "outdated"));
+      }
+      document.body.insertBefore(panel, ensureTray());
+    }
+  }
+
+  async function loadThreads(force) {
+    const server = feedbackServer();
+    if (!server) {
+      return;
+    }
+    if (threadRequestInFlight) {
+      threadReloadRequested = threadReloadRequested || Boolean(force);
+      return;
+    }
+    if (!force && loadedServerPort === server.port) {
+      return;
+    }
+    threadRequestInFlight = true;
+    try {
+      const query = new URLSearchParams({
+        report: window.location.href,
+        report_token: tokenMeta.content,
+      });
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/v1/review-threads?${query.toString()}`,
+        { mode: "cors" }
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || `HTTP ${response.status}`);
+      }
+      threads.clear();
+      for (const thread of result.threads || []) {
+        threads.set(thread.id, thread);
+      }
+      loadedServerPort = server.port;
+      renderThreads();
+    } catch (error) {
+      setStatus(`Could not load review threads: ${error.message || error}`, true);
+    } finally {
+      threadRequestInFlight = false;
+      if (threadReloadRequested) {
+        threadReloadRequested = false;
+        loadThreads(true);
+      }
+    }
+  }
+
+  async function updateThread(threadId, action) {
+    const server = feedbackServer();
+    if (!server || threadRequestInFlight) {
+      return;
+    }
+    threadRequestInFlight = true;
+    updateReviewControls();
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/v1/review-thread`,
+        {
+          method: "PATCH",
+          mode: "cors",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({
+            id: threadId,
+            action,
+            report: window.location.href,
+            report_token: tokenMeta.content,
+          }),
+        }
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || `HTTP ${response.status}`);
+      }
+      if (action === "delete") {
+        threads.delete(threadId);
+      } else {
+        const thread = threads.get(threadId);
+        if (thread) {
+          thread.status = result.thread.status;
+        }
+      }
+      renderThreads();
+    } catch (error) {
+      setStatus(`Thread update failed: ${error.message || error}`, true);
+    } finally {
+      threadRequestInFlight = false;
+      updateReviewControls();
+      if (threadReloadRequested) {
+        threadReloadRequested = false;
+        loadThreads(true);
+      }
+    }
+  }
+
   function ensureTray() {
     let tray = document.querySelector(".review-submit-tray");
     if (tray) {
@@ -245,9 +520,9 @@ def review_feedback_script() -> str:
     }
     for (const control of document.querySelectorAll(
       ".review-editor [data-review-action], .review-editor-input, "
-      + ".review-draft-row [data-review-action]"
+      + ".review-draft-row [data-review-action], .review-thread-card [data-review-action]"
     )) {
-      control.disabled = sendInFlight;
+      control.disabled = sendInFlight || threadRequestInFlight;
     }
     updateTray();
   }
@@ -328,6 +603,7 @@ def review_feedback_script() -> str:
       } else {
         setStatus("Agent is not safely idle. Review queued; retry Send later.", false);
       }
+      await loadThreads(true);
     } catch (error) {
       setStatus(`Send failed: ${error.message || error}`, true);
     } finally {
@@ -338,6 +614,7 @@ def review_feedback_script() -> str:
 
   document.addEventListener("agent-workspace-feedback-server", function () {
     updateReviewControls();
+    loadThreads(false);
   });
 
   document.addEventListener("click", function (event) {
@@ -361,12 +638,19 @@ def review_feedback_script() -> str:
       removeDraft(button.dataset.reviewKey);
     } else if (action === "send") {
       sendReview();
+    } else if (action === "resolve-thread") {
+      updateThread(button.dataset.reviewThreadId, "resolve");
+    } else if (action === "reopen-thread") {
+      updateThread(button.dataset.reviewThreadId, "reopen");
+    } else if (action === "delete-thread") {
+      updateThread(button.dataset.reviewThreadId, "delete");
     }
   });
 
   installLineButtons();
   ensureTray();
   updateReviewControls();
+  loadThreads(false);
 })();
 </script>
 """

@@ -59,9 +59,15 @@ class BrowserSmokeTests(unittest.TestCase):
                         "diff --git a/src/demo.py b/src/demo.py",
                         "--- a/src/demo.py",
                         "+++ b/src/demo.py",
-                        "@@ -1 +1 @@",
+                        "@@ -1,7 +1,7 @@",
+                        " context_a",
                         "-old_value = 1",
                         "+new_value = 2",
+                        " moved_target()",
+                        " context_b",
+                        " duplicate()",
+                        " context_b",
+                        " duplicate()",
                         "",
                     ]
                 ),
@@ -90,17 +96,125 @@ class BrowserSmokeTests(unittest.TestCase):
                     port: 8765,
                     data: {capabilities: ["review_feedback"]},
                   };
-                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
-                    detail: window.agentWorkspaceDiffFeedbackServer,
-                  }));
                   const submissions = [];
+                  const mutations = [];
                   let resolveSubmit = null;
+                  let resolveFirstThreadLoad = null;
+                  let threadLoads = 0;
                   window.fetch = async function (url, options) {
                     if (String(url).endsWith("/api/v1/handshake")) {
                       return {
                         ok: true,
                         status: 200,
                         json: async function () { return nativeServer.data; },
+                      };
+                    }
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      threadLoads += 1;
+                      if (threadLoads === 1) {
+                        return new Promise(function (resolve) {
+                          resolveFirstThreadLoad = function () {
+                            resolve({
+                              ok: true,
+                              status: 200,
+                              json: async function () { return {threads: []}; },
+                            });
+                          };
+                        });
+                      }
+                      const first = submissions[0];
+                      const item = first && first.items[0];
+                      const messages = item ? [{
+                        id: "20000000-0000-4000-8000-000000000001",
+                        author: "user",
+                        body: item.text,
+                        created_at: "2026-11-30T10:00:00+00:00",
+                      }] : [];
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () {
+                          return {threads: item ? [{
+                            id: "10000000-0000-4000-8000-000000000001",
+                            submission_id: first.id,
+                            file: item.file,
+                            line: item.line,
+                            side: item.side,
+                            code: item.code,
+                            anchor_format: item.anchor_format,
+                            context_before: item.context_before,
+                            context_after: item.context_after,
+                            status: "open",
+                            delivery_status: submissions.length > 1 ? "delivered" : "queued",
+                            messages,
+                          }, {
+                            id: "10000000-0000-4000-8000-000000000002",
+                            submission_id: "30000000-0000-4000-8000-000000000001",
+                            file: item.file,
+                            line: 999,
+                            side: item.side,
+                            code: "line removed from this report",
+                            anchor_format: "source-v1",
+                            context_before: [],
+                            context_after: [],
+                            status: "open",
+                            delivery_status: "delivered",
+                            messages: [{...messages[0], body: "Obsolete comment"}],
+                          }, {
+                            id: "10000000-0000-4000-8000-000000000003",
+                            submission_id: "30000000-0000-4000-8000-000000000002",
+                            file: item.file,
+                            line: 99,
+                            side: item.side,
+                            code: "moved_target()",
+                            anchor_format: "source-v1",
+                            context_before: ["new_value = 2"],
+                            context_after: ["context_b"],
+                            status: "open",
+                            delivery_status: "delivered",
+                            messages: [{...messages[0], body: "Moved comment"}],
+                          }, {
+                            id: "10000000-0000-4000-8000-000000000004",
+                            submission_id: "30000000-0000-4000-8000-000000000003",
+                            file: item.file,
+                            line: 98,
+                            side: item.side,
+                            code: "moved_target()",
+                            anchor_format: "source-v1",
+                            context_before: [],
+                            context_after: [],
+                            status: "open",
+                            delivery_status: "delivered",
+                            messages: [{...messages[0], body: "No context comment"}],
+                          }, {
+                            id: "10000000-0000-4000-8000-000000000005",
+                            submission_id: "30000000-0000-4000-8000-000000000004",
+                            file: item.file,
+                            line: 97,
+                            side: item.side,
+                            code: "duplicate()",
+                            anchor_format: "source-v1",
+                            context_before: ["context_b"],
+                            context_after: [],
+                            status: "open",
+                            delivery_status: "delivered",
+                            messages: [{...messages[0], body: "Ambiguous comment"}],
+                          }] : []};
+                        },
+                      };
+                    }
+                    if (String(url).endsWith("/api/v1/review-thread")) {
+                      const mutation = JSON.parse(options.body);
+                      mutations.push(mutation);
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () {
+                          return {thread: {
+                            id: mutation.id,
+                            status: mutation.action === "resolve" ? "resolved" : mutation.action,
+                          }};
+                        },
                       };
                     }
                     if (!String(url).endsWith("/api/v1/review-feedback")) {
@@ -128,6 +242,9 @@ class BrowserSmokeTests(unittest.TestCase):
                       };
                     });
                   };
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+                    detail: window.agentWorkspaceDiffFeedbackServer,
+                  }));
                   const row = document.querySelector("tr[data-file='src/demo.py'][data-new-line='1']");
                   const add = row && row.querySelector(".review-add-button");
                   if (!add) {
@@ -145,12 +262,28 @@ class BrowserSmokeTests(unittest.TestCase):
                   add.click();
                   const editorOpenedDuringSend = Boolean(document.querySelector(".review-editor-row"));
                   resolveSubmit();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  resolveFirstThreadLoad();
                   await new Promise(resolve => setTimeout(resolve, 50));
                   const pendingAfterQueue = Boolean(document.querySelector(".review-draft-card"));
                   const queuedStatus = document.querySelector(".review-submit-status").textContent;
                   document.querySelector("[data-review-action='send']").click();
                   await new Promise(resolve => setTimeout(resolve, 50));
                   const submitted = submissions[1];
+                  const renderedThread = Boolean(
+                    document.querySelector(".review-thread-card.is-current")
+                  );
+                  document.querySelector(
+                    ".review-thread-card.is-current [data-review-action='resolve-thread']"
+                  ).click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const resolvedThread = Boolean(
+                    document.querySelector(".review-thread-card.is-current.is-resolved")
+                  );
+                  document.querySelector(
+                    ".review-thread-card.is-current [data-review-action='delete-thread']"
+                  ).click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
                   return {
                     pass: submissions.length === 2,
                     pendingText: pending && pending.textContent,
@@ -164,6 +297,16 @@ class BrowserSmokeTests(unittest.TestCase):
                     pendingAfterQueue,
                     queuedStatus,
                     sameSubmissionId: submissions[0].id === submissions[1].id,
+                    renderedThread,
+                    resolvedThread,
+                    deletedThread: !document.querySelector(".review-thread-card.is-current"),
+                    mutationActions: mutations.map(item => item.action),
+                    threadLoads,
+                    outdatedThread: Boolean(document.querySelector(".review-outdated-panel")),
+                    relocatedThread: Boolean(document.querySelector(".review-thread-card.is-relocated")),
+                    outdatedCount: document.querySelectorAll(
+                      ".review-outdated-panel .review-thread-card"
+                    ).length,
                     status: document.querySelector(".review-submit-status").textContent,
                   };
                 })()""",
@@ -182,6 +325,14 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("pendingAfterQueue"), result)
         self.assertIn("retry Send later", result.get("queuedStatus", ""))
         self.assertTrue(result.get("sameSubmissionId"), result)
+        self.assertTrue(result.get("renderedThread"), result)
+        self.assertTrue(result.get("resolvedThread"), result)
+        self.assertTrue(result.get("deletedThread"), result)
+        self.assertEqual(["resolve", "delete"], result.get("mutationActions"))
+        self.assertGreaterEqual(result.get("threadLoads", 0), 3)
+        self.assertTrue(result.get("outdatedThread"), result)
+        self.assertTrue(result.get("relocatedThread"), result)
+        self.assertEqual(3, result.get("outdatedCount"), result)
         self.assertEqual("Review sent to codex:session-1", result.get("status"))
 
     def test_report_json_self_test_runs_in_browser(self) -> None:
