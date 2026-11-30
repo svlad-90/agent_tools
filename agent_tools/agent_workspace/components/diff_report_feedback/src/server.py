@@ -23,9 +23,13 @@ from .review_feedback import ReviewFeedbackDelivery
 from .review_feedback import ReviewFeedbackConflictError
 from .review_feedback import ReviewFeedbackSink
 from .review_feedback import ReviewFeedbackSubmission
+from .review_feedback import ReviewThreadNotFoundError
 from .review_feedback import accept_review_feedback_submission
 from .review_feedback import complete_review_feedback_submission
+from .review_feedback import list_review_threads
 from .review_feedback import review_feedback_submission
+from .review_feedback import review_feedback_thread_ids
+from .review_feedback import update_review_thread
 
 
 DIFF_REPORT_FEEDBACK_CAPABILITIES = (
@@ -91,6 +95,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/agent-diagram/source":
             self._handle_get_agent_diagram_source(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/v1/review-threads":
+            self._handle_get_review_threads(parse_qs(parsed.query))
+            return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def do_PUT(self) -> None:
@@ -110,6 +117,13 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/v1/review-feedback":
             self._handle_review_feedback()
+            return
+        self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+
+    def do_PATCH(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/v1/review-thread":
+            self._handle_update_review_thread()
             return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -175,6 +189,44 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
 
         self._send_review_feedback_response(submission, delivery, queue_path)
 
+    def _handle_get_review_threads(self, query: dict[str, list[str]]) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            report, threads = list_review_threads(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                self._single_query_value(query, "report_token"),
+            )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self._send_json({"ok": True, "report": report, "threads": threads})
+
+    def _handle_update_review_thread(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("review thread payload must be an object")
+            thread = update_review_thread(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+                payload.get("id"),
+                payload.get("action"),
+            )
+        except ReviewThreadNotFoundError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.NOT_FOUND)
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self._send_json({"ok": True, "thread": thread})
+
     def _send_review_feedback_response(
         self,
         submission: ReviewFeedbackSubmission,
@@ -188,6 +240,7 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             "task": submission.task,
             "report": submission.report,
             "queue": self._workspace_relative(queue_path),
+            "thread_ids": review_feedback_thread_ids(submission),
         }
         if delivery.destination is not None:
             response["destination"] = delivery.destination
@@ -218,6 +271,13 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if size < 1 or size > maximum_bytes:
             raise ValueError(f"request body must be between 1 and {maximum_bytes} bytes")
         return json.loads(self.rfile.read(size).decode("utf-8"))
+
+    @staticmethod
+    def _single_query_value(query: dict[str, list[str]], name: str) -> str:
+        values = query.get(name, [])
+        if len(values) != 1 or not values[0]:
+            raise ValueError(f"{name} is required exactly once")
+        return values[0]
 
     def _handle_get_artifact(self, query: dict[str, list[str]]) -> None:
         try:
@@ -552,7 +612,7 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
 
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, PATCH, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     @staticmethod

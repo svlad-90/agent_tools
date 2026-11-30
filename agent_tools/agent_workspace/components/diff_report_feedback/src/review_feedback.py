@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import asdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -30,6 +29,8 @@ class ReviewFeedbackItem:
     side: str
     text: str
     code: str = ""
+    context_before: tuple[str, ...] = ()
+    context_after: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,10 @@ ReviewFeedbackSink = Callable[[ReviewFeedbackSubmission], ReviewFeedbackDelivery
 
 
 class ReviewFeedbackConflictError(RuntimeError):
+    pass
+
+
+class ReviewThreadNotFoundError(RuntimeError):
     pass
 
 
@@ -149,6 +154,7 @@ def accept_review_feedback_submission(
             ),
         ).rowcount
         if inserted:
+            _ensure_submission_threads(connection, submission)
             return database_path, None
         row = connection.execute(
             """
@@ -162,6 +168,7 @@ def accept_review_feedback_submission(
             raise RuntimeError("feedback idempotency record disappeared")
         if row[:4] != (submission.task, submission.report, items_json, submission.prompt):
             raise ReviewFeedbackConflictError("feedback id was already used for different content")
+        _ensure_submission_threads(connection, submission)
         if row[4] == "queued":
             claimed = connection.execute(
                 """
@@ -204,8 +211,22 @@ def _database_path(submission: ReviewFeedbackSubmission) -> Path:
 
 
 def _items_json(items: Iterable[ReviewFeedbackItem]) -> str:
+    encoded = []
+    for item in items:
+        value = {
+            "file_path": item.file_path,
+            "line": item.line,
+            "side": item.side,
+            "text": item.text,
+            "code": item.code,
+        }
+        if item.context_before:
+            value["context_before"] = item.context_before
+        if item.context_after:
+            value["context_after"] = item.context_after
+        encoded.append(value)
     return json.dumps(
-        [asdict(item) for item in items],
+        encoded,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -228,6 +249,261 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         )
         """
     )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS review_threads (
+            id TEXT PRIMARY KEY,
+            submission_id TEXT NOT NULL,
+            report TEXT NOT NULL,
+            file_path TEXT NOT NULL,
+            original_line INTEGER NOT NULL,
+            side TEXT NOT NULL,
+            code TEXT NOT NULL,
+            context_before_json TEXT NOT NULL,
+            context_after_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            deleted_at TEXT,
+            FOREIGN KEY (submission_id) REFERENCES submissions(id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS review_messages (
+            id TEXT PRIMARY KEY,
+            thread_id TEXT NOT NULL,
+            author TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            deleted_at TEXT,
+            FOREIGN KEY (thread_id) REFERENCES review_threads(id)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS review_threads_report ON review_threads(report, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS review_messages_thread ON review_messages(thread_id, created_at)"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS review_schema_metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    migrated = connection.execute(
+        "SELECT 1 FROM review_schema_metadata WHERE key = 'threads_backfill_v1'"
+    ).fetchone()
+    if migrated is None:
+        _backfill_review_threads(connection)
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO review_schema_metadata (key, value)
+            VALUES ('threads_backfill_v1', 'done')
+            """
+        )
+
+
+def list_review_threads(
+    workspace: Path,
+    raw_report: object,
+    raw_token: object,
+) -> tuple[str, list[dict[str, object]]]:
+    report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
+    report = report_path.relative_to(task_path).as_posix()
+    database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    if not database_path.exists():
+        return report, []
+    with sqlite3.connect(database_path, timeout=5) as connection:
+        connection.row_factory = sqlite3.Row
+        _create_schema(connection)
+        rows = connection.execute(
+            """
+            SELECT id, submission_id, file_path, original_line, side, code,
+                   context_before_json, context_after_json, status, created_at, updated_at
+            FROM review_threads
+            WHERE report = ? AND deleted_at IS NULL
+            ORDER BY created_at, id
+            """,
+            (report,),
+        ).fetchall()
+        threads: list[dict[str, object]] = []
+        for row in rows:
+            messages = connection.execute(
+                """
+                SELECT id, author, body, created_at
+                FROM review_messages
+                WHERE thread_id = ? AND deleted_at IS NULL
+                ORDER BY created_at, id
+                """,
+                (row["id"],),
+            ).fetchall()
+            threads.append(
+                {
+                    "id": row["id"],
+                    "submission_id": row["submission_id"],
+                    "file": row["file_path"],
+                    "line": row["original_line"],
+                    "side": row["side"],
+                    "code": row["code"],
+                    "context_before": json.loads(row["context_before_json"]),
+                    "context_after": json.loads(row["context_after_json"]),
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "messages": [dict(message) for message in messages],
+                }
+            )
+    return report, threads
+
+
+def update_review_thread(
+    workspace: Path,
+    raw_report: object,
+    raw_token: object,
+    raw_thread_id: object,
+    raw_action: object,
+) -> dict[str, object]:
+    report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
+    report = report_path.relative_to(task_path).as_posix()
+    thread_id = _submission_id(raw_thread_id)
+    if raw_action not in {"resolve", "reopen", "delete"}:
+        raise ValueError("thread action must be resolve, reopen, or delete")
+    database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    if not database_path.exists():
+        raise ReviewThreadNotFoundError("review thread was not found")
+    now = datetime.now(timezone.utc).isoformat()
+    status = "resolved" if raw_action == "resolve" else "open"
+    with sqlite3.connect(database_path, timeout=5) as connection:
+        _create_schema(connection)
+        if raw_action == "delete":
+            updated = connection.execute(
+                """
+                UPDATE review_threads
+                SET deleted_at = ?, updated_at = ?
+                WHERE id = ? AND report = ? AND deleted_at IS NULL
+                """,
+                (now, now, thread_id, report),
+            ).rowcount
+        else:
+            updated = connection.execute(
+                """
+                UPDATE review_threads
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND report = ? AND deleted_at IS NULL
+                """,
+                (status, now, thread_id, report),
+            ).rowcount
+    if updated != 1:
+        raise ReviewThreadNotFoundError("review thread was not found")
+    return {"id": thread_id, "status": "deleted" if raw_action == "delete" else status}
+
+
+def review_feedback_thread_ids(submission: ReviewFeedbackSubmission) -> list[str]:
+    return [_review_thread_id(submission.submission_id, index) for index, _item in enumerate(submission.items)]
+
+
+def _ensure_submission_threads(
+    connection: sqlite3.Connection,
+    submission: ReviewFeedbackSubmission,
+) -> None:
+    _ensure_threads(
+        connection,
+        submission.submission_id,
+        submission.submitted_at,
+        submission.report,
+        submission.items,
+    )
+
+
+def _ensure_threads(
+    connection: sqlite3.Connection,
+    submission_id: str,
+    submitted_at: str,
+    report: str,
+    items: Iterable[ReviewFeedbackItem],
+) -> None:
+    for index, item in enumerate(items):
+        thread_id = _review_thread_id(submission_id, index)
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO review_threads (
+                id, submission_id, report, file_path, original_line, side, code,
+                context_before_json, context_after_json, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            """,
+            (
+                thread_id,
+                submission_id,
+                report,
+                item.file_path,
+                item.line,
+                item.side,
+                item.code,
+                json.dumps(item.context_before, ensure_ascii=False),
+                json.dumps(item.context_after, ensure_ascii=False),
+                submitted_at,
+                submitted_at,
+            ),
+        )
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO review_messages (
+                id, thread_id, author, body, created_at
+            ) VALUES (?, ?, 'user', ?, ?)
+            """,
+            (
+                str(uuid.uuid5(uuid.UUID(thread_id), f"message:user:{index}")),
+                thread_id,
+                item.text,
+                submitted_at,
+            ),
+        )
+
+
+def _backfill_review_threads(connection: sqlite3.Connection) -> None:
+    rows = connection.execute(
+        "SELECT id, submitted_at, report, items_json FROM submissions ORDER BY submitted_at, id"
+    ).fetchall()
+    for submission_id, submitted_at, report, items_json in rows:
+        raw_items = json.loads(items_json)
+        if not isinstance(raw_items, list):
+            raise ValueError("stored feedback items must be a list")
+        items = tuple(_stored_feedback_item(raw) for raw in raw_items)
+        _ensure_threads(connection, submission_id, submitted_at, report, items)
+
+
+def _stored_feedback_item(raw: object) -> ReviewFeedbackItem:
+    if not isinstance(raw, dict):
+        raise ValueError("stored feedback item must be an object")
+    return ReviewFeedbackItem(
+        file_path=str(raw["file_path"]),
+        line=int(raw["line"]),
+        side=str(raw["side"]),
+        text=str(raw["text"]),
+        code=str(raw.get("code", "")),
+        context_before=tuple(raw.get("context_before", ())),
+        context_after=tuple(raw.get("context_after", ())),
+    )
+
+
+def _review_thread_id(submission_id: str, index: int) -> str:
+    return str(uuid.uuid5(uuid.UUID(submission_id), f"thread:{index}"))
+
+
+def _authorized_report(
+    workspace: Path,
+    raw_report: object,
+    raw_token: object,
+) -> tuple[Path, Path]:
+    report_path, task_path = _resolve_report_path(workspace, raw_report)
+    _verify_report_token(report_path, raw_token)
+    return report_path, task_path
 
 
 def _submission_id(raw_submission_id: object) -> str:
@@ -282,6 +558,8 @@ def _review_feedback_item(raw: object) -> ReviewFeedbackItem:
     side = raw.get("side")
     text = raw.get("text")
     code = raw.get("code", "")
+    context_before = _context_lines(raw.get("context_before", []))
+    context_after = _context_lines(raw.get("context_after", []))
     if (
         not isinstance(file_path, str)
         or not file_path
@@ -299,4 +577,20 @@ def _review_feedback_item(raw: object) -> ReviewFeedbackItem:
         raise ValueError("feedback text is too long")
     if not isinstance(code, str) or len(code) > REVIEW_FEEDBACK_MAX_CODE:
         raise ValueError("feedback code context is too long")
-    return ReviewFeedbackItem(file_path, line, side, text.strip(), code)
+    return ReviewFeedbackItem(
+        file_path,
+        line,
+        side,
+        text.strip(),
+        code,
+        context_before,
+        context_after,
+    )
+
+
+def _context_lines(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list) or len(raw) > 3 or not all(isinstance(line, str) for line in raw):
+        raise ValueError("feedback line context must contain at most three strings")
+    if sum(len(line) for line in raw) > REVIEW_FEEDBACK_MAX_CODE:
+        raise ValueError("feedback line context is too long")
+    return tuple(raw)

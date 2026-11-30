@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from unittest import mock
@@ -170,6 +171,187 @@ def test_diff_report_feedback_server_delivers_review_feedback_to_sink(tmp_path: 
         assert conflict["error"] == "feedback id was already used for different content"
         assert len(submissions) == 1
         assert submissions[0].task_path == tmp_path / "tasks" / "sample"
+    finally:
+        handle.stop()
+
+
+def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission_id = str(uuid.uuid4())
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    try:
+        submitted = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                "id": submission_id,
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "items": [
+                    {
+                        "file": "src/service.py",
+                        "line": 42,
+                        "side": "new",
+                        "text": "Handle the empty value here.",
+                        "code": "value = parse(raw)",
+                        "context_before": ["if raw:"],
+                        "context_after": ["return value"],
+                    }
+                ],
+            },
+            expected_status=202,
+        )
+        thread_id = submitted["thread_ids"][0]
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+
+        listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+        thread = listed["threads"][0]
+        assert thread["id"] == thread_id
+        assert thread["status"] == "open"
+        assert thread["context_before"] == ["if raw:"]
+        assert thread["context_after"] == ["return value"]
+        assert thread["messages"][0]["author"] == "user"
+        assert thread["messages"][0]["body"] == "Handle the empty value here."
+
+        resolved = _json_patch(
+            f"{handle.base_url}/api/v1/review-thread",
+            {
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "id": thread_id,
+                "action": "resolve",
+            },
+            expected_status=200,
+        )
+        assert resolved["thread"]["status"] == "resolved"
+
+        reopened = _json_patch(
+            f"{handle.base_url}/api/v1/review-thread",
+            {
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "id": thread_id,
+                "action": "reopen",
+            },
+            expected_status=200,
+        )
+        assert reopened["thread"]["status"] == "open"
+
+        deleted = _json_patch(
+            f"{handle.base_url}/api/v1/review-thread",
+            {
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "id": thread_id,
+                "action": "delete",
+            },
+            expected_status=200,
+        )
+        assert deleted["thread"]["status"] == "deleted"
+        assert _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")["threads"] == []
+
+        database = report.parent / "review-feedback.sqlite3"
+        with sqlite3.connect(database) as connection:
+            row = connection.execute(
+                "SELECT status, deleted_at FROM review_threads WHERE id = ?",
+                (thread_id,),
+            ).fetchone()
+        assert row[0] == "open"
+        assert row[1] is not None
+    finally:
+        handle.stop()
+
+
+def test_diff_report_feedback_server_backfills_legacy_submissions(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission_id = str(uuid.uuid4())
+    database = report.parent / "review-feedback.sqlite3"
+    legacy_items = [
+        {
+            "file_path": "src/legacy.py",
+            "line": 7,
+            "side": "old",
+            "text": "Keep the compatibility path.",
+            "code": "legacy_call()",
+        }
+    ]
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE submissions (
+                id TEXT PRIMARY KEY,
+                submitted_at TEXT NOT NULL,
+                task TEXT NOT NULL,
+                report TEXT NOT NULL,
+                items_json TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                delivery_status TEXT NOT NULL,
+                destination TEXT,
+                error TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO submissions (
+                id, submitted_at, task, report, items_json, prompt, delivery_status
+            ) VALUES (?, ?, ?, ?, ?, ?, 'delivered')
+            """,
+            (
+                submission_id,
+                "2026-11-30T10:00:00+00:00",
+                "tasks/sample",
+                "report/diff/review.html",
+                json.dumps(legacy_items, sort_keys=True, separators=(",", ":")),
+                "\n".join(
+                    [
+                        "Review feedback from diff report report/diff/review.html:",
+                        "",
+                        "1. src/legacy.py:7 (old side)",
+                        "Feedback: Keep the compatibility path.",
+                        "Code:",
+                        "    legacy_call()",
+                        "",
+                        "Please inspect every item, make the necessary changes, and report how each item was addressed.",
+                    ]
+                ),
+            ),
+        )
+
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    try:
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+        listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+        assert len(listed["threads"]) == 1
+        assert listed["threads"][0]["file"] == "src/legacy.py"
+        assert listed["threads"][0]["messages"][0]["body"] == "Keep the compatibility path."
+
+        repeated = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                "id": submission_id,
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "items": [
+                    {
+                        "file": "src/legacy.py",
+                        "line": 7,
+                        "side": "old",
+                        "text": "Keep the compatibility path.",
+                        "code": "legacy_call()",
+                    }
+                ],
+            },
+            expected_status=200,
+        )
+        assert repeated["status"] == "delivered"
     finally:
         handle.stop()
 
@@ -470,6 +652,28 @@ def _json_post(
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
         method="POST",
+    )
+    try:
+        response = urllib.request.urlopen(request, timeout=5)
+    except urllib.error.HTTPError as error:
+        assert error.code == expected_status
+        return json.loads(error.read().decode("utf-8"))
+    with response:
+        assert response.status == expected_status
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _json_patch(
+    url: str,
+    payload: object,
+    *,
+    expected_status: int,
+) -> dict[str, object]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="PATCH",
     )
     try:
         response = urllib.request.urlopen(request, timeout=5)
