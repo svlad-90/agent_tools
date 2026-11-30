@@ -15,6 +15,7 @@ from agent_tools.agent_workspace.components.diff_report_feedback.api import Revi
 def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) -> None:
     handle = start_diff_report_feedback_server(tmp_path, port=0)
     try:
+        assert handle.server.daemon_threads is True
         handshake = _json_get(f"{handle.base_url}/api/v1/handshake")
 
         assert handshake["ok"] is True

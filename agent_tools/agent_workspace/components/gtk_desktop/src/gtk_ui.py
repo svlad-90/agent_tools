@@ -63,6 +63,8 @@ from ...agent_runtime.api import prepare_ai_agent_launch_command
 from ...commands.api import task_action_shell_command
 from ...commands.api import task_check_shell_command
 from ...diff_report_feedback.api import DiffReportFeedbackServerHandle
+from ...diff_report_feedback.api import ReviewFeedbackDelivery
+from ...diff_report_feedback.api import ReviewFeedbackSubmission
 from ...diff_report_feedback.api import start_diff_report_feedback_server
 from ...harness_adapter.api import AgentType
 from ...harness_adapter.api import HarnessDebugEvent
@@ -3732,7 +3734,10 @@ class WorkspaceGtkGui:
         if self.diff_report_feedback_enabled:
             if self.diff_report_feedback_server is None:
                 try:
-                    self.diff_report_feedback_server = start_diff_report_feedback_server(self.workspace)
+                    self.diff_report_feedback_server = start_diff_report_feedback_server(
+                        self.workspace,
+                        review_feedback_sink=self._deliver_diff_review_feedback,
+                    )
                 except OSError as error:
                     self.diff_report_feedback_enabled = False
                     self._show_error(f"Diff report feedback server failed: {error}")
@@ -3744,6 +3749,84 @@ class WorkspaceGtkGui:
         self.diff_report_feedback_server = None
         if server is not None:
             server.stop()
+
+    def _deliver_diff_review_feedback(
+        self,
+        submission: ReviewFeedbackSubmission,
+    ) -> ReviewFeedbackDelivery:
+        completed = threading.Event()
+        guard = threading.Lock()
+        state: dict[str, object] = {"cancelled": False}
+
+        def deliver_on_main_thread() -> bool:
+            with guard:
+                if state["cancelled"]:
+                    return False
+                try:
+                    state["delivery"] = self._deliver_diff_review_feedback_on_main_thread(
+                        submission
+                    )
+                except Exception as error:  # noqa: BLE001 - preserve the durable queue fallback.
+                    state["delivery"] = ReviewFeedbackDelivery("queued", error=str(error))
+                completed.set()
+            return False
+
+        GLib.idle_add(deliver_on_main_thread)
+        if completed.wait(timeout=5):
+            return state["delivery"]  # type: ignore[return-value]
+        with guard:
+            if completed.is_set():
+                return state["delivery"]  # type: ignore[return-value]
+            state["cancelled"] = True
+        return ReviewFeedbackDelivery(
+            "queued",
+            error="GTK main thread did not accept review feedback within 5 seconds",
+        )
+
+    def _deliver_diff_review_feedback_on_main_thread(
+        self,
+        submission: ReviewFeedbackSubmission,
+    ) -> ReviewFeedbackDelivery:
+        if getattr(self, "_closing", False):
+            return ReviewFeedbackDelivery("queued", error="Agent Workspace is closing")
+        running = [
+            session
+            for session in self.terminal_sessions.values()
+            if session.task_path == submission.task_path
+            and session_is_agent(session_kind=session.kind)
+            and not session.exited
+        ]
+        if not running:
+            return ReviewFeedbackDelivery(
+                "queued",
+                error=f"No running AI agent for {submission.task}",
+            )
+        candidates = [
+            session for session in running if self._review_feedback_session_is_ready(session)
+        ]
+        if not candidates:
+            return ReviewFeedbackDelivery(
+                "queued",
+                error=f"AI agent for {submission.task} is not at a safe idle prompt",
+            )
+        session = max(candidates, key=lambda item: (item.started_at, item.session_id))
+        _feed_terminal(session.terminal, _review_feedback_terminal_input(submission.prompt))
+        return ReviewFeedbackDelivery(
+            "delivered",
+            destination=f"{session.kind}:session-{session.session_id}",
+        )
+
+    def _review_feedback_session_is_ready(self, session: TerminalSession) -> bool:
+        if session.child_pid is None or session.run_id is None:
+            return False
+        event = self._latest_harness_debug_event_by_task().get(session.task_path)
+        if (
+            event is None
+            or event.agent_type.value != session.kind
+            or event.status_event is not HarnessStatusEvent.STOP_ALLOWED
+        ):
+            return False
+        return event.event_id >= int(session.started_at * 1_000_000_000)
 
     def run_selected_task_check(self, *_args: object) -> None:
         task = self._require_task()
@@ -7637,6 +7720,19 @@ def codex_console_command(
         workspace_mcp_enabled_groups=workspace_mcp_enabled_groups_for_runtime(settings.mcp_enabled_groups),
         workspace_mcp_trusted=settings.mcp_trusted,
     )
+
+
+def _review_feedback_terminal_input(prompt: str) -> str:
+    sanitized = []
+    for character in prompt:
+        if character == "\r":
+            sanitized.append("\n")
+        elif character in {"\n", "\t"} or character.isprintable():
+            sanitized.append(character)
+        else:
+            sanitized.append("\ufffd")
+    # The leading Escape dismisses a stale TUI menu before the paste and final Enter.
+    return "\x1b\x1b[200~" + "".join(sanitized) + "\x1b[201~\r"
 
 
 def _set_combo_text_choices(combo: Gtk.ComboBoxText, choices: tuple[str, ...], current: str) -> None:

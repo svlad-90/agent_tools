@@ -12,18 +12,183 @@ from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _harne
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _harness_debug_event_details_text
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _harness_debug_events_text
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _ai_debug_restore_event_id
+from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _review_feedback_terminal_input
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import Vte
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _apply_mcp_trusted_check_toggle
 from agent_tools.agent_workspace.components.gtk_desktop.src.codex_terminal_mouse import CodexTerminalMouseStateMachine
 from agent_tools.agent_workspace.components.harness_adapter.api import AgentType
 from agent_tools.agent_workspace.components.harness_adapter.api import HarnessDebugEvent
 from agent_tools.agent_workspace.components.harness_adapter.api import HarnessStatusEvent
+from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackItem
+from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackSubmission
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
 
 
 def _drain_gtk_events() -> None:
     while Gtk.events_pending():
         Gtk.main_iteration_do(False)
+
+
+def test_gtk_review_feedback_terminal_input_uses_safe_bracketed_paste() -> None:
+    value = _review_feedback_terminal_input("first\r\nsecond\x1b[201~\x00")
+
+    assert value.startswith("\x1b\x1b[200~")
+    assert value.endswith("\x1b[201~\r")
+    assert "first\n\nsecond�[201~�" in value
+    assert value.count("\x1b") == 3
+
+
+def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    other_task_path = tmp_path / "tasks" / "other"
+    older_terminal = object()
+    newest_terminal = object()
+    older = TerminalSession(1, task_path, "codex", older_terminal, object())  # type: ignore[arg-type]
+    older.started_at = 10
+    newest = TerminalSession(2, task_path, "claude", newest_terminal, object())  # type: ignore[arg-type]
+    newest.started_at = 20
+    newest.child_pid = 123
+    newest.run_id = "run-2"
+    shell = TerminalSession(3, task_path, "shell", object(), object())  # type: ignore[arg-type]
+    other = TerminalSession(4, other_task_path, "codex", object(), object())  # type: ignore[arg-type]
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {item.session_id: item for item in (older, newest, shell, other)}
+    gui._latest_harness_debug_event_by_task = lambda: {  # type: ignore[method-assign]
+        task_path: HarnessDebugEvent(
+            21_000_000_000,
+            task_path,
+            AgentType.CLAUDE,
+            "claude-real-session-id",
+            "Stop",
+            HarnessStatusEvent.STOP_ALLOWED,
+            "○",
+            "Stop allowed.",
+            "",
+            "",
+            "allowed",
+            "2026-11-29T00:00:00+00:00",
+        )
+    }
+    fed: list[tuple[object, str]] = []
+    monkeypatch.setattr(
+        "agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui._feed_terminal",
+        lambda terminal, text: fed.append((terminal, text)),
+    )
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000001",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    delivery = gui._deliver_diff_review_feedback_on_main_thread(submission)
+
+    assert delivery.status == "delivered"
+    assert delivery.destination == "claude:session-2"
+    assert fed == [(newest_terminal, "\x1b\x1b[200~Review feedback prompt\x1b[201~\r")]
+
+
+def test_gtk_queues_diff_review_feedback_with_stale_stop_hook(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    session = TerminalSession(1, task_path, "codex", object(), object())  # type: ignore[arg-type]
+    session.child_pid = 123
+    session.run_id = "run-1"
+    session.started_at = 2_000_000_000
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {1: session}
+    gui._latest_harness_debug_event_by_task = lambda: {  # type: ignore[method-assign]
+        task_path: HarnessDebugEvent(
+            1,
+            task_path,
+            AgentType.CODEX,
+            "previous-real-session-id",
+            "Stop",
+            HarnessStatusEvent.STOP_ALLOWED,
+            "○",
+            "Stop allowed.",
+            "",
+            "",
+            "allowed",
+            "2026-11-29T00:00:00+00:00",
+        )
+    }
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000003",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    delivery = gui._deliver_diff_review_feedback_on_main_thread(submission)
+
+    assert delivery.status == "queued"
+    assert delivery.error == "AI agent for tasks/sample is not at a safe idle prompt"
+
+
+def test_gtk_queues_diff_review_feedback_without_running_task_agent(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {}
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000002",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    delivery = gui._deliver_diff_review_feedback_on_main_thread(submission)
+
+    assert delivery.status == "queued"
+    assert delivery.error == "No running AI agent for tasks/sample"
+
+
+def test_gtk_feedback_server_receives_live_agent_delivery_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.workspace = tmp_path
+    gui.diff_report_feedback_enabled = True
+    gui.diff_report_feedback_server = None
+    gui._show_error = lambda _message: None  # type: ignore[method-assign]
+    handle = object()
+    captured: dict[str, object] = {}
+
+    def start_server(workspace: Path, **kwargs: object) -> object:
+        captured["workspace"] = workspace
+        captured.update(kwargs)
+        return handle
+
+    monkeypatch.setattr(
+        "agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui."
+        "start_diff_report_feedback_server",
+        start_server,
+    )
+
+    gui._apply_diff_report_feedback_server_state()
+
+    sink = captured["review_feedback_sink"]
+    assert captured["workspace"] == tmp_path
+    assert getattr(sink, "__self__", None) is gui
+    assert gui.diff_report_feedback_server is handle
 
 
 class FakeCheckButton:

@@ -60,6 +60,8 @@ class DiffReportFeedbackServerHandle:
 
 
 class DiffReportFeedbackServer(ThreadingHTTPServer):
+    daemon_threads = True
+
     def __init__(
         self,
         server_address: tuple[str, int],
