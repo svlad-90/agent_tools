@@ -129,6 +129,11 @@ class BrowserSmokeTests(unittest.TestCase):
                         author: "user",
                         body: item.text,
                         created_at: "2026-11-30T10:00:00+00:00",
+                      }, {
+                        id: "20000000-0000-4000-8000-000000000002",
+                        author: "assistant",
+                        body: "Implemented the requested guard.",
+                        created_at: "2026-11-30T10:01:00+00:00",
                       }] : [];
                       return {
                         ok: true,
@@ -270,8 +275,17 @@ class BrowserSmokeTests(unittest.TestCase):
                   document.querySelector("[data-review-action='send']").click();
                   await new Promise(resolve => setTimeout(resolve, 50));
                   const submitted = submissions[1];
-                  const renderedThread = Boolean(
-                    document.querySelector(".review-thread-card.is-current")
+                  const currentThreadNode = document.querySelector(
+                    ".review-thread-card.is-current"
+                  );
+                  const renderedThread = Boolean(currentThreadNode);
+                  const assistantReply = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-message.is-assistant"
+                  ).textContent;
+                  document.dispatchEvent(new Event("visibilitychange"));
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const stableThreadNode = currentThreadNode === document.querySelector(
+                    ".review-thread-card.is-current"
                   );
                   document.querySelector(
                     ".review-thread-card.is-current [data-review-action='resolve-thread']"
@@ -298,6 +312,8 @@ class BrowserSmokeTests(unittest.TestCase):
                     queuedStatus,
                     sameSubmissionId: submissions[0].id === submissions[1].id,
                     renderedThread,
+                    stableThreadNode,
+                    assistantReply,
                     resolvedThread,
                     deletedThread: !document.querySelector(".review-thread-card.is-current"),
                     mutationActions: mutations.map(item => item.action),
@@ -326,10 +342,12 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertIn("retry Send later", result.get("queuedStatus", ""))
         self.assertTrue(result.get("sameSubmissionId"), result)
         self.assertTrue(result.get("renderedThread"), result)
+        self.assertTrue(result.get("stableThreadNode"), result)
+        self.assertIn("Implemented the requested guard.", result.get("assistantReply", ""))
         self.assertTrue(result.get("resolvedThread"), result)
         self.assertTrue(result.get("deletedThread"), result)
         self.assertEqual(["resolve", "delete"], result.get("mutationActions"))
-        self.assertGreaterEqual(result.get("threadLoads", 0), 3)
+        self.assertGreaterEqual(result.get("threadLoads", 0), 4)
         self.assertTrue(result.get("outdatedThread"), result)
         self.assertTrue(result.get("relocatedThread"), result)
         self.assertEqual(3, result.get("outdatedCount"), result)

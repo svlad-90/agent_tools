@@ -89,6 +89,8 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
             ).fetchone()
         assert json.loads(row[0])[0]["file_path"] == "src/service.py"
         assert "src/service.py:42 (new side)" in row[1]
+        assert f"Thread ID: {response['thread_ids'][0]}" in row[1]
+        assert "diff_report_review_reply" in row[1]
         assert row[2] == "queued"
     finally:
         handle.stop()

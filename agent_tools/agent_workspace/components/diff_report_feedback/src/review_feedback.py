@@ -102,20 +102,31 @@ def review_feedback_submission(
         report=report,
         report_path=report_path,
         items=items,
-        prompt=format_review_feedback_prompt(report, items),
+        prompt=format_review_feedback_prompt(task, report, submission_id, items),
     )
 
 
 def format_review_feedback_prompt(
+    task: str,
     report: str,
+    submission_id: str,
     items: Iterable[ReviewFeedbackItem],
 ) -> str:
+    materialized_items = tuple(items)
+    thread_ids = [
+        _review_thread_id(submission_id, index)
+        for index, _item in enumerate(materialized_items)
+    ]
     lines = [f"Review feedback from diff report {report}:"]
-    for index, item in enumerate(items, start=1):
+    for index, (thread_id, item) in enumerate(
+        zip(thread_ids, materialized_items),
+        start=1,
+    ):
         lines.extend(
             [
                 "",
                 f"{index}. {item.file_path}:{item.line} ({item.side} side)",
+                f"Thread ID: {thread_id}",
                 f"Feedback: {item.text}",
             ]
         )
@@ -126,6 +137,9 @@ def format_review_feedback_prompt(
         [
             "",
             "Please inspect every item, make the necessary changes, and report how each item was addressed.",
+            "Record each answer in its review thread with the Workspace MCP tool "
+            "diff_report_review_reply. Use the task and Thread ID shown above. "
+            f"Task: {task}. Do not resolve threads; that decision belongs to the user.",
         ]
     )
     return "\n".join(lines)
@@ -167,7 +181,7 @@ def accept_review_feedback_submission(
         ).fetchone()
         if row is None:
             raise RuntimeError("feedback idempotency record disappeared")
-        if row[:4] != (submission.task, submission.report, items_json, submission.prompt):
+        if row[:3] != (submission.task, submission.report, items_json):
             raise ReviewFeedbackConflictError("feedback id was already used for different content")
         _ensure_submission_threads(connection, submission)
         if row[4] == "queued":
@@ -432,6 +446,58 @@ def update_review_thread(
     if updated != 1:
         raise ReviewThreadNotFoundError("review thread was not found")
     return {"id": thread_id, "status": "deleted" if raw_action == "delete" else status}
+
+
+def append_review_thread_reply(
+    task_path: Path,
+    raw_thread_id: object,
+    raw_body: object,
+) -> dict[str, object]:
+    thread_id = _submission_id(raw_thread_id)
+    if not isinstance(raw_body, str) or not raw_body.strip():
+        raise ValueError("review reply must not be empty")
+    body = raw_body.strip()
+    if len(body) > REVIEW_FEEDBACK_MAX_TEXT:
+        raise ValueError("review reply is too long")
+    database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    if not database_path.is_file():
+        raise ReviewThreadNotFoundError("review thread was not found")
+    now = datetime.now(timezone.utc).isoformat()
+    message_id = str(uuid.uuid5(uuid.UUID(thread_id), f"assistant:{body}"))
+    with sqlite3.connect(database_path, timeout=5) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        _create_schema(connection)
+        thread = connection.execute(
+            "SELECT 1 FROM review_threads WHERE id = ? AND deleted_at IS NULL",
+            (thread_id,),
+        ).fetchone()
+        if thread is None:
+            raise ReviewThreadNotFoundError("review thread was not found")
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO review_messages (
+                id, thread_id, author, body, created_at
+            ) VALUES (?, ?, 'assistant', ?, ?)
+            """,
+            (message_id, thread_id, body, now),
+        )
+        row = connection.execute(
+            """
+            SELECT id, author, body, created_at
+            FROM review_messages
+            WHERE id = ? AND thread_id = ? AND deleted_at IS NULL
+            """,
+            (message_id, thread_id),
+        ).fetchone()
+    if row is None:
+        raise RuntimeError("review reply could not be stored")
+    return {
+        "id": row[0],
+        "thread_id": thread_id,
+        "author": row[1],
+        "body": row[2],
+        "created_at": row[3],
+    }
 
 
 def review_feedback_thread_ids(submission: ReviewFeedbackSubmission) -> list[str]:

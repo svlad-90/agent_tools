@@ -20,6 +20,7 @@ def review_feedback_script() -> str:
   let threadRequestInFlight = false;
   let threadReloadRequested = false;
   let loadedServerPort = null;
+  let threadsPayloadSignature = null;
 
   function feedbackServer() {
     const server = window.agentWorkspaceDiffFeedbackServer;
@@ -419,11 +420,16 @@ def review_feedback_script() -> str:
       if (!response.ok) {
         throw new Error(result.error || `HTTP ${response.status}`);
       }
+      const nextSignature = JSON.stringify(result.threads || []);
+      loadedServerPort = server.port;
+      if (nextSignature === threadsPayloadSignature) {
+        return;
+      }
+      threadsPayloadSignature = nextSignature;
       threads.clear();
       for (const thread of result.threads || []) {
         threads.set(thread.id, thread);
       }
-      loadedServerPort = server.port;
       renderThreads();
     } catch (error) {
       setStatus(`Could not load review threads: ${error.message || error}`, true);
@@ -617,6 +623,12 @@ def review_feedback_script() -> str:
     loadThreads(false);
   });
 
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") {
+      loadThreads(true);
+    }
+  });
+
   document.addEventListener("click", function (event) {
     const button = event.target.closest("[data-review-action]");
     if (!button) {
@@ -651,6 +663,11 @@ def review_feedback_script() -> str:
   ensureTray();
   updateReviewControls();
   loadThreads(false);
+  window.setInterval(function () {
+    if (document.visibilityState === "visible") {
+      loadThreads(true);
+    }
+  }, 5000);
 })();
 </script>
 """

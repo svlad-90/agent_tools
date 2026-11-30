@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
 
 from agent_tools.tools.diff_report.comments_compose import compose_comments_payload_with_diagnostics
 from agent_tools.tools.diff_report.comments_template import build_comments_template
@@ -9,6 +10,9 @@ from agent_tools.tools.diff_report.core import generate_report
 from agent_tools.tools.diff_report.core import generate_report_json
 from agent_tools.tools.diff_report.diff_source import load_diff_source
 from agent_tools.tools.diff_report.models import DiffReportError
+from agent_tools.agent_workspace.components.diff_report_feedback.api import (
+    append_review_thread_reply,
+)
 
 from .registry import JsonObject, McpTool, ToolContext, ToolResult
 from .registry import bool_arg, int_arg, optional_string_arg, resolve_workspace_path, string_arg
@@ -60,7 +64,38 @@ def diff_report_tools() -> list[McpTool]:
             input_schema=_compose_findings_input_schema(),
             handler=_diff_report_compose_findings,
         ),
+        McpTool(
+            name="diff_report_review_reply",
+            title="Diff Report Review Reply",
+            description=(
+                "Use after handling feedback delivered from a diff report. Appends "
+                "the assistant's answer to the specified durable review thread so "
+                "the user can read it in the report and decide whether to resolve it."
+            ),
+            input_schema=_review_reply_input_schema(),
+            handler=_diff_report_review_reply,
+        ),
     ]
+
+
+def _diff_report_review_reply(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    task_path = resolve_workspace_path(context.workspace, string_arg(arguments, "task"))
+    try:
+        relative = task_path.relative_to(context.workspace)
+    except ValueError as error:
+        return _error_result(error)
+    if len(relative.parts) != 2 or relative.parts[0] != "tasks" or not task_path.is_dir():
+        return _error_result(ValueError("task must reference an existing tasks/<task> directory"))
+    try:
+        message = append_review_thread_reply(
+            task_path,
+            string_arg(arguments, "thread_id"),
+            string_arg(arguments, "body"),
+        )
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+        return _error_result(error)
+    payload: JsonObject = {"task": relative.as_posix(), "message": message}
+    return _json_result(payload, f"review reply stored for {message['thread_id']}\n")
 
 
 def _diff_report_render(context: ToolContext, arguments: JsonObject) -> ToolResult:
@@ -351,5 +386,27 @@ def _compose_findings_input_schema() -> JsonObject:
         "type": "object",
         "properties": properties,
         "required": ["findings", "output_comments"],
+        "additionalProperties": False,
+    }
+
+
+def _review_reply_input_schema() -> JsonObject:
+    return {
+        "type": "object",
+        "properties": {
+            "task": {
+                "type": "string",
+                "description": "Workspace-relative tasks/<task> directory from the review prompt.",
+            },
+            "thread_id": {
+                "type": "string",
+                "description": "Review Thread ID from the delivered feedback item.",
+            },
+            "body": {
+                "type": "string",
+                "description": "Concise explanation of how this feedback item was addressed.",
+            },
+        },
+        "required": ["task", "thread_id", "body"],
         "additionalProperties": False,
     }

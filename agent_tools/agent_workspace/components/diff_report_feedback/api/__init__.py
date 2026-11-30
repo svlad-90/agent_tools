@@ -7,6 +7,7 @@ from ..src.server import start_diff_report_feedback_server
 from ..src.review_feedback import ReviewFeedbackDelivery
 from ..src.review_feedback import ReviewFeedbackItem
 from ..src.review_feedback import ReviewFeedbackSubmission
+from ..src.review_feedback import append_review_thread_reply
 
 __all__ = [
     "DIFF_REPORT_FEEDBACK_CAPABILITIES",
@@ -16,4 +17,5 @@ __all__ = [
     "ReviewFeedbackDelivery",
     "ReviewFeedbackItem",
     "ReviewFeedbackSubmission",
+    "append_review_thread_reply",
 ]
