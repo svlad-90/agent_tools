@@ -319,11 +319,15 @@ def review_feedback_script() -> str:
       if (!response.ok) {
         throw new Error(result.error || `HTTP ${response.status}`);
       }
-      drafts.clear();
-      submissionId = null;
-      removeRenderedDrafts();
-      const destination = result.destination ? ` to ${result.destination}` : "";
-      setStatus(result.status === "delivered" ? `Review sent${destination}` : "Review queued", false);
+      if (result.status === "delivered") {
+        drafts.clear();
+        submissionId = null;
+        removeRenderedDrafts();
+        const destination = result.destination ? ` to ${result.destination}` : "";
+        setStatus(`Review sent${destination}`, false);
+      } else {
+        setStatus("Agent is not safely idle. Review queued; retry Send later.", false);
+      }
     } catch (error) {
       setStatus(`Send failed: ${error.message || error}`, true);
     } finally {

@@ -52,7 +52,7 @@ class BrowserSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             diff_path = root / "change.patch"
-            output = root / "report.html"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
             diff_path.write_text(
                 "\n".join(
                     [
@@ -76,6 +76,16 @@ class BrowserSmokeTests(unittest.TestCase):
             result = _evaluate_in_browser(
                 output,
                 r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  const workspacePath = decodeURIComponent(window.location.pathname).split("/tasks/")[0];
+                  const nativeServer = {
+                    port: 8765,
+                    data: {
+                      ok: true,
+                      workspace: workspacePath,
+                      capabilities: ["review_feedback"],
+                    },
+                  };
                   window.agentWorkspaceDiffFeedbackServer = {
                     port: 8765,
                     data: {capabilities: ["review_feedback"]},
@@ -83,20 +93,36 @@ class BrowserSmokeTests(unittest.TestCase):
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
                     detail: window.agentWorkspaceDiffFeedbackServer,
                   }));
-                  let submitted = null;
+                  const submissions = [];
                   let resolveSubmit = null;
                   window.fetch = async function (url, options) {
+                    if (String(url).endsWith("/api/v1/handshake")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return nativeServer.data; },
+                      };
+                    }
                     if (!String(url).endsWith("/api/v1/review-feedback")) {
                       throw new Error("unexpected fetch: " + url);
                     }
-                    submitted = JSON.parse(options.body);
+                    submissions.push(JSON.parse(options.body));
+                    if (submissions.length > 1) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () {
+                          return {status: "delivered", destination: "codex:session-1"};
+                        },
+                      };
+                    }
                     return new Promise(function (resolve) {
                       resolveSubmit = function () {
                         resolve({
                           ok: true,
-                          status: 200,
+                          status: 202,
                           json: async function () {
-                            return {status: "delivered", destination: "codex:session-1"};
+                            return {status: "queued"};
                           },
                         });
                       };
@@ -120,8 +146,13 @@ class BrowserSmokeTests(unittest.TestCase):
                   const editorOpenedDuringSend = Boolean(document.querySelector(".review-editor-row"));
                   resolveSubmit();
                   await new Promise(resolve => setTimeout(resolve, 50));
+                  const pendingAfterQueue = Boolean(document.querySelector(".review-draft-card"));
+                  const queuedStatus = document.querySelector(".review-submit-status").textContent;
+                  document.querySelector("[data-review-action='send']").click();
+                  await new Promise(resolve => setTimeout(resolve, 50));
+                  const submitted = submissions[1];
                   return {
-                    pass: Boolean(submitted),
+                    pass: submissions.length === 2,
                     pendingText: pending && pending.textContent,
                     file: submitted && submitted.items[0].file,
                     line: submitted && submitted.items[0].line,
@@ -130,6 +161,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     hasReportToken: Boolean(submitted && submitted.report_token),
                     lockedDuringSend,
                     editorOpenedDuringSend,
+                    pendingAfterQueue,
+                    queuedStatus,
+                    sameSubmissionId: submissions[0].id === submissions[1].id,
                     status: document.querySelector(".review-submit-status").textContent,
                   };
                 })()""",
@@ -145,6 +179,9 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("hasReportToken"), result)
         self.assertTrue(result.get("lockedDuringSend"), result)
         self.assertFalse(result.get("editorOpenedDuringSend"), result)
+        self.assertTrue(result.get("pendingAfterQueue"), result)
+        self.assertIn("retry Send later", result.get("queuedStatus", ""))
+        self.assertTrue(result.get("sameSubmissionId"), result)
         self.assertEqual("Review sent to codex:session-1", result.get("status"))
 
     def test_report_json_self_test_runs_in_browser(self) -> None:

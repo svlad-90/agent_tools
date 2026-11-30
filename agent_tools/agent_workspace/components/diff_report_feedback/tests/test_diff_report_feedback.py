@@ -56,24 +56,25 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
     report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
     report.parent.mkdir(parents=True)
     report.write_text(_report_html("report-secret"), encoding="utf-8")
+    payload = {
+        "id": str(uuid.uuid4()),
+        "report": report.as_uri(),
+        "report_token": "report-secret",
+        "items": [
+            {
+                "file": "src/service.py",
+                "line": 42,
+                "side": "new",
+                "text": "Handle the empty value here.",
+                "code": "value = parse(raw)",
+            }
+        ],
+    }
     handle = start_diff_report_feedback_server(tmp_path, port=0)
     try:
         response = _json_post(
             f"{handle.base_url}/api/v1/review-feedback",
-            {
-                "id": str(uuid.uuid4()),
-                "report": report.as_uri(),
-                "report_token": "report-secret",
-                "items": [
-                    {
-                        "file": "src/service.py",
-                        "line": 42,
-                        "side": "new",
-                        "text": "Handle the empty value here.",
-                        "code": "value = parse(raw)",
-                    }
-                ],
-            },
+            payload,
             expected_status=202,
         )
 
@@ -90,6 +91,29 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
         assert row[2] == "queued"
     finally:
         handle.stop()
+
+    delivered = []
+
+    def deliver(submission):
+        delivered.append(submission)
+        return ReviewFeedbackDelivery("delivered", "codex:session-8")
+
+    retry_handle = start_diff_report_feedback_server(
+        tmp_path,
+        port=0,
+        review_feedback_sink=deliver,
+    )
+    try:
+        retried = _json_post(
+            f"{retry_handle.base_url}/api/v1/review-feedback",
+            payload,
+            expected_status=200,
+        )
+        assert retried["status"] == "delivered"
+        assert retried["destination"] == "codex:session-8"
+        assert len(delivered) == 1
+    finally:
+        retry_handle.stop()
 
 
 def test_diff_report_feedback_server_delivers_review_feedback_to_sink(tmp_path: Path) -> None:

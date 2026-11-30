@@ -158,12 +158,23 @@ def accept_review_feedback_submission(
             """,
             (submission.submission_id,),
         ).fetchone()
-    if row is None:
-        raise RuntimeError("feedback idempotency record disappeared")
-    if row[:4] != (submission.task, submission.report, items_json, submission.prompt):
-        raise ReviewFeedbackConflictError("feedback id was already used for different content")
-    status = "queued" if row[4] == "accepted" else str(row[4])
-    return database_path, ReviewFeedbackDelivery(status, row[5], row[6])
+        if row is None:
+            raise RuntimeError("feedback idempotency record disappeared")
+        if row[:4] != (submission.task, submission.report, items_json, submission.prompt):
+            raise ReviewFeedbackConflictError("feedback id was already used for different content")
+        if row[4] == "queued":
+            claimed = connection.execute(
+                """
+                UPDATE submissions
+                SET delivery_status = 'accepted', destination = NULL, error = NULL
+                WHERE id = ? AND delivery_status = 'queued'
+                """,
+                (submission.submission_id,),
+            ).rowcount
+            if claimed == 1:
+                return database_path, None
+        status = "queued" if row[4] == "accepted" else str(row[4])
+        return database_path, ReviewFeedbackDelivery(status, row[5], row[6])
 
 
 def complete_review_feedback_submission(
