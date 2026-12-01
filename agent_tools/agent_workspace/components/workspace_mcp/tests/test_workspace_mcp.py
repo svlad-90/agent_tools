@@ -1677,6 +1677,9 @@ def test_workspace_mcp_diff_report_records_agent_review_reply(tmp_path: Path) ->
     from agent_tools.agent_workspace.components.diff_report_feedback.src.review_feedback import (
         review_feedback_thread_ids,
     )
+    from agent_tools.agent_workspace.components.diff_report_feedback.api import (
+        start_diff_report_feedback_server,
+    )
 
     task = tmp_path / "tasks" / "sample"
     report = task / "report" / "diff" / "review.html"
@@ -1712,10 +1715,15 @@ def test_workspace_mcp_diff_report_records_agent_review_reply(tmp_path: Path) ->
         "body": "Added an explicit empty-value guard and regression coverage.",
     }
 
-    response = _mcp_call(server, "diff_report_review_reply", arguments)
-    repeated = _mcp_call(server, "diff_report_review_reply", arguments)
+    feedback_handle = start_diff_report_feedback_server(tmp_path)
+    try:
+        response = _mcp_call(server, "diff_report_review_reply", arguments)
+        repeated = _mcp_call(server, "diff_report_review_reply", arguments)
+    finally:
+        feedback_handle.stop()
 
     assert response["result"]["isError"] is False
+    assert response["result"]["structuredContent"]["notified"] is True
     assert repeated["result"]["structuredContent"] == response["result"]["structuredContent"]
     database = report.parent / "review-feedback.sqlite3"
     with sqlite3.connect(database) as connection:

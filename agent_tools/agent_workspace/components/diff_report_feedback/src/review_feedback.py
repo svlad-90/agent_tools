@@ -170,6 +170,7 @@ def accept_review_feedback_submission(
         ).rowcount
         if inserted:
             _ensure_submission_threads(connection, submission)
+            _bump_review_revision(connection, submission.report)
             return database_path, None
         row = connection.execute(
             """
@@ -217,6 +218,8 @@ def complete_review_feedback_submission(
                 submission.submission_id,
             ),
         ).rowcount
+        if updated == 1:
+            _bump_review_revision(connection, submission.report)
     if updated != 1:
         raise RuntimeError("feedback delivery state could not be updated")
 
@@ -332,6 +335,14 @@ def _create_schema(connection: sqlite3.Connection) -> None:
         )
         """
     )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS review_report_revisions (
+            report TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL
+        )
+        """
+    )
     migrated = connection.execute(
         "SELECT 1 FROM review_schema_metadata WHERE key = 'threads_backfill_v1'"
     ).fetchone()
@@ -406,6 +417,23 @@ def list_review_threads(
     return report, threads
 
 
+def authorized_review_report(
+    workspace: Path,
+    raw_report: object,
+    raw_token: object,
+) -> tuple[Path, Path, str]:
+    report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
+    return report_path, task_path, report_path.relative_to(task_path).as_posix()
+
+
+def review_report_token(report_path: Path) -> str:
+    parser = _ReviewFeedbackTokenParser()
+    parser.feed(report_path.read_text(encoding="utf-8"))
+    if parser.token is None:
+        raise ValueError("diff report does not contain a review feedback token")
+    return parser.token
+
+
 def update_review_thread(
     workspace: Path,
     raw_report: object,
@@ -443,6 +471,8 @@ def update_review_thread(
                 """,
                 (status, now, thread_id, report),
             ).rowcount
+        if updated == 1:
+            _bump_review_revision(connection, report)
     if updated != 1:
         raise ReviewThreadNotFoundError("review thread was not found")
     return {"id": thread_id, "status": "deleted" if raw_action == "delete" else status}
@@ -468,19 +498,21 @@ def append_review_thread_reply(
         connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
         thread = connection.execute(
-            "SELECT 1 FROM review_threads WHERE id = ? AND deleted_at IS NULL",
+            "SELECT report FROM review_threads WHERE id = ? AND deleted_at IS NULL",
             (thread_id,),
         ).fetchone()
         if thread is None:
             raise ReviewThreadNotFoundError("review thread was not found")
-        connection.execute(
+        inserted = connection.execute(
             """
             INSERT OR IGNORE INTO review_messages (
                 id, thread_id, author, body, created_at
             ) VALUES (?, ?, 'assistant', ?, ?)
             """,
             (message_id, thread_id, body, now),
-        )
+        ).rowcount
+        if inserted == 1:
+            _bump_review_revision(connection, str(thread[0]))
         row = connection.execute(
             """
             SELECT id, author, body, created_at
@@ -494,10 +526,41 @@ def append_review_thread_reply(
     return {
         "id": row[0],
         "thread_id": thread_id,
+        "report": thread[0],
         "author": row[1],
         "body": row[2],
         "created_at": row[3],
     }
+
+
+def review_report_revision(task_path: Path, report: str) -> int:
+    database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    if not database_path.is_file():
+        return 0
+    with sqlite3.connect(database_path, timeout=5) as connection:
+        try:
+            row = connection.execute(
+                "SELECT revision FROM review_report_revisions WHERE report = ?",
+                (report,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            _create_schema(connection)
+            row = connection.execute(
+                "SELECT revision FROM review_report_revisions WHERE report = ?",
+                (report,),
+            ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _bump_review_revision(connection: sqlite3.Connection, report: str) -> None:
+    connection.execute(
+        """
+        INSERT INTO review_report_revisions (report, revision)
+        VALUES (?, 1)
+        ON CONFLICT(report) DO UPDATE SET revision = revision + 1
+        """,
+        (report,),
+    )
 
 
 def review_feedback_thread_ids(submission: ReviewFeedbackSubmission) -> list[str]:
@@ -617,9 +680,8 @@ def _submission_id(raw_submission_id: object) -> str:
 def _verify_report_token(report_path: Path, raw_token: object) -> None:
     if not isinstance(raw_token, str) or not raw_token:
         raise ValueError("report token is required")
-    parser = _ReviewFeedbackTokenParser()
-    parser.feed(report_path.read_text(encoding="utf-8"))
-    if parser.token is None or not secrets.compare_digest(raw_token, parser.token):
+    token = review_report_token(report_path)
+    if not secrets.compare_digest(raw_token, token):
         raise ValueError("report token does not match the diff report")
 
 

@@ -6,8 +6,10 @@ from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
 import sqlite3
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs
 from urllib.parse import urlparse
@@ -25,10 +27,12 @@ from .review_feedback import ReviewFeedbackSink
 from .review_feedback import ReviewFeedbackSubmission
 from .review_feedback import ReviewThreadNotFoundError
 from .review_feedback import accept_review_feedback_submission
+from .review_feedback import authorized_review_report
 from .review_feedback import complete_review_feedback_submission
 from .review_feedback import list_review_threads
 from .review_feedback import review_feedback_submission
 from .review_feedback import review_feedback_thread_ids
+from .review_feedback import review_report_revision
 from .review_feedback import update_review_thread
 
 
@@ -38,6 +42,7 @@ DIFF_REPORT_FEEDBACK_CAPABILITIES = (
     "agent_diagram_plantuml",
     "agent_diagram_preview",
     "review_feedback",
+    "review_feedback_events",
 )
 DIFF_REPORT_FEEDBACK_PORTS = tuple(range(8765, 8770))
 _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
@@ -48,7 +53,7 @@ _ARTIFACT_ROOTS = ("tasks/*/report/drawio",)
 
 @dataclass(frozen=True)
 class DiffReportFeedbackServerHandle:
-    server: ThreadingHTTPServer
+    server: DiffReportFeedbackServer
     thread: threading.Thread
     host: str
     port: int
@@ -58,6 +63,7 @@ class DiffReportFeedbackServerHandle:
         return f"http://{self.host}:{self.port}"
 
     def stop(self) -> None:
+        self.server.review_events.close()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
@@ -76,6 +82,62 @@ class DiffReportFeedbackServer(ThreadingHTTPServer):
         self.workspace = workspace.resolve()
         self.capabilities = DIFF_REPORT_FEEDBACK_CAPABILITIES
         self.review_feedback_sink = review_feedback_sink
+        self.review_events = ReviewEventHub()
+
+
+class ReviewEventHub:
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._versions: dict[str, int] = {}
+        self._closed = False
+        self._active_streams = 0
+        self._connections: set[socket.socket] = set()
+
+    def current(self, report_path: Path) -> int:
+        with self._condition:
+            return self._versions.get(str(report_path), 0)
+
+    def publish(self, report_path: Path) -> None:
+        key = str(report_path)
+        with self._condition:
+            if self._closed:
+                return
+            self._versions[key] = self._versions.get(key, 0) + 1
+            self._condition.notify_all()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            for connection in tuple(self._connections):
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            self._condition.wait_for(lambda: self._active_streams == 0, timeout=1.0)
+
+    def open_stream(self, connection: socket.socket) -> bool:
+        with self._condition:
+            if self._closed:
+                return False
+            self._active_streams += 1
+            self._connections.add(connection)
+            return True
+
+    def close_stream(self, connection: socket.socket) -> None:
+        with self._condition:
+            self._active_streams -= 1
+            self._connections.discard(connection)
+            self._condition.notify_all()
+
+    def wait(self, report_path: Path, version: int, timeout: float) -> tuple[int, bool]:
+        key = str(report_path)
+        with self._condition:
+            self._condition.wait_for(
+                lambda: self._closed or self._versions.get(key, 0) != version,
+                timeout=timeout,
+            )
+            return self._versions.get(key, 0), self._closed
 
 
 class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
@@ -98,6 +160,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/review-threads":
             self._handle_get_review_threads(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/v1/review-events":
+            self._handle_review_events(parse_qs(parsed.query))
+            return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def do_PUT(self) -> None:
@@ -117,6 +182,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/v1/review-feedback":
             self._handle_review_feedback()
+            return
+        if parsed.path == "/api/v1/review-events/notify":
+            self._handle_notify_review_events()
             return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -187,6 +255,7 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
+        self.server.review_events.publish(submission.report_path)
         self._send_review_feedback_response(submission, delivery, queue_path)
 
     def _handle_get_review_threads(self, query: dict[str, list[str]]) -> None:
@@ -219,13 +288,88 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                 payload.get("id"),
                 payload.get("action"),
             )
+            report_path, _task_path, _report = authorized_review_report(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+            )
         except ReviewThreadNotFoundError as error:
             self._send_json({"error": str(error)}, HTTPStatus.NOT_FOUND)
             return
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, sqlite3.Error) as error:
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             return
+        self.server.review_events.publish(report_path)
         self._send_json({"ok": True, "thread": thread})
+
+    def _handle_notify_review_events(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("review event payload must be an object")
+            report_path, _task_path, report = authorized_review_report(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.server.review_events.publish(report_path)
+        self._send_json({"ok": True, "report": report})
+
+    def _handle_review_events(self, query: dict[str, list[str]]) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            report_path, task_path, report = authorized_review_report(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                self._single_query_value(query, "report_token"),
+            )
+        except (OSError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        if not self.server.review_events.open_stream(self.connection):
+            self._send_json({"error": "review event server is stopping"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        try:
+            self.close_connection = True
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self._send_cors_headers()
+            self.end_headers()
+            version = self.server.review_events.current(report_path)
+            revision = review_report_revision(task_path, report)
+            last_keepalive = time.monotonic()
+            self.wfile.write(b"event: ready\ndata: {}\n\n")
+            self.wfile.flush()
+            while True:
+                next_version, closed = self.server.review_events.wait(report_path, version, 2.0)
+                if closed:
+                    return
+                next_revision = review_report_revision(task_path, report)
+                changed = next_version != version or next_revision != revision
+                version = next_version
+                revision = next_revision
+                if changed:
+                    self.wfile.write(b"event: review-threads\ndata: {}\n\n")
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+                elif time.monotonic() - last_keepalive >= 15.0:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        finally:
+            self.server.review_events.close_stream(self.connection)
 
     def _send_review_feedback_response(
         self,

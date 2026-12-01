@@ -89,18 +89,39 @@ class BrowserSmokeTests(unittest.TestCase):
                     data: {
                       ok: true,
                       workspace: workspacePath,
-                      capabilities: ["review_feedback"],
+                      capabilities: ["review_feedback", "review_feedback_events"],
                     },
                   };
                   window.agentWorkspaceDiffFeedbackServer = {
                     port: 8765,
-                    data: {capabilities: ["review_feedback"]},
+                    data: {capabilities: ["review_feedback", "review_feedback_events"]},
                   };
                   const submissions = [];
                   const mutations = [];
                   let resolveSubmit = null;
                   let resolveFirstThreadLoad = null;
                   let threadLoads = 0;
+                  const eventSources = [];
+                  class FakeEventSource {
+                    static CLOSED = 2;
+                    constructor(url) {
+                      this.url = String(url);
+                      this.readyState = 1;
+                      this.listeners = new Map();
+                      eventSources.push(this);
+                    }
+                    addEventListener(name, callback) {
+                      this.listeners.set(name, callback);
+                    }
+                    close() {
+                      this.readyState = FakeEventSource.CLOSED;
+                    }
+                    emit(name) {
+                      const callback = this.listeners.get(name);
+                      if (callback) callback(new Event(name));
+                    }
+                  }
+                  window.EventSource = FakeEventSource;
                   window.fetch = async function (url, options) {
                     if (String(url).endsWith("/api/v1/handshake")) {
                       return {
@@ -257,6 +278,12 @@ class BrowserSmokeTests(unittest.TestCase):
                   }
                   add.click();
                   const input = document.querySelector(".review-editor-input");
+                  const focusedBeforeServerRefresh = document.activeElement === input;
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+                    detail: window.agentWorkspaceDiffFeedbackServer,
+                  }));
+                  const focusedAfterServerRefresh = document.activeElement === input;
+                  const enabledAfterServerRefresh = !input.disabled;
                   input.value = "Please keep the old behavior.";
                   document.querySelector("[data-review-action='save']").click();
                   const pending = document.querySelector(".review-draft-card");
@@ -282,6 +309,14 @@ class BrowserSmokeTests(unittest.TestCase):
                   const assistantReply = document.querySelector(
                     ".review-thread-card.is-current .review-thread-message.is-assistant"
                   ).textContent;
+                  const loadsBeforeEvent = threadLoads;
+                  eventSources[0].emit("review-threads");
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const eventTriggeredLoad = threadLoads > loadsBeforeEvent;
+                  const loadsBeforeReady = threadLoads;
+                  eventSources[0].emit("ready");
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const readyTriggeredLoad = threadLoads > loadsBeforeReady;
                   document.dispatchEvent(new Event("visibilitychange"));
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const stableThreadNode = currentThreadNode === document.querySelector(
@@ -306,6 +341,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     side: submitted && submitted.items[0].side,
                     text: submitted && submitted.items[0].text,
                     hasReportToken: Boolean(submitted && submitted.report_token),
+                    focusedBeforeServerRefresh,
+                    focusedAfterServerRefresh,
+                    enabledAfterServerRefresh,
                     lockedDuringSend,
                     editorOpenedDuringSend,
                     pendingAfterQueue,
@@ -313,6 +351,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     sameSubmissionId: submissions[0].id === submissions[1].id,
                     renderedThread,
                     stableThreadNode,
+                    eventTriggeredLoad,
+                    readyTriggeredLoad,
+                    eventSourceUrl: eventSources[0] && eventSources[0].url,
                     assistantReply,
                     resolvedThread,
                     deletedThread: !document.querySelector(".review-thread-card.is-current"),
@@ -336,6 +377,9 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertEqual("new", result.get("side"))
         self.assertEqual("Please keep the old behavior.", result.get("text"))
         self.assertTrue(result.get("hasReportToken"), result)
+        self.assertTrue(result.get("focusedBeforeServerRefresh"), result)
+        self.assertTrue(result.get("focusedAfterServerRefresh"), result)
+        self.assertTrue(result.get("enabledAfterServerRefresh"), result)
         self.assertTrue(result.get("lockedDuringSend"), result)
         self.assertFalse(result.get("editorOpenedDuringSend"), result)
         self.assertTrue(result.get("pendingAfterQueue"), result)
@@ -343,6 +387,9 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("sameSubmissionId"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertTrue(result.get("stableThreadNode"), result)
+        self.assertTrue(result.get("eventTriggeredLoad"), result)
+        self.assertTrue(result.get("readyTriggeredLoad"), result)
+        self.assertIn("/api/v1/review-events?", result.get("eventSourceUrl", ""))
         self.assertIn("Implemented the requested guard.", result.get("assistantReply", ""))
         self.assertTrue(result.get("resolvedThread"), result)
         self.assertTrue(result.get("deletedThread"), result)

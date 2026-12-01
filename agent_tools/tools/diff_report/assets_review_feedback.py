@@ -21,6 +21,8 @@ def review_feedback_script() -> str:
   let threadReloadRequested = false;
   let loadedServerPort = null;
   let threadsPayloadSignature = null;
+  let reviewEventSource = null;
+  let reviewEventSourcePort = null;
 
   function feedbackServer() {
     const server = window.agentWorkspaceDiffFeedbackServer;
@@ -442,6 +444,41 @@ def review_feedback_script() -> str:
     }
   }
 
+  function connectThreadEvents() {
+    const server = feedbackServer();
+    if (
+      !server
+      || !server.data.capabilities.includes("review_feedback_events")
+      || typeof window.EventSource !== "function"
+    ) {
+      return;
+    }
+    if (
+      reviewEventSource
+      && reviewEventSourcePort === server.port
+      && reviewEventSource.readyState !== window.EventSource.CLOSED
+    ) {
+      return;
+    }
+    if (reviewEventSource) {
+      reviewEventSource.close();
+    }
+    const query = new URLSearchParams({
+      report: window.location.href,
+      report_token: tokenMeta.content,
+    });
+    reviewEventSource = new window.EventSource(
+      `http://127.0.0.1:${server.port}/api/v1/review-events?${query.toString()}`
+    );
+    reviewEventSourcePort = server.port;
+    reviewEventSource.addEventListener("ready", function () {
+      loadThreads(true);
+    });
+    reviewEventSource.addEventListener("review-threads", function () {
+      loadThreads(true);
+    });
+  }
+
   async function updateThread(threadId, action) {
     const server = feedbackServer();
     if (!server || threadRequestInFlight) {
@@ -528,7 +565,8 @@ def review_feedback_script() -> str:
       ".review-editor [data-review-action], .review-editor-input, "
       + ".review-draft-row [data-review-action], .review-thread-card [data-review-action]"
     )) {
-      control.disabled = sendInFlight || threadRequestInFlight;
+      const threadControl = Boolean(control.closest(".review-thread-card"));
+      control.disabled = sendInFlight || (threadControl && threadRequestInFlight);
     }
     updateTray();
   }
@@ -621,11 +659,13 @@ def review_feedback_script() -> str:
   document.addEventListener("agent-workspace-feedback-server", function () {
     updateReviewControls();
     loadThreads(false);
+    connectThreadEvents();
   });
 
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "visible") {
       loadThreads(true);
+      connectThreadEvents();
     }
   });
 
@@ -663,11 +703,7 @@ def review_feedback_script() -> str:
   ensureTray();
   updateReviewControls();
   loadThreads(false);
-  window.setInterval(function () {
-    if (document.visibilityState === "visible") {
-      loadThreads(true);
-    }
-  }, 5000);
+  connectThreadEvents();
 })();
 </script>
 """

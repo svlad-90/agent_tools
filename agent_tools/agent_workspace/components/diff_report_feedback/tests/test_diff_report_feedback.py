@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -27,6 +28,7 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
             "agent_diagram_plantuml",
             "agent_diagram_preview",
             "review_feedback",
+            "review_feedback_events",
         ]
         assert handshake["artifact_roots"] == ["tasks/*/report/drawio"]
         assert handshake["review_feedback"]["delivery"] == "queue"
@@ -360,6 +362,114 @@ def test_diff_report_feedback_server_backfills_legacy_submissions(tmp_path: Path
         assert repeated["status"] == "delivered"
     finally:
         handle.stop()
+
+
+def test_diff_report_feedback_server_streams_review_events(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    query = urllib.parse.urlencode(
+        {"report": report.as_uri(), "report_token": "report-secret"}
+    )
+    stream = urllib.request.urlopen(
+        f"{handle.base_url}/api/v1/review-events?{query}",
+        timeout=5,
+    )
+    try:
+        assert stream.readline() == b"event: ready\n"
+        assert stream.readline() == b"data: {}\n"
+        assert stream.readline() == b"\n"
+
+        notified = _json_post(
+            f"{handle.base_url}/api/v1/review-events/notify",
+            {"report": report.as_uri(), "report_token": "report-secret"},
+            expected_status=200,
+        )
+
+        assert notified["ok"] is True
+        assert notified["report"] == "report/diff/review.html"
+        assert stream.readline() == b"event: review-threads\n"
+        assert stream.readline() == b"data: {}\n"
+        assert stream.readline() == b"\n"
+    finally:
+        stream.close()
+        handle.stop()
+
+
+def test_diff_report_feedback_server_reconciles_cross_process_reply(tmp_path: Path) -> None:
+    from agent_tools.agent_workspace.components.diff_report_feedback.src.review_feedback import (
+        accept_review_feedback_submission,
+        append_review_thread_reply,
+        review_feedback_submission,
+        review_feedback_thread_ids,
+    )
+
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission = review_feedback_submission(
+        tmp_path,
+        {
+            "id": str(uuid.uuid4()),
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [
+                {"file": "app.py", "line": 3, "side": "new", "text": "Check this."}
+            ],
+        },
+    )
+    accept_review_feedback_submission(submission)
+    thread_id = review_feedback_thread_ids(submission)[0]
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    query = urllib.parse.urlencode(
+        {"report": report.as_uri(), "report_token": "report-secret"}
+    )
+    stream = urllib.request.urlopen(
+        f"{handle.base_url}/api/v1/review-events?{query}",
+        timeout=5,
+    )
+    try:
+        assert stream.readline() == b"event: ready\n"
+        assert stream.readline() == b"data: {}\n"
+        assert stream.readline() == b"\n"
+
+        append_review_thread_reply(
+            report.parents[2],
+            thread_id,
+            "Stored without sending an HTTP notify.",
+        )
+
+        assert stream.readline() == b"event: review-threads\n"
+        assert stream.readline() == b"data: {}\n"
+        assert stream.readline() == b"\n"
+    finally:
+        stream.close()
+        handle.stop()
+
+
+def test_diff_report_feedback_server_stop_closes_open_review_stream(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    query = urllib.parse.urlencode(
+        {"report": report.as_uri(), "report_token": "report-secret"}
+    )
+    stream = urllib.request.urlopen(
+        f"{handle.base_url}/api/v1/review-events?{query}",
+        timeout=5,
+    )
+    assert stream.readline() == b"event: ready\n"
+    assert stream.readline() == b"data: {}\n"
+    assert stream.readline() == b"\n"
+
+    started = time.monotonic()
+    handle.stop()
+
+    assert time.monotonic() - started < 2.0
+    assert stream.readline() == b""
+    stream.close()
 
 
 def test_diff_report_feedback_server_rejects_unauthorized_or_external_review_feedback(

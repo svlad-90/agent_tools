@@ -83,9 +83,11 @@ class AssetContractTests(unittest.TestCase):
             "context_before",
             "resolve-thread",
             "delete-thread",
+            "/api/v1/review-events?",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, script)
+        self.assertNotIn("window.setInterval", script)
 
         feedback = feedback_script()
         self.assertIn("reviewFeedbackServerMatchesReport(result.data)", feedback)
