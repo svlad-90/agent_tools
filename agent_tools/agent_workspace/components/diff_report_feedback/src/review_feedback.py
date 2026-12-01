@@ -19,8 +19,21 @@ REVIEW_FEEDBACK_DATABASE_FILE = "review-feedback.sqlite3"
 REVIEW_FEEDBACK_TOKEN_META_NAME = "agent-workspace-review-feedback-token"
 REVIEW_FEEDBACK_VERSION_META_NAME = "agent-workspace-review-feedback-version"
 REVIEW_FEEDBACK_MAX_ITEMS = 50
+REVIEW_FEEDBACK_MAX_TARGETS = 20
 REVIEW_FEEDBACK_MAX_TEXT = 8_000
 REVIEW_FEEDBACK_MAX_CODE = 16_000
+
+
+@dataclass(frozen=True)
+class ReviewFeedbackTarget:
+    file_path: str
+    line: int
+    end_line: int
+    side: str
+    code: str = ""
+    anchor_format: str = "diff-v1"
+    context_before: tuple[str, ...] = ()
+    context_after: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -33,6 +46,7 @@ class ReviewFeedbackItem:
     anchor_format: str = "diff-v1"
     context_before: tuple[str, ...] = ()
     context_after: tuple[str, ...] = ()
+    targets: tuple[ReviewFeedbackTarget, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -142,16 +156,17 @@ def format_review_feedback_prompt(
         lines.extend(
             [
                 "",
-                f"{index}. {item.file_path}:{item.line} ({item.side} side)",
+                f"{index}. {_format_review_targets(item)}",
                 f"Thread ID: {thread_id}",
                 "Assistant Reply ID: "
                 f"{_review_assistant_reply_id(thread_id, f'submission:{submission_id}')}",
                 f"Feedback: {item.text}",
             ]
         )
-        if item.code:
-            lines.append("Code:")
-            lines.extend(f"    {line}" for line in item.code.splitlines())
+        for target_index, target in enumerate(_item_targets(item), start=1):
+            if target.code:
+                lines.append(f"Block {target_index} code:")
+                lines.extend(f"    {line}" for line in target.code.splitlines())
     lines.extend(
         [
             "",
@@ -264,6 +279,9 @@ def _items_json(items: Iterable[ReviewFeedbackItem]) -> str:
             value["context_after"] = item.context_after
         if item.anchor_format != "diff-v1":
             value["anchor_format"] = item.anchor_format
+        targets = _item_targets(item)
+        if len(targets) > 1 or targets[0].end_line != targets[0].line:
+            value["targets"] = [_stored_target_value(target) for target in targets]
         encoded.append(value)
     return json.dumps(
         encoded,
@@ -302,6 +320,7 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             anchor_format TEXT NOT NULL DEFAULT 'diff-v1',
             context_before_json TEXT NOT NULL,
             context_after_json TEXT NOT NULL,
+            targets_json TEXT NOT NULL DEFAULT '[]',
             status TEXT NOT NULL DEFAULT 'open',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -327,6 +346,20 @@ def _create_schema(connection: sqlite3.Connection) -> None:
                 for row in connection.execute("PRAGMA table_info(review_threads)")
             }
             if "anchor_format" not in migrated_columns:
+                raise
+    if "targets_json" not in columns:
+        try:
+            connection.execute(
+                """
+                ALTER TABLE review_threads
+                ADD COLUMN targets_json TEXT NOT NULL DEFAULT '[]'
+                """
+            )
+        except sqlite3.OperationalError:
+            migrated_columns = {
+                str(row[1]) for row in connection.execute("PRAGMA table_info(review_threads)")
+            }
+            if "targets_json" not in migrated_columns:
                 raise
     connection.execute(
         """
@@ -413,6 +446,7 @@ def list_review_threads(
                    review_threads.side, review_threads.code,
                    review_threads.anchor_format,
                    review_threads.context_before_json, review_threads.context_after_json,
+                   review_threads.targets_json,
                    review_threads.status, review_threads.created_at,
                    review_threads.updated_at, submissions.delivery_status
             FROM review_threads
@@ -433,6 +467,22 @@ def list_review_threads(
                 """,
                 (row["id"],),
             ).fetchall()
+            stored_targets = json.loads(row["targets_json"])
+            if stored_targets:
+                targets = [_public_target_value(_stored_target(target)) for target in stored_targets]
+            else:
+                targets = [
+                    {
+                        "file": row["file_path"],
+                        "line": row["original_line"],
+                        "end_line": row["original_line"],
+                        "side": row["side"],
+                        "code": row["code"],
+                        "anchor_format": row["anchor_format"],
+                        "context_before": json.loads(row["context_before_json"]),
+                        "context_after": json.loads(row["context_after_json"]),
+                    }
+                ]
             threads.append(
                 {
                     "id": row["id"],
@@ -444,6 +494,7 @@ def list_review_threads(
                     "anchor_format": row["anchor_format"],
                     "context_before": json.loads(row["context_before_json"]),
                     "context_after": json.loads(row["context_after_json"]),
+                    "targets": targets,
                     "status": row["status"],
                     "delivery_status": row["delivery_status"],
                     "created_at": row["created_at"],
@@ -786,9 +837,9 @@ def _ensure_threads(
             """
             INSERT OR IGNORE INTO review_threads (
                 id, submission_id, report, file_path, original_line, side, code,
-                anchor_format, context_before_json, context_after_json, status,
+                anchor_format, context_before_json, context_after_json, targets_json, status,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
             """,
             (
                 thread_id,
@@ -801,6 +852,11 @@ def _ensure_threads(
                 item.anchor_format,
                 json.dumps(item.context_before, ensure_ascii=False),
                 json.dumps(item.context_after, ensure_ascii=False),
+                json.dumps(
+                    [_stored_target_value(target) for target in _item_targets(item)],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
                 submitted_at,
                 submitted_at,
             ),
@@ -835,6 +891,7 @@ def _backfill_review_threads(connection: sqlite3.Connection) -> None:
 def _stored_feedback_item(raw: object) -> ReviewFeedbackItem:
     if not isinstance(raw, dict):
         raise ValueError("stored feedback item must be an object")
+    targets = tuple(_stored_target(target) for target in raw.get("targets", ()))
     return ReviewFeedbackItem(
         file_path=str(raw["file_path"]),
         line=int(raw["line"]),
@@ -844,6 +901,7 @@ def _stored_feedback_item(raw: object) -> ReviewFeedbackItem:
         anchor_format=str(raw.get("anchor_format", "diff-v1")),
         context_before=tuple(raw.get("context_before", ())),
         context_after=tuple(raw.get("context_after", ())),
+        targets=targets,
     )
 
 
@@ -911,10 +969,45 @@ def _resolve_report_path(workspace: Path, raw_report: object) -> tuple[Path, Pat
 def _review_feedback_item(raw: object) -> ReviewFeedbackItem:
     if not isinstance(raw, dict):
         raise ValueError("each feedback item must be an object")
-    file_path = raw.get("file")
-    line = raw.get("line")
-    side = raw.get("side")
     text = raw.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("feedback text must not be empty")
+    if len(text) > REVIEW_FEEDBACK_MAX_TEXT:
+        raise ValueError("feedback text is too long")
+    raw_targets = raw.get("targets")
+    if raw_targets is None:
+        targets = (_review_feedback_target(raw),)
+    else:
+        if (
+            not isinstance(raw_targets, list)
+            or not raw_targets
+            or len(raw_targets) > REVIEW_FEEDBACK_MAX_TARGETS
+        ):
+            raise ValueError(
+                f"feedback targets must contain 1 to {REVIEW_FEEDBACK_MAX_TARGETS} blocks"
+            )
+        targets = tuple(_review_feedback_target(target) for target in raw_targets)
+    primary = targets[0]
+    return ReviewFeedbackItem(
+        primary.file_path,
+        primary.line,
+        primary.side,
+        text.strip(),
+        primary.code,
+        primary.anchor_format,
+        primary.context_before,
+        primary.context_after,
+        targets,
+    )
+
+
+def _review_feedback_target(raw: object) -> ReviewFeedbackTarget:
+    if not isinstance(raw, dict):
+        raise ValueError("each feedback target must be an object")
+    file_path = raw.get("file", raw.get("file_path"))
+    line = raw.get("line")
+    end_line = raw.get("end_line", line)
+    side = raw.get("side")
     code = raw.get("code", "")
     anchor_format = raw.get("anchor_format", "diff-v1")
     context_before = _context_lines(raw.get("context_before", []))
@@ -928,26 +1021,92 @@ def _review_feedback_item(raw: object) -> ReviewFeedbackItem:
         raise ValueError("feedback file must be a repository-relative path")
     if not isinstance(line, int) or isinstance(line, bool) or line < 1:
         raise ValueError("feedback line must be a positive integer")
+    if not isinstance(end_line, int) or isinstance(end_line, bool) or end_line < line:
+        raise ValueError("feedback end line must be at or after the start line")
     if side not in {"old", "new"}:
         raise ValueError("feedback side must be old or new")
-    if not isinstance(text, str) or not text.strip():
-        raise ValueError("feedback text must not be empty")
-    if len(text) > REVIEW_FEEDBACK_MAX_TEXT:
-        raise ValueError("feedback text is too long")
     if not isinstance(code, str) or len(code) > REVIEW_FEEDBACK_MAX_CODE:
         raise ValueError("feedback code context is too long")
     if anchor_format not in {"diff-v1", "source-v1"}:
         raise ValueError("feedback anchor format is not supported")
-    return ReviewFeedbackItem(
+    return ReviewFeedbackTarget(
         file_path,
         line,
+        end_line,
         side,
-        text.strip(),
         code,
         anchor_format,
         context_before,
         context_after,
     )
+
+
+def _item_targets(item: ReviewFeedbackItem) -> tuple[ReviewFeedbackTarget, ...]:
+    if item.targets:
+        return item.targets
+    return (
+        ReviewFeedbackTarget(
+            item.file_path,
+            item.line,
+            item.line,
+            item.side,
+            item.code,
+            item.anchor_format,
+            item.context_before,
+            item.context_after,
+        ),
+    )
+
+
+def _stored_target_value(target: ReviewFeedbackTarget) -> dict[str, object]:
+    return {
+        "file_path": target.file_path,
+        "line": target.line,
+        "end_line": target.end_line,
+        "side": target.side,
+        "code": target.code,
+        "anchor_format": target.anchor_format,
+        "context_before": target.context_before,
+        "context_after": target.context_after,
+    }
+
+
+def _stored_target(raw: object) -> ReviewFeedbackTarget:
+    if not isinstance(raw, dict):
+        raise ValueError("stored feedback target must be an object")
+    return ReviewFeedbackTarget(
+        file_path=str(raw["file_path"]),
+        line=int(raw["line"]),
+        end_line=int(raw.get("end_line", raw["line"])),
+        side=str(raw["side"]),
+        code=str(raw.get("code", "")),
+        anchor_format=str(raw.get("anchor_format", "diff-v1")),
+        context_before=tuple(raw.get("context_before", ())),
+        context_after=tuple(raw.get("context_after", ())),
+    )
+
+
+def _public_target_value(target: ReviewFeedbackTarget) -> dict[str, object]:
+    return {
+        "file": target.file_path,
+        "line": target.line,
+        "end_line": target.end_line,
+        "side": target.side,
+        "code": target.code,
+        "anchor_format": target.anchor_format,
+        "context_before": list(target.context_before),
+        "context_after": list(target.context_after),
+    }
+
+
+def _format_review_targets(item: ReviewFeedbackItem) -> str:
+    labels = []
+    for target in _item_targets(item):
+        lines = str(target.line)
+        if target.end_line != target.line:
+            lines += f"-{target.end_line}"
+        labels.append(f"{target.file_path}:{lines} ({target.side} side)")
+    return "; ".join(labels)
 
 
 def _context_lines(raw: object) -> tuple[str, ...]:

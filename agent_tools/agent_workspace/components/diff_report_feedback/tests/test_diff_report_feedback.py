@@ -9,6 +9,8 @@ import urllib.request
 import uuid
 from unittest import mock
 
+import pytest
+
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
 from agent_tools.agent_workspace.components.diff_report_feedback.api import start_diff_report_feedback_server
 from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackDelivery
@@ -348,6 +350,253 @@ def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_pat
             ).fetchone()
         assert row[0] == "open"
         assert row[1] is not None
+    finally:
+        handle.stop()
+
+
+def test_diff_report_feedback_server_persists_multiple_target_blocks(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    try:
+        submitted = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                "id": str(uuid.uuid4()),
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "items": [
+                    {
+                        "text": "Keep these two paths consistent.",
+                        "targets": [
+                            {
+                                "file": "src/service.py",
+                                "line": 10,
+                                "end_line": 12,
+                                "side": "new",
+                                "code": "first\nblock\nend",
+                                "anchor_format": "source-v1",
+                                "context_before": ["before first"],
+                                "context_after": ["after first"],
+                            },
+                            {
+                                "file": "tests/test_service.py",
+                                "line": 30,
+                                "end_line": 31,
+                                "side": "new",
+                                "code": "assert first\nassert second",
+                                "anchor_format": "source-v1",
+                                "context_before": ["def test_service():"],
+                                "context_after": [],
+                            },
+                        ],
+                    }
+                ],
+            },
+            expected_status=202,
+        )
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+        listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+        thread = listed["threads"][0]
+
+        assert thread["id"] == submitted["thread_ids"][0]
+        assert [(target["file"], target["line"], target["end_line"]) for target in thread["targets"]] == [
+            ("src/service.py", 10, 12),
+            ("tests/test_service.py", 30, 31),
+        ]
+        database = report.parent / "review-feedback.sqlite3"
+        with sqlite3.connect(database) as connection:
+            targets_json, prompt = connection.execute(
+                """
+                SELECT review_threads.targets_json, submissions.prompt
+                FROM review_threads
+                JOIN submissions ON submissions.id = review_threads.submission_id
+                """
+            ).fetchone()
+        assert len(json.loads(targets_json)) == 2
+        assert "src/service.py:10-12" in prompt
+        assert "tests/test_service.py:30-31" in prompt
+        assert "Block 2 code:" in prompt
+    finally:
+        handle.stop()
+
+
+def test_review_feedback_target_boundaries_and_single_target_compatibility(tmp_path: Path) -> None:
+    from agent_tools.agent_workspace.components.diff_report_feedback.src.review_feedback import (
+        accept_review_feedback_submission,
+        review_feedback_submission,
+    )
+
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission_id = str(uuid.uuid4())
+    target = {
+        "file": "src/service.py",
+        "line": 10,
+        "end_line": 10,
+        "side": "new",
+        "code": "value = parse(raw)",
+        "anchor_format": "source-v1",
+    }
+    legacy = review_feedback_submission(
+        tmp_path,
+        {
+            "id": submission_id,
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [{**target, "text": "Check this line."}],
+        },
+    )
+    accept_review_feedback_submission(legacy)
+    compatible = review_feedback_submission(
+        tmp_path,
+        {
+            "id": submission_id,
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [{"text": "Check this line.", "targets": [target]}],
+        },
+    )
+    _queue, repeated = accept_review_feedback_submission(compatible)
+    assert repeated is not None
+    assert repeated.status == "queued"
+
+    twenty = review_feedback_submission(
+        tmp_path,
+        {
+            "id": str(uuid.uuid4()),
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [
+                {
+                    "text": "Check all blocks.",
+                    "targets": [{**target, "line": line, "end_line": line} for line in range(1, 21)],
+                }
+            ],
+        },
+    )
+    assert len(twenty.items[0].targets) == 20
+
+    invalid_targets = [
+        [],
+        [{**target, "line": line, "end_line": line} for line in range(1, 22)],
+        [{**target, "line": 12, "end_line": 11}],
+        ["not an anchor"],
+    ]
+    for targets in invalid_targets:
+        with pytest.raises(ValueError):
+            review_feedback_submission(
+                tmp_path,
+                {
+                    "id": str(uuid.uuid4()),
+                    "report": report.as_uri(),
+                    "report_token": "report-secret",
+                    "items": [{"text": "Invalid blocks.", "targets": targets}],
+                },
+            )
+
+
+def test_diff_report_feedback_migrates_existing_thread_targets_column(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission_id = str(uuid.uuid4())
+    thread_id = str(uuid.uuid5(uuid.UUID(submission_id), "thread:0"))
+    message_id = str(uuid.uuid4())
+    database = report.parent / "review-feedback.sqlite3"
+    legacy_item = {
+        "file_path": "src/legacy.py",
+        "line": 7,
+        "side": "old",
+        "text": "Keep the compatibility path.",
+        "code": "legacy_call()",
+    }
+    with sqlite3.connect(database) as connection:
+        connection.executescript(
+            """
+            CREATE TABLE submissions (
+                id TEXT PRIMARY KEY, submitted_at TEXT NOT NULL, task TEXT NOT NULL,
+                report TEXT NOT NULL, items_json TEXT NOT NULL, prompt TEXT NOT NULL,
+                delivery_status TEXT NOT NULL, destination TEXT, error TEXT
+            );
+            CREATE TABLE review_threads (
+                id TEXT PRIMARY KEY, submission_id TEXT NOT NULL, report TEXT NOT NULL,
+                file_path TEXT NOT NULL, original_line INTEGER NOT NULL, side TEXT NOT NULL,
+                code TEXT NOT NULL, anchor_format TEXT NOT NULL DEFAULT 'diff-v1',
+                context_before_json TEXT NOT NULL, context_after_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, deleted_at TEXT
+            );
+            CREATE TABLE review_messages (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, author TEXT NOT NULL,
+                body TEXT NOT NULL, created_at TEXT NOT NULL, delivery_status TEXT,
+                destination TEXT, error TEXT, deleted_at TEXT
+            );
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO submissions
+                (id, submitted_at, task, report, items_json, prompt, delivery_status)
+            VALUES (?, ?, 'tasks/sample', 'report/diff/review.html', ?, 'legacy', 'delivered')
+            """,
+            (
+                submission_id,
+                "2026-11-30T10:00:00+00:00",
+                json.dumps([legacy_item], sort_keys=True, separators=(",", ":")),
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO review_threads
+                (id, submission_id, report, file_path, original_line, side, code,
+                 anchor_format, context_before_json, context_after_json, status,
+                 created_at, updated_at)
+            VALUES (?, ?, 'report/diff/review.html', 'src/legacy.py', 7, 'old',
+                    'legacy_call()', 'diff-v1', '[]', '[]', 'resolved', ?, ?)
+            """,
+            (
+                thread_id,
+                submission_id,
+                "2026-11-30T10:00:00+00:00",
+                "2026-11-30T10:01:00+00:00",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO review_messages (id, thread_id, author, body, created_at)
+            VALUES (?, ?, 'assistant', 'Kept it.', '2026-11-30T10:01:00+00:00')
+            """,
+            (message_id, thread_id),
+        )
+
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    try:
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+        thread = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")["threads"][0]
+        assert thread["status"] == "resolved"
+        assert thread["messages"][-1]["body"] == "Kept it."
+        assert thread["targets"] == [
+            {
+                "file": "src/legacy.py",
+                "line": 7,
+                "end_line": 7,
+                "side": "old",
+                "code": "legacy_call()",
+                "anchor_format": "diff-v1",
+                "context_before": [],
+                "context_after": [],
+            }
+        ]
+        with sqlite3.connect(database) as connection:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(review_threads)")}
+        assert "targets_json" in columns
     finally:
         handle.stop()
 
