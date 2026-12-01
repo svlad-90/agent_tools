@@ -98,6 +98,9 @@ class AssetContractTests(unittest.TestCase):
             "review_feedback_multi_target",
             'window.addEventListener("blur", cancelDragRange)',
             "no longer supports line ranges",
+            "Review comments",
+            "review-thread-overview-item",
+            "jump-thread",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, script)
@@ -115,6 +118,7 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn(".review-selection-tray", styles)
         self.assertIn(".num.is-review-range", styles)
         self.assertIn(".code.has-review-thread-target", styles)
+        self.assertIn(".review-thread-overview-list", styles)
         self.assertNotIn('tr[data-file]:hover .review-add-button', styles)
 
     def test_theme_script_marks_windows_for_readability_calibration(self) -> None:

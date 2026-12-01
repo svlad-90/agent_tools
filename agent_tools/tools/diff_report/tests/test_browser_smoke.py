@@ -320,9 +320,21 @@ class BrowserSmokeTests(unittest.TestCase):
                   const editorOpenedDuringSend = Boolean(document.querySelector(".review-editor-row"));
                   resolveSubmit();
                   await new Promise(resolve => setTimeout(resolve, 0));
+                  const queuedLockedBeforeThreadLoad = add.disabled;
                   resolveFirstThreadLoad();
                   await new Promise(resolve => setTimeout(resolve, 50));
-                  const pendingAfterQueue = Boolean(document.querySelector(".review-draft-card"));
+                  const queuedDraftHidden = !document.querySelector(".review-draft-card");
+                  const queuedThreadVisible = Boolean(document.querySelector(
+                    ".review-thread-card.is-current"
+                  ));
+                  const queuedOverviewVisible = Array.from(document.querySelectorAll(
+                    ".review-thread-overview-item"
+                  )).some(function (item) {
+                    return item.textContent.includes("queued");
+                  });
+                  const queuedCreationLocked = add.disabled;
+                  add.click();
+                  const queuedEditorBlocked = !document.querySelector(".review-editor-row");
                   const queuedStatus = document.querySelector(".review-submit-status").textContent;
                   document.querySelector("[data-review-action='send']").click();
                   await new Promise(resolve => setTimeout(resolve, 50));
@@ -410,7 +422,12 @@ class BrowserSmokeTests(unittest.TestCase):
                     enabledAfterServerRefresh,
                     lockedDuringSend,
                     editorOpenedDuringSend,
-                    pendingAfterQueue,
+                    queuedLockedBeforeThreadLoad,
+                    queuedDraftHidden,
+                    queuedThreadVisible,
+                    queuedOverviewVisible,
+                    queuedCreationLocked,
+                    queuedEditorBlocked,
                     queuedStatus,
                     sameSubmissionId: submissions[0].id === submissions[1].id,
                     renderedThread,
@@ -454,7 +471,12 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("enabledAfterServerRefresh"), result)
         self.assertTrue(result.get("lockedDuringSend"), result)
         self.assertFalse(result.get("editorOpenedDuringSend"), result)
-        self.assertTrue(result.get("pendingAfterQueue"), result)
+        self.assertTrue(result.get("queuedLockedBeforeThreadLoad"), result)
+        self.assertTrue(result.get("queuedDraftHidden"), result)
+        self.assertTrue(result.get("queuedThreadVisible"), result)
+        self.assertTrue(result.get("queuedOverviewVisible"), result)
+        self.assertTrue(result.get("queuedCreationLocked"), result)
+        self.assertTrue(result.get("queuedEditorBlocked"), result)
         self.assertIn("retry Send later", result.get("queuedStatus", ""))
         self.assertTrue(result.get("sameSubmissionId"), result)
         self.assertTrue(result.get("renderedThread"), result)
@@ -749,6 +771,7 @@ class BrowserSmokeTests(unittest.TestCase):
                       target(70, "gone_two()"),
                     ], "Fully stale targets"),
                   ];
+                  fixtures[1].status = "resolved";
                   window.fetch = async function (url, options) {
                     if (String(url).includes("/api/v1/review-threads?")) {
                       return {
@@ -807,6 +830,21 @@ class BrowserSmokeTests(unittest.TestCase):
                   for (let attempt = 0; attempt < 50 && !submission; attempt += 1) {
                     await new Promise(resolve => setTimeout(resolve, 20));
                   }
+                  for (
+                    let attempt = 0;
+                    attempt < 50 && document.querySelector("[data-review-action='send']").disabled;
+                    attempt += 1
+                  ) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  const overviewItems = Array.from(document.querySelectorAll(
+                    ".review-thread-overview-item"
+                  ));
+                  const partialOverview = overviewItems.find(function (item) {
+                    return item.querySelector(".review-thread-overview-status")
+                      .textContent.includes("Partially outdated");
+                  });
+                  partialOverview.click();
                   return {
                     relocated: Boolean(document.querySelector(".review-thread-card.is-relocated")),
                     partial: Boolean(document.querySelector(".review-thread-card.is-partial")),
@@ -818,6 +856,11 @@ class BrowserSmokeTests(unittest.TestCase):
                     ).textContent || "",
                     rangeDowngradeBlocked,
                     contextAfter: submission.items[0].targets[0].context_after,
+                    overviewCount: overviewItems.length,
+                    overviewText: overviewItems.map(function (item) {
+                      return item.textContent;
+                    }).join("\n"),
+                    focusedPartial: document.activeElement.classList.contains("is-partial"),
                   };
                 })()""",
                 await_promise=True,
@@ -829,6 +872,12 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertIn("Partially outdated", result.get("partialLabel", ""))
         self.assertTrue(result.get("rangeDowngradeBlocked"), result)
         self.assertEqual([], result.get("contextAfter"), result)
+        self.assertEqual(3, result.get("overviewCount"), result)
+        self.assertIn("Relocated duplicate", result.get("overviewText", ""))
+        self.assertIn("Partially stale targets", result.get("overviewText", ""))
+        self.assertIn("resolved · Partially outdated", result.get("overviewText", ""))
+        self.assertIn("Fully stale targets", result.get("overviewText", ""))
+        self.assertTrue(result.get("focusedPartial"), result)
 
     def test_clearing_range_selection_releases_deferred_report_reload(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -932,6 +981,78 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("dragReloadDeferred"), result)
         self.assertTrue(result.get("dragReloadReleased"), result)
         self.assertEqual(2, result.get("reloads"), result)
+
+    def test_review_overview_without_diff_files_stays_inside_main_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "empty.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text("", encoding="utf-8")
+            generate_report(
+                output_path=output,
+                title="Outdated-only review browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {capabilities: ["review_feedback"]},
+                  };
+                  window.fetch = async function (url) {
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: [{
+                          id: "10000000-0000-4000-8000-000000000099",
+                          submission_id: "30000000-0000-4000-8000-000000000099",
+                          file: "removed.py",
+                          line: 9,
+                          side: "new",
+                          code: "removed()",
+                          anchor_format: "source-v1",
+                          context_before: [],
+                          context_after: [],
+                          status: "open",
+                          delivery_status: "delivered",
+                          messages: [{
+                            id: "20000000-0000-4000-8000-000000000099",
+                            author: "user",
+                            body: "Still keep this discussion visible.",
+                          }],
+                        }]}; },
+                      };
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  for (
+                    let attempt = 0;
+                    attempt < 50 && !document.querySelector(".review-thread-overview");
+                    attempt += 1
+                  ) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  const overview = document.querySelector(".review-thread-overview");
+                  const outdated = document.querySelector(".review-outdated-panel");
+                  return {
+                    hasFile: Boolean(document.querySelector(".file")),
+                    overviewParent: overview && overview.parentElement.tagName,
+                    outdatedParent: outdated && outdated.parentElement.tagName,
+                    overviewText: overview && overview.textContent,
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertFalse(result.get("hasFile"), result)
+        self.assertEqual("MAIN", result.get("overviewParent"), result)
+        self.assertEqual("MAIN", result.get("outdatedParent"), result)
+        self.assertIn("Still keep this discussion visible.", result.get("overviewText", ""))
 
     def test_report_json_self_test_runs_in_browser(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

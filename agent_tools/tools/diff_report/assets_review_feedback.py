@@ -22,6 +22,7 @@ def review_feedback_script() -> str:
   let dragRange = null;
   let activeEditor = null;
   let submissionId = null;
+  let submissionQueued = false;
   let statusTimer = null;
   let sendInFlight = false;
   let threadLoadInFlight = false;
@@ -46,6 +47,14 @@ def review_feedback_script() -> str:
     return server && server.data.capabilities.includes("review_feedback_multi_target")
       ? server
       : null;
+  }
+
+  function queuedSubmissionPending() {
+    return Boolean(submissionId && (
+      submissionQueued || Array.from(threads.values()).some(function (thread) {
+        return thread.submission_id === submissionId && thread.delivery_status === "queued";
+      })
+    ));
   }
 
   function rowTarget(row, requestedSide) {
@@ -241,7 +250,7 @@ def review_feedback_script() -> str:
       ? `Choose the second ${pendingRangeStart.side} line for this block`
       : `${selectedBlocks.length} selected ${selectedBlocks.length === 1 ? "block" : "blocks"}`;
     picker.querySelector("[data-review-action='comment-selection']").disabled =
-      selectedBlocks.length === 0 || !multiTargetFeedbackServer();
+      selectedBlocks.length === 0 || !multiTargetFeedbackServer() || queuedSubmissionPending();
   }
 
   function ensureSelectionTray() {
@@ -300,6 +309,7 @@ def review_feedback_script() -> str:
     document.addEventListener("mousedown", function (event) {
       if (
         !multiTargetFeedbackServer()
+        || queuedSubmissionPending()
         || event.button !== 0
         || event.target.closest(".review-add-button")
       ) {
@@ -377,7 +387,12 @@ def review_feedback_script() -> str:
 
   function openEditor(row, requestedTargets) {
     const targets = requestedTargets || [rowTarget(row)];
-    if (!targets.length || targets.some(function (target) { return !target; }) || !feedbackServer()) {
+    if (
+      !targets.length
+      || targets.some(function (target) { return !target; })
+      || !feedbackServer()
+      || queuedSubmissionPending()
+    ) {
       return;
     }
     removeEditor();
@@ -427,6 +442,7 @@ def review_feedback_script() -> str:
     const targets = activeEditor._reviewTargets;
     drafts.set(draftKey(targets), { ...targets[0], targets, text });
     submissionId = null;
+    submissionQueued = false;
     clearStatus();
     removeEditor();
     renderDrafts();
@@ -435,6 +451,7 @@ def review_feedback_script() -> str:
   function removeDraft(key) {
     drafts.delete(key);
     submissionId = null;
+    submissionQueued = false;
     clearStatus();
     renderDrafts();
     maybeReloadUpdatedReport();
@@ -471,6 +488,13 @@ def review_feedback_script() -> str:
   function renderDrafts() {
     removeRenderedDrafts();
     for (const [key, draft] of drafts) {
+      const persisted = submissionId && Array.from(threads.values()).some(function (thread) {
+        return thread.submission_id === submissionId
+          && draftKey(threadTargets(thread)) === draftKey(draft.targets);
+      });
+      if (persisted) {
+        continue;
+      }
       const sourceRows = draft.targets.flatMap(targetRows);
       const sourceRow = sourceRows[sourceRows.length - 1];
       if (!sourceRow) {
@@ -603,18 +627,27 @@ def review_feedback_script() -> str:
     };
   }
 
+  function threadPositionLabel(positionState) {
+    return positionState === "outdated"
+      ? "Outdated"
+      : positionState === "partial" ? "Partially outdated"
+        : positionState === "relocated" ? "Moved" : "Current";
+  }
+
+  function threadLocationLabel(thread) {
+    return threadTargets(thread).map(targetLabel).join(" · ");
+  }
+
   function threadCard(thread, positionState) {
     const card = document.createElement("div");
     card.className = `review-thread-card is-${thread.status} is-${positionState}`;
     card.dataset.reviewThreadId = thread.id;
+    card.id = `review-thread-${thread.id}`;
+    card.tabIndex = -1;
     const head = document.createElement("div");
     head.className = "review-thread-head";
     const location = document.createElement("strong");
-    const positionLabel = positionState === "outdated"
-      ? "Outdated"
-      : positionState === "partial" ? "Partially outdated"
-        : positionState === "relocated" ? "Moved" : "Review";
-    location.textContent = `${positionLabel} · ${threadTargets(thread).map(targetLabel).join(" · ")}`;
+    location.textContent = `${threadPositionLabel(positionState)} · ${threadLocationLabel(thread)}`;
     const state = document.createElement("span");
     state.className = "review-thread-state";
     const delivery = thread.delivery_status === "queued" ? " · queued" : "";
@@ -670,6 +703,51 @@ def review_feedback_script() -> str:
     return card;
   }
 
+  function renderThreadOverview(entries) {
+    const panel = document.createElement("section");
+    panel.className = "review-thread-overview";
+    const head = document.createElement("div");
+    head.className = "review-thread-overview-head";
+    const heading = document.createElement("h2");
+    heading.textContent = "Review comments";
+    const count = document.createElement("span");
+    count.textContent = `${entries.length} ${entries.length === 1 ? "thread" : "threads"}`;
+    head.append(heading, count);
+    const list = document.createElement("div");
+    list.className = "review-thread-overview-list";
+    if (!entries.length) {
+      const empty = document.createElement("p");
+      empty.className = "review-thread-overview-empty";
+      empty.textContent = "No review comments yet.";
+      list.append(empty);
+    }
+    for (const entry of entries) {
+      const button = makeButton("", "review-thread-overview-item", "jump-thread");
+      button.dataset.reviewThreadId = entry.thread.id;
+      const location = document.createElement("strong");
+      location.textContent = threadLocationLabel(entry.thread);
+      const status = document.createElement("span");
+      status.className = "review-thread-overview-status";
+      const delivery = entry.thread.delivery_status === "queued" ? " · queued" : "";
+      status.textContent = `${entry.thread.status}${delivery} · ${threadPositionLabel(entry.position.state)}`;
+      const messages = entry.thread.messages || [];
+      const latest = document.createElement("span");
+      latest.className = "review-thread-overview-preview";
+      latest.textContent = messages.length ? messages[messages.length - 1].body : "No messages";
+      button.append(location, status, latest);
+      list.append(button);
+    }
+    panel.append(head, list);
+    const firstFile = document.querySelector(".file");
+    if (firstFile) {
+      firstFile.before(panel);
+    } else {
+      const main = document.querySelector("main") || document.body;
+      const outdated = main.querySelector(":scope > .review-outdated-panel");
+      main.insertBefore(panel, outdated || null);
+    }
+  }
+
   function removeRenderedThreads() {
     for (const row of document.querySelectorAll(".review-thread-row")) {
       row.remove();
@@ -677,6 +755,10 @@ def review_feedback_script() -> str:
     const outdated = document.querySelector(".review-outdated-panel");
     if (outdated) {
       outdated.remove();
+    }
+    const overview = document.querySelector(".review-thread-overview");
+    if (overview) {
+      overview.remove();
     }
     for (const cell of document.querySelectorAll(".has-review-thread-target")) {
       cell.classList.remove("has-review-thread-target");
@@ -690,11 +772,10 @@ def review_feedback_script() -> str:
       : null;
     removeRenderedThreads();
     const outdated = [];
+    const overviewEntries = [];
     for (const thread of threads.values()) {
-      if (submissionId && drafts.size && thread.submission_id === submissionId) {
-        continue;
-      }
       const position = locateThread(thread);
+      overviewEntries.push({ thread, position });
       if (!position.row) {
         outdated.push(thread);
         continue;
@@ -721,8 +802,10 @@ def review_feedback_script() -> str:
       for (const thread of outdated) {
         panel.append(threadCard(thread, "outdated"));
       }
-      document.body.insertBefore(panel, ensureTray());
+      (document.querySelector("main") || document.body).append(panel);
     }
+    renderThreadOverview(overviewEntries);
+    renderDrafts();
     if (focusedReply) {
       const card = document.querySelector(
         `.review-thread-card[data-review-thread-id="${cssEscape(focusedReply)}"]`
@@ -780,6 +863,7 @@ def review_feedback_script() -> str:
         threadReloadRequested = false;
         loadThreads(true);
       }
+      updateReviewControls();
       maybeReloadUpdatedReport();
     }
   }
@@ -1025,12 +1109,13 @@ def review_feedback_script() -> str:
 
   function updateReviewControls() {
     const available = Boolean(feedbackServer());
+    const queued = queuedSubmissionPending();
     document.documentElement.classList.toggle("review-feedback-available", available);
     document.documentElement.classList.toggle(
       "review-feedback-multi-target-available", Boolean(multiTargetFeedbackServer())
     );
     for (const button of document.querySelectorAll(".review-add-button")) {
-      button.disabled = !available || sendInFlight;
+      button.disabled = !available || sendInFlight || queued;
     }
     for (const control of document.querySelectorAll(
       ".review-editor [data-review-action], .review-editor-input, "
@@ -1126,11 +1211,13 @@ def review_feedback_script() -> str:
       if (result.status === "delivered") {
         drafts.clear();
         submissionId = null;
+        submissionQueued = false;
         removeRenderedDrafts();
         renderThreads();
         const destination = result.destination ? ` to ${result.destination}` : "";
         setStatus(`Review sent${destination}`, false);
       } else {
+        submissionQueued = true;
         setStatus("Agent is not safely idle. Review queued; retry Send later.", false);
       }
       await loadThreads(true);
@@ -1221,6 +1308,12 @@ def review_feedback_script() -> str:
     } else if (action === "retry-thread-reply") {
       const message = button.closest(".review-thread-message")._reviewMessage;
       sendThreadReply(button.dataset.reviewThreadId, message.id, message.body);
+    } else if (action === "jump-thread") {
+      const card = document.getElementById(`review-thread-${button.dataset.reviewThreadId}`);
+      if (card) {
+        card.scrollIntoView({behavior: "smooth", block: "center"});
+        card.focus({preventScroll: true});
+      }
     }
   });
 
