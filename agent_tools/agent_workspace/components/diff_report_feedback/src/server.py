@@ -45,6 +45,7 @@ DIFF_REPORT_FEEDBACK_CAPABILITIES = (
     "agent_diagram_plantuml",
     "agent_diagram_preview",
     "review_feedback",
+    "review_feedback_multi_target",
     "review_feedback_events",
 )
 DIFF_REPORT_FEEDBACK_PORTS = tuple(range(8765, 8770))

@@ -483,6 +483,456 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertEqual(3, result.get("outdatedCount"), result)
         self.assertEqual("Thread reply sent", result.get("status"))
 
+    def test_diff_review_comment_can_target_multiple_line_blocks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1,5 +1,5 @@",
+                        " one()",
+                        " two()",
+                        " three()",
+                        " four()",
+                        " five()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(
+                output_path=output,
+                title="Multi-block review browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {capabilities: ["review_feedback"]},
+                  };
+                  let submission = null;
+                  let threadLoads = 0;
+                  window.fetch = async function (url, options) {
+                    if (String(url).endsWith("/api/v1/review-feedback")) {
+                      submission = JSON.parse(options.body);
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {status: "delivered"}; },
+                      };
+                    }
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      threadLoads += 1;
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: submission ? [{
+                          id: "10000000-0000-4000-8000-000000000010",
+                          submission_id: submission.id,
+                          file: submission.items[0].file,
+                          line: submission.items[0].line,
+                          side: submission.items[0].side,
+                          code: submission.items[0].code,
+                          anchor_format: submission.items[0].anchor_format,
+                          context_before: submission.items[0].context_before,
+                          context_after: submission.items[0].context_after,
+                          targets: submission.items[0].targets,
+                          status: "open",
+                          delivery_status: "delivered",
+                          messages: [{
+                            id: "20000000-0000-4000-8000-000000000010",
+                            author: "user",
+                            body: submission.items[0].text,
+                            created_at: "2026-12-01T10:00:00+00:00",
+                          }],
+                        }] : []}; },
+                      };
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  const newNumber = function (line) {
+                    return document.querySelector(
+                      `tr[data-new-line='${line}'] > .num:nth-child(2)`
+                    );
+                  };
+                  const mouse = function (node, type, init) {
+                    return node.dispatchEvent(new MouseEvent(type, {
+                      bubbles: true,
+                      cancelable: true,
+                      button: 0,
+                      ...init,
+                    }));
+                  };
+                  const genericDownAccepted = mouse(
+                    newNumber(1), "mousedown", {ctrlKey: true, buttons: 1}
+                  );
+                  mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
+                  const genericTrayHidden = document.querySelector(
+                    ".review-selection-tray"
+                  ).hidden;
+                  window.agentWorkspaceDiffFeedbackServer.data.capabilities.push(
+                    "review_feedback_multi_target"
+                  );
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  mouse(newNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
+                  mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
+                  mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
+                  mouse(newNumber(2), "mouseup", {ctrlKey: true, buttons: 0});
+                  mouse(newNumber(4), "mousedown", {buttons: 1});
+                  mouse(newNumber(5), "mouseover", {buttons: 1});
+                  mouse(newNumber(5), "mouseup", {buttons: 0});
+                  const selectedSummary = document.querySelector(
+                    ".review-selection-summary"
+                  ).textContent;
+                  document.querySelector(
+                    "[data-review-action='comment-selection']"
+                  ).click();
+                  const editorLocation = document.querySelector(
+                    ".review-editor-location"
+                  ).textContent;
+                  const input = document.querySelector(".review-editor-input");
+                  input.value = "Review both blocks together.";
+                  document.querySelector("[data-review-action='save']").click();
+                  const pendingLocation = document.querySelector(
+                    ".review-draft-head strong"
+                  ).textContent;
+                  window.agentWorkspaceDiffFeedbackServer.data.capabilities = ["review_feedback"];
+                  document.querySelector("[data-review-action='send']").click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const downgradeBlocked = !submission && document.querySelector(
+                    ".review-submit-status"
+                  ).textContent.includes("no longer supports line ranges");
+                  window.agentWorkspaceDiffFeedbackServer.data.capabilities.push(
+                    "review_feedback_multi_target"
+                  );
+                  document.querySelector("[data-review-action='send']").click();
+                  for (let attempt = 0; attempt < 50 && !submission; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  for (
+                    let attempt = 0;
+                    attempt < 50 && !document.querySelector(".review-thread-card.is-current");
+                    attempt += 1
+                  ) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  return {
+                    selectedSummary,
+                    genericDownAccepted,
+                    genericTrayHidden,
+                    downgradeBlocked,
+                    editorLocation,
+                    pendingLocation,
+                    highlighted: document.querySelectorAll(".num.is-review-range").length,
+                    anchoredRows: document.querySelectorAll(
+                      ".code.has-review-thread-target"
+                    ).length,
+                    threadLocation: (
+                      document.querySelector(".review-thread-card.is-current strong") || {}
+                    ).textContent || "",
+                    status: document.querySelector(".review-submit-status").textContent,
+                    threadLoads,
+                    item: submission && submission.items[0],
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertEqual("2 selected blocks", result.get("selectedSummary"), result)
+        self.assertTrue(result.get("genericDownAccepted"), result)
+        self.assertTrue(result.get("genericTrayHidden"), result)
+        self.assertTrue(result.get("downgradeBlocked"), result)
+        self.assertIn("src/demo.py:1-2", result.get("editorLocation", ""))
+        self.assertIn("src/demo.py:4-5", result.get("editorLocation", ""))
+        self.assertIn("src/demo.py:1-2", result.get("pendingLocation", ""))
+        self.assertEqual(0, result.get("highlighted"), result)
+        self.assertEqual(4, result.get("anchoredRows"), result)
+        self.assertIn("src/demo.py:1-2", result.get("threadLocation", ""))
+        self.assertIn("src/demo.py:4-5", result.get("threadLocation", ""))
+        item = result.get("item") or {}
+        self.assertEqual("Review both blocks together.", item.get("text"))
+        self.assertEqual(
+            [(1, 2, "one()\ntwo()"), (4, 5, "four()\nfive()")],
+            [
+                (target.get("line"), target.get("end_line"), target.get("code"))
+                for target in item.get("targets", [])
+            ],
+        )
+
+    def test_diff_review_ranges_respect_hunks_and_classify_stale_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1,2 +1,2 @@",
+                        " duplicate()",
+                        " anchor()",
+                        "@@ -10,2 +10,2 @@",
+                        " foreign_context()",
+                        " duplicate()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(
+                output_path=output,
+                title="Review anchor lifecycle browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {
+                      capabilities: ["review_feedback", "review_feedback_multi_target"],
+                    },
+                  };
+                  let submission = null;
+                  const target = function (line, code, before, endLine) {
+                    return {
+                      file: "src/demo.py",
+                      line,
+                      end_line: endLine || line,
+                      side: "new",
+                      code,
+                      anchor_format: "source-v1",
+                      context_before: before || [],
+                      context_after: [],
+                    };
+                  };
+                  const thread = function (id, targets, body) {
+                    return {
+                      id,
+                      submission_id: `submission-${id}`,
+                      ...targets[0],
+                      targets,
+                      status: "open",
+                      delivery_status: "delivered",
+                      messages: [{
+                        id: `message-${id}`,
+                        author: "user",
+                        body,
+                        created_at: "2026-12-01T10:00:00+00:00",
+                      }],
+                    };
+                  };
+                  const fixtures = [
+                    thread("relocated", [
+                      target(99, "duplicate()", ["foreign_context()"]),
+                    ], "Relocated duplicate"),
+                    thread("partial", [
+                      target(2, "anchor()"),
+                      target(50, "removed_block()"),
+                    ], "Partially stale targets"),
+                    thread("outdated", [
+                      target(60, "gone_one()"),
+                      target(70, "gone_two()"),
+                    ], "Fully stale targets"),
+                  ];
+                  window.fetch = async function (url, options) {
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: fixtures}; },
+                      };
+                    }
+                    if (String(url).endsWith("/api/v1/review-feedback")) {
+                      submission = JSON.parse(options.body);
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {status: "delivered"}; },
+                      };
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  for (
+                    let attempt = 0;
+                    attempt < 50 && !document.querySelector(".review-thread-card.is-partial");
+                    attempt += 1
+                  ) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  const newNumber = function (line) {
+                    return document.querySelector(
+                      `tr[data-new-line='${line}'] > .num:nth-child(2)`
+                    );
+                  };
+                  const mouse = function (node, type, init) {
+                    node.dispatchEvent(new MouseEvent(type, {
+                      bubbles: true,
+                      cancelable: true,
+                      button: 0,
+                      ...init,
+                    }));
+                  };
+                  mouse(newNumber(1), "mousedown", {buttons: 1});
+                  mouse(newNumber(2), "mouseover", {buttons: 1});
+                  mouse(newNumber(2), "mouseup", {buttons: 0});
+                  document.querySelector("[data-review-action='comment-selection']").click();
+                  document.querySelector(".review-editor-input").value = "Check hunk context.";
+                  document.querySelector("[data-review-action='save']").click();
+                  window.agentWorkspaceDiffFeedbackServer.data.capabilities = ["review_feedback"];
+                  document.querySelector("[data-review-action='send']").click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const rangeDowngradeBlocked = !submission && document.querySelector(
+                    ".review-submit-status"
+                  ).textContent.includes("no longer supports line ranges");
+                  window.agentWorkspaceDiffFeedbackServer.data.capabilities.push(
+                    "review_feedback_multi_target"
+                  );
+                  document.querySelector("[data-review-action='send']").click();
+                  for (let attempt = 0; attempt < 50 && !submission; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  return {
+                    relocated: Boolean(document.querySelector(".review-thread-card.is-relocated")),
+                    partial: Boolean(document.querySelector(".review-thread-card.is-partial")),
+                    outdated: document.querySelectorAll(
+                      ".review-outdated-panel .review-thread-card.is-outdated"
+                    ).length,
+                    partialLabel: (
+                      document.querySelector(".review-thread-card.is-partial strong") || {}
+                    ).textContent || "",
+                    rangeDowngradeBlocked,
+                    contextAfter: submission.items[0].targets[0].context_after,
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertTrue(result.get("relocated"), result)
+        self.assertTrue(result.get("partial"), result)
+        self.assertEqual(1, result.get("outdated"), result)
+        self.assertIn("Partially outdated", result.get("partialLabel", ""))
+        self.assertTrue(result.get("rangeDowngradeBlocked"), result)
+        self.assertEqual([], result.get("contextAfter"), result)
+
+    def test_clearing_range_selection_releases_deferred_report_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1 +1 @@",
+                        " value()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(
+                output_path=output,
+                title="Deferred selection reload browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  const sources = [];
+                  class FakeEventSource {
+                    static CLOSED = 2;
+                    constructor() {
+                      this.readyState = 1;
+                      this.listeners = new Map();
+                      sources.push(this);
+                    }
+                    addEventListener(name, callback) {
+                      this.listeners.set(name, callback);
+                    }
+                    close() {
+                      this.readyState = FakeEventSource.CLOSED;
+                    }
+                    emit(name) {
+                      this.listeners.get(name)(new Event(name));
+                    }
+                  }
+                  window.EventSource = FakeEventSource;
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {
+                      capabilities: [
+                        "review_feedback",
+                        "review_feedback_multi_target",
+                        "review_feedback_events",
+                      ],
+                    },
+                  };
+                  window.fetch = async function (url) {
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: []}; },
+                      };
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  let reloads = 0;
+                  document.addEventListener("agent-workspace-report-reload", function (event) {
+                    reloads += 1;
+                    event.preventDefault();
+                  });
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  const number = document.querySelector(
+                    "tr[data-new-line='1'] > .num:nth-child(2)"
+                  );
+                  number.dispatchEvent(new MouseEvent("mousedown", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 1,
+                  }));
+                  sources[0].emit("report-content");
+                  const dragReloadDeferred = reloads === 0;
+                  window.dispatchEvent(new Event("blur"));
+                  const dragReloadReleased = reloads === 1;
+                  document.dispatchEvent(new Event("visibilitychange"));
+                  number.dispatchEvent(new MouseEvent("mousedown", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 1, ctrlKey: true,
+                  }));
+                  number.dispatchEvent(new MouseEvent("mouseup", {
+                    bubbles: true, cancelable: true, button: 0, buttons: 0, ctrlKey: true,
+                  }));
+                  sources[1].emit("report-content");
+                  const deferred = reloads === 1 && sources[1].readyState === FakeEventSource.CLOSED;
+                  document.querySelector("[data-review-action='clear-selection']").click();
+                  return {deferred, dragReloadDeferred, dragReloadReleased, reloads};
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertTrue(result.get("deferred"), result)
+        self.assertTrue(result.get("dragReloadDeferred"), result)
+        self.assertTrue(result.get("dragReloadReleased"), result)
+        self.assertEqual(2, result.get("reloads"), result)
+
     def test_report_json_self_test_runs_in_browser(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

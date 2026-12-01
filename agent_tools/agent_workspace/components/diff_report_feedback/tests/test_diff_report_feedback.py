@@ -30,6 +30,7 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
             "agent_diagram_plantuml",
             "agent_diagram_preview",
             "review_feedback",
+            "review_feedback_multi_target",
             "review_feedback_events",
         ]
         assert handshake["artifact_roots"] == ["tasks/*/report/drawio"]

@@ -17,6 +17,9 @@ def review_feedback_script() -> str:
   const drafts = new Map();
   const threads = new Map();
   const threadReplyDrafts = new Map();
+  const selectedBlocks = [];
+  let pendingRangeStart = null;
+  let dragRange = null;
   let activeEditor = null;
   let submissionId = null;
   let statusTimer = null;
@@ -38,17 +41,30 @@ def review_feedback_script() -> str:
     return server.data.capabilities.includes("review_feedback") ? server : null;
   }
 
-  function rowTarget(row) {
+  function multiTargetFeedbackServer() {
+    const server = feedbackServer();
+    return server && server.data.capabilities.includes("review_feedback_multi_target")
+      ? server
+      : null;
+  }
+
+  function rowTarget(row, requestedSide) {
     const file = row.dataset.file;
     const newLine = Number(row.dataset.newLine || 0);
     const oldLine = Number(row.dataset.oldLine || 0);
     if (!file || (!newLine && !oldLine)) {
       return null;
     }
+    const side = requestedSide || (newLine ? "new" : "old");
+    const line = side === "new" ? newLine : oldLine;
+    if (!line) {
+      return null;
+    }
     const target = {
       file,
-      line: newLine || oldLine,
-      side: newLine ? "new" : "old",
+      line,
+      end_line: line,
+      side,
       code: rowCode(row, "source-v1"),
       anchor_format: "source-v1",
     };
@@ -85,8 +101,170 @@ def review_feedback_script() -> str:
     };
   }
 
-  function draftKey(target) {
-    return JSON.stringify([target.file, target.side, target.line]);
+  function lineNumber(row, side) {
+    return Number(side === "new" ? row.dataset.newLine : row.dataset.oldLine) || 0;
+  }
+
+  function gutterPoint(cell) {
+    if (!cell || !cell.classList.contains("num")) {
+      return null;
+    }
+    const row = cell.closest("tr[data-file]");
+    if (!row) {
+      return null;
+    }
+    const cells = Array.from(row.querySelectorAll(":scope > .num"));
+    const side = cells.indexOf(cell) === 0 ? "old" : "new";
+    const target = rowTarget(row, side);
+    return target ? { row, cell, file: target.file, side, line: target.line } : null;
+  }
+
+  function targetRows(target) {
+    const endLine = Number(target.end_line || target.line);
+    return rowsForSide(target.file, target.side).filter(function (row) {
+      const line = lineNumber(row, target.side);
+      return line >= target.line && line <= endLine;
+    });
+  }
+
+  function rangeContext(rows, startIndex, length, side, anchorFormat) {
+    const before = [];
+    let expectedLine = lineNumber(rows[startIndex], side) - 1;
+    for (let index = startIndex - 1; index >= 0 && before.length < 3; index -= 1) {
+      if (lineNumber(rows[index], side) !== expectedLine) {
+        break;
+      }
+      before.unshift(rowCode(rows[index], anchorFormat));
+      expectedLine -= 1;
+    }
+    const after = [];
+    expectedLine = lineNumber(rows[startIndex + length - 1], side) + 1;
+    for (let index = startIndex + length; index < rows.length && after.length < 3; index += 1) {
+      if (lineNumber(rows[index], side) !== expectedLine) {
+        break;
+      }
+      after.push(rowCode(rows[index], anchorFormat));
+      expectedLine += 1;
+    }
+    return { before, after };
+  }
+
+  function targetFromPoints(first, last) {
+    if (!first || !last || first.file !== last.file || first.side !== last.side) {
+      return null;
+    }
+    const startLine = Math.min(first.line, last.line);
+    const endLine = Math.max(first.line, last.line);
+    const rows = rowsForSide(first.file, first.side).filter(function (row) {
+      const line = lineNumber(row, first.side);
+      return line >= startLine && line <= endLine;
+    });
+    if (!rows.length) {
+      return null;
+    }
+    if (rows.length !== endLine - startLine + 1) {
+      setStatus("A review block cannot cross hidden lines or diff hunks.", true);
+      return null;
+    }
+    const allRows = rowsForSide(first.file, first.side);
+    const firstIndex = allRows.indexOf(rows[0]);
+    const context = rangeContext(allRows, firstIndex, rows.length, first.side, "source-v1");
+    return {
+      file: first.file,
+      line: startLine,
+      end_line: endLine,
+      side: first.side,
+      code: rows.map(function (row) { return rowCode(row, "source-v1"); }).join("\n"),
+      anchor_format: "source-v1",
+      context_before: context.before,
+      context_after: context.after,
+    };
+  }
+
+  function targetLabel(target) {
+    const endLine = Number(target.end_line || target.line);
+    return `${target.file}:${target.line}${endLine === target.line ? "" : `-${endLine}`}`;
+  }
+
+  function selectionKey(target) {
+    return JSON.stringify([target.file, target.side, target.line, target.end_line || target.line]);
+  }
+
+  function addSelectedBlock(target) {
+    if (!target || selectedBlocks.some(function (item) {
+      return selectionKey(item) === selectionKey(target);
+    })) {
+      return;
+    }
+    if (selectedBlocks.length >= 20) {
+      setStatus("A comment can include at most 20 blocks.", true);
+      return;
+    }
+    selectedBlocks.push(target);
+    renderSelection();
+  }
+
+  function clearSelection() {
+    selectedBlocks.length = 0;
+    pendingRangeStart = null;
+    dragRange = null;
+    renderSelection();
+  }
+
+  function cancelDragRange() {
+    if (!dragRange) {
+      return;
+    }
+    dragRange = null;
+    maybeReloadUpdatedReport();
+  }
+
+  function renderSelection() {
+    for (const cell of document.querySelectorAll(".is-review-range, .is-review-range-start")) {
+      cell.classList.remove("is-review-range", "is-review-range-start");
+    }
+    for (const target of selectedBlocks) {
+      for (const row of targetRows(target)) {
+        const index = target.side === "old" ? 0 : 1;
+        const cell = row.querySelectorAll(":scope > .num")[index];
+        if (cell) {
+          cell.classList.add("is-review-range");
+        }
+      }
+    }
+    if (pendingRangeStart) {
+      pendingRangeStart.cell.classList.add("is-review-range-start");
+    }
+    const picker = ensureSelectionTray();
+    picker.hidden = selectedBlocks.length === 0 && !pendingRangeStart;
+    picker.querySelector(".review-selection-summary").textContent = pendingRangeStart
+      ? `Choose the second ${pendingRangeStart.side} line for this block`
+      : `${selectedBlocks.length} selected ${selectedBlocks.length === 1 ? "block" : "blocks"}`;
+    picker.querySelector("[data-review-action='comment-selection']").disabled =
+      selectedBlocks.length === 0 || !multiTargetFeedbackServer();
+  }
+
+  function ensureSelectionTray() {
+    let tray = document.querySelector(".review-selection-tray");
+    if (tray) {
+      return tray;
+    }
+    tray = document.createElement("aside");
+    tray.className = "review-selection-tray";
+    tray.hidden = true;
+    const summary = document.createElement("strong");
+    summary.className = "review-selection-summary";
+    tray.append(
+      summary,
+      makeButton("Add comment", "review-primary", "comment-selection"),
+      makeButton("Clear", "review-secondary", "clear-selection")
+    );
+    document.body.append(tray);
+    return tray;
+  }
+
+  function draftKey(targets) {
+    return JSON.stringify(targets.map(selectionKey));
   }
 
   function makeButton(label, className, action) {
@@ -102,10 +280,11 @@ def review_feedback_script() -> str:
     for (const row of document.querySelectorAll(
       "tr[data-file][data-new-line], tr[data-file][data-old-line]"
     )) {
-      if (row.querySelector(".review-add-button") || !rowTarget(row)) {
+      const target = rowTarget(row);
+      if (row.querySelector(".review-add-button") || !target) {
         continue;
       }
-      const numberCell = row.querySelector(".num");
+      const numberCell = row.querySelectorAll(":scope > .num")[target.side === "old" ? 0 : 1];
       if (!numberCell) {
         continue;
       }
@@ -117,6 +296,78 @@ def review_feedback_script() -> str:
     }
   }
 
+  function installRangeSelection() {
+    document.addEventListener("mousedown", function (event) {
+      if (
+        !multiTargetFeedbackServer()
+        || event.button !== 0
+        || event.target.closest(".review-add-button")
+      ) {
+        return;
+      }
+      const point = gutterPoint(event.target.closest(".num"));
+      if (!point) {
+        return;
+      }
+      event.preventDefault();
+      dragRange = { start: point, end: point, moved: false };
+    });
+    document.addEventListener("mouseover", function (event) {
+      if (!dragRange || !(event.buttons & 1)) {
+        return;
+      }
+      const point = gutterPoint(event.target.closest(".num"));
+      if (!point || point.file !== dragRange.start.file || point.side !== dragRange.start.side) {
+        return;
+      }
+      dragRange.end = point;
+      dragRange.moved = dragRange.moved || point.line !== dragRange.start.line;
+    });
+    document.addEventListener("mouseup", function (event) {
+      if (!dragRange) {
+        return;
+      }
+      const completed = dragRange;
+      dragRange = null;
+      const releasePoint = gutterPoint(event.target.closest(".num"));
+      if (
+        releasePoint
+        && releasePoint.file === completed.start.file
+        && releasePoint.side === completed.start.side
+      ) {
+        completed.end = releasePoint;
+        completed.moved = completed.moved || releasePoint.line !== completed.start.line;
+      }
+      if (completed.moved) {
+        event.preventDefault();
+        pendingRangeStart = null;
+        addSelectedBlock(targetFromPoints(completed.start, completed.end));
+        maybeReloadUpdatedReport();
+        return;
+      }
+      if (!event.ctrlKey && !event.metaKey) {
+        maybeReloadUpdatedReport();
+        return;
+      }
+      event.preventDefault();
+      if (
+        !pendingRangeStart
+        || pendingRangeStart.file !== completed.start.file
+        || pendingRangeStart.side !== completed.start.side
+      ) {
+        pendingRangeStart = completed.start;
+        renderSelection();
+        return;
+      }
+      addSelectedBlock(targetFromPoints(pendingRangeStart, completed.start));
+      pendingRangeStart = null;
+      renderSelection();
+      maybeReloadUpdatedReport();
+    });
+    window.addEventListener("blur", cancelDragRange);
+    document.addEventListener("mouseleave", cancelDragRange);
+  }
+
   function removeEditor() {
     if (activeEditor) {
       activeEditor.remove();
@@ -124,13 +375,13 @@ def review_feedback_script() -> str:
     }
   }
 
-  function openEditor(row) {
-    const target = rowTarget(row);
-    if (!target || !feedbackServer()) {
+  function openEditor(row, requestedTargets) {
+    const targets = requestedTargets || [rowTarget(row)];
+    if (!targets.length || targets.some(function (target) { return !target; }) || !feedbackServer()) {
       return;
     }
     removeEditor();
-    const key = draftKey(target);
+    const key = draftKey(targets);
     const existing = drafts.get(key);
     const editorRow = document.createElement("tr");
     editorRow.className = "review-editor-row";
@@ -140,13 +391,13 @@ def review_feedback_script() -> str:
     editor.className = "review-editor";
     const location = document.createElement("label");
     location.className = "review-editor-location";
-    location.textContent = `${target.file}:${target.line}`;
+    location.textContent = targets.map(targetLabel).join(" · ");
     const textarea = document.createElement("textarea");
     textarea.className = "review-editor-input";
     textarea.placeholder = "Leave feedback for the agent...";
     textarea.rows = 4;
     textarea.value = existing ? existing.text : "";
-    textarea.id = `review-editor-${target.side}-${target.line}`;
+    textarea.id = `review-editor-${targets[0].side}-${targets[0].line}`;
     location.htmlFor = textarea.id;
     const actions = document.createElement("div");
     actions.className = "review-editor-actions";
@@ -157,7 +408,7 @@ def review_feedback_script() -> str:
     editor.append(location, textarea, actions);
     cell.append(editor);
     editorRow.append(cell);
-    editorRow._reviewTarget = target;
+    editorRow._reviewTargets = targets;
     row.after(editorRow);
     activeEditor = editorRow;
     textarea.focus();
@@ -173,8 +424,8 @@ def review_feedback_script() -> str:
       textarea.focus();
       return;
     }
-    const target = activeEditor._reviewTarget;
-    drafts.set(draftKey(target), { ...target, text });
+    const targets = activeEditor._reviewTargets;
+    drafts.set(draftKey(targets), { ...targets[0], targets, text });
     submissionId = null;
     clearStatus();
     removeEditor();
@@ -194,12 +445,13 @@ def review_feedback_script() -> str:
     if (!draft) {
       return;
     }
-    const selector = draft.side === "new"
-      ? `tr[data-file="${cssEscape(draft.file)}"][data-new-line="${draft.line}"]`
-      : `tr[data-file="${cssEscape(draft.file)}"][data-old-line="${draft.line}"]`;
+    const target = draft.targets[0];
+    const selector = target.side === "new"
+      ? `tr[data-file="${cssEscape(target.file)}"][data-new-line="${target.line}"]`
+      : `tr[data-file="${cssEscape(target.file)}"][data-old-line="${target.line}"]`;
     const row = document.querySelector(selector);
     if (row) {
-      openEditor(row);
+      openEditor(row, draft.targets);
     }
   }
 
@@ -219,10 +471,8 @@ def review_feedback_script() -> str:
   function renderDrafts() {
     removeRenderedDrafts();
     for (const [key, draft] of drafts) {
-      const selector = draft.side === "new"
-        ? `tr[data-file="${cssEscape(draft.file)}"][data-new-line="${draft.line}"]`
-        : `tr[data-file="${cssEscape(draft.file)}"][data-old-line="${draft.line}"]`;
-      const sourceRow = document.querySelector(selector);
+      const sourceRows = draft.targets.flatMap(targetRows);
+      const sourceRow = sourceRows[sourceRows.length - 1];
       if (!sourceRow) {
         continue;
       }
@@ -235,7 +485,7 @@ def review_feedback_script() -> str:
       const head = document.createElement("div");
       head.className = "review-draft-head";
       const location = document.createElement("strong");
-      location.textContent = `Pending · ${draft.file}:${draft.line}`;
+      location.textContent = `Pending · ${draft.targets.map(targetLabel).join(" · ")}`;
       const actions = document.createElement("span");
       const edit = makeButton("Edit", "review-link", "edit");
       const remove = makeButton("Remove", "review-link review-link-danger", "remove");
@@ -268,42 +518,89 @@ def review_feedback_script() -> str:
     return score;
   }
 
-  function locateThread(thread) {
-    const lineAttribute = thread.side === "new" ? "data-new-line" : "data-old-line";
+  function threadTargets(thread) {
+    return Array.isArray(thread.targets) && thread.targets.length ? thread.targets : [thread];
+  }
+
+  function candidateContext(rows, startIndex, length, side, anchorFormat) {
+    return rangeContext(rows, startIndex, length, side, anchorFormat);
+  }
+
+  function locateTarget(target) {
+    const lineAttribute = target.side === "new" ? "data-new-line" : "data-old-line";
     const exact = document.querySelector(
-      `tr[data-file="${cssEscape(thread.file)}"][${lineAttribute}="${thread.line}"]`
+      `tr[data-file="${cssEscape(target.file)}"][${lineAttribute}="${target.line}"]`
     );
-    const anchorFormat = thread.anchor_format || "diff-v1";
+    const anchorFormat = target.anchor_format || "diff-v1";
     const codeFor = function (row) {
       return rowCode(row, anchorFormat);
     };
-    if (exact && codeFor(exact) === thread.code) {
-      return { row: exact, state: "current" };
+    const consecutive = function (candidateRows) {
+      return candidateRows.every(function (row, offset) {
+        return lineNumber(row, target.side) === lineNumber(candidateRows[0], target.side) + offset;
+      });
+    };
+    const lineCount = String(target.code || "").split("\n").length;
+    const rows = rowsForSide(target.file, target.side);
+    const exactIndex = rows.indexOf(exact);
+    const exactRows = exactIndex < 0 ? [] : rows.slice(exactIndex, exactIndex + lineCount);
+    if (
+      exactRows.length === lineCount
+      && consecutive(exactRows)
+      && exactRows.map(codeFor).join("\n") === target.code
+    ) {
+      return { rows: exactRows, state: "current" };
     }
-    const candidates = rowsForSide(thread.file, thread.side).filter(function (row) {
-      return codeFor(row) === thread.code;
-    });
+    const candidates = [];
+    for (let index = 0; index + lineCount <= rows.length; index += 1) {
+      const candidateRows = rows.slice(index, index + lineCount);
+      if (consecutive(candidateRows) && candidateRows.map(codeFor).join("\n") === target.code) {
+        candidates.push({ rows: candidateRows, index });
+      }
+    }
     let best = null;
     let bestScore = 0;
     let tied = false;
-    for (const row of candidates) {
-      const context = rowContext(thread, row, anchorFormat);
-      const score = contextScore(thread.context_before || [], context.before, true)
-        + contextScore(thread.context_after || [], context.after, false);
+    for (const candidate of candidates) {
+      const context = candidateContext(
+        rows, candidate.index, lineCount, target.side, anchorFormat
+      );
+      const score = contextScore(target.context_before || [], context.before, true)
+        + contextScore(target.context_after || [], context.after, false);
       if (score > bestScore) {
-        best = row;
+        best = candidate;
         bestScore = score;
         tied = false;
       } else if (score === bestScore && score > 0) {
         tied = true;
       }
     }
-    const expectedContext = (thread.context_before || []).length
-      + (thread.context_after || []).length;
+    const expectedContext = (target.context_before || []).length
+      + (target.context_after || []).length;
     const requiredScore = Math.min(2, expectedContext);
     return best && !tied && requiredScore > 0 && bestScore >= requiredScore
-      ? { row: best, state: "relocated" }
-      : { row: null, state: "outdated" };
+      ? { rows: best.rows, state: "relocated" }
+      : { rows: [], state: "outdated" };
+  }
+
+  function locateThread(thread) {
+    const positions = threadTargets(thread).map(locateTarget);
+    const located = positions.filter(function (position) { return position.rows.length; });
+    if (!located.length) {
+      return { row: null, rows: [], state: "outdated" };
+    }
+    const rows = located.flatMap(function (position) { return position.rows; });
+    rows.sort(function (left, right) {
+      return left === right ? 0
+        : left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    });
+    const partial = located.length !== positions.length;
+    const relocated = located.some(function (position) { return position.state === "relocated"; });
+    return {
+      row: rows[rows.length - 1],
+      rows,
+      state: partial ? "partial" : relocated ? "relocated" : "current",
+    };
   }
 
   function threadCard(thread, positionState) {
@@ -315,8 +612,9 @@ def review_feedback_script() -> str:
     const location = document.createElement("strong");
     const positionLabel = positionState === "outdated"
       ? "Outdated"
-      : positionState === "relocated" ? "Moved" : "Review";
-    location.textContent = `${positionLabel} · ${thread.file}:${thread.line}`;
+      : positionState === "partial" ? "Partially outdated"
+        : positionState === "relocated" ? "Moved" : "Review";
+    location.textContent = `${positionLabel} · ${threadTargets(thread).map(targetLabel).join(" · ")}`;
     const state = document.createElement("span");
     state.className = "review-thread-state";
     const delivery = thread.delivery_status === "queued" ? " · queued" : "";
@@ -380,6 +678,9 @@ def review_feedback_script() -> str:
     if (outdated) {
       outdated.remove();
     }
+    for (const cell of document.querySelectorAll(".has-review-thread-target")) {
+      cell.classList.remove("has-review-thread-target");
+    }
   }
 
   function renderThreads() {
@@ -397,6 +698,9 @@ def review_feedback_script() -> str:
       if (!position.row) {
         outdated.push(thread);
         continue;
+      }
+      for (const targetRow of position.rows) {
+        targetRow.querySelector(".code").classList.add("has-review-thread-target");
       }
       const row = document.createElement("tr");
       row.className = "review-thread-row";
@@ -527,6 +831,9 @@ def review_feedback_script() -> str:
     if (
       drafts.size
       || activeEditor
+      || selectedBlocks.length
+      || pendingRangeStart
+      || dragRange
       || threadReplyDrafts.size
       || sendInFlight
       || threadMutationInFlight
@@ -719,18 +1026,22 @@ def review_feedback_script() -> str:
   function updateReviewControls() {
     const available = Boolean(feedbackServer());
     document.documentElement.classList.toggle("review-feedback-available", available);
+    document.documentElement.classList.toggle(
+      "review-feedback-multi-target-available", Boolean(multiTargetFeedbackServer())
+    );
     for (const button of document.querySelectorAll(".review-add-button")) {
       button.disabled = !available || sendInFlight;
     }
     for (const control of document.querySelectorAll(
       ".review-editor [data-review-action], .review-editor-input, "
       + ".review-draft-row [data-review-action], .review-thread-card [data-review-action], "
-      + ".review-thread-reply-input"
+      + ".review-thread-reply-input, .review-selection-tray [data-review-action]"
     )) {
       const threadControl = Boolean(control.closest(".review-thread-card"));
       control.disabled = sendInFlight || (threadControl && threadMutationInFlight);
     }
     updateTray();
+    renderSelection();
   }
 
   function newSubmissionId() {
@@ -776,6 +1087,18 @@ def review_feedback_script() -> str:
     if (!server || !drafts.size) {
       return;
     }
+    const requiresMultiTarget = Array.from(drafts.values()).some(function (draft) {
+      return draft.targets.length > 1 || draft.targets.some(function (target) {
+        return Number(target.end_line || target.line) !== Number(target.line);
+      });
+    });
+    if (requiresMultiTarget && !multiTargetFeedbackServer()) {
+      setStatus(
+        "The feedback server changed and no longer supports line ranges. Restart it and retry.",
+        true
+      );
+      return;
+    }
     const tray = ensureTray();
     sendInFlight = true;
     updateReviewControls();
@@ -804,6 +1127,7 @@ def review_feedback_script() -> str:
         drafts.clear();
         submissionId = null;
         removeRenderedDrafts();
+        renderThreads();
         const destination = result.destination ? ` to ${result.destination}` : "";
         setStatus(`Review sent${destination}`, false);
       } else {
@@ -854,6 +1178,17 @@ def review_feedback_script() -> str:
     const action = button.dataset.reviewAction;
     if (action === "open") {
       openEditor(button.closest("tr"));
+    } else if (action === "comment-selection") {
+      const targets = selectedBlocks.slice();
+      const rows = targets.flatMap(targetRows);
+      const anchor = rows[rows.length - 1];
+      clearSelection();
+      if (anchor) {
+        openEditor(anchor, targets);
+      }
+    } else if (action === "clear-selection") {
+      clearSelection();
+      maybeReloadUpdatedReport();
     } else if (action === "save") {
       saveEditor();
     } else if (action === "cancel") {
@@ -890,6 +1225,8 @@ def review_feedback_script() -> str:
   });
 
   installLineButtons();
+  installRangeSelection();
+  ensureSelectionTray();
   ensureTray();
   updateReviewControls();
   loadThreads(false);

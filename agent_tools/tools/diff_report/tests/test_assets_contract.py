@@ -90,6 +90,14 @@ class AssetContractTests(unittest.TestCase):
             'addEventListener("report-content"',
             "window.location.reload()",
             "Report updated. It will reload after pending edits are finished.",
+            "comment-selection",
+            "selectedBlocks",
+            "targetFromPoints",
+            "Partially outdated",
+            "threadTargets(thread).map(targetLabel)",
+            "review_feedback_multi_target",
+            'window.addEventListener("blur", cancelDragRange)',
+            "no longer supports line ranges",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, script)
@@ -103,7 +111,10 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn("window.agentWorkspaceDiffFeedbackServer = reviewResult", feedback)
 
         styles = stylesheet()
-        self.assertIn('tr[data-file]:has(> .num:hover) .review-add-button', styles)
+        self.assertIn('tr[data-file] > .num:hover .review-add-button', styles)
+        self.assertIn(".review-selection-tray", styles)
+        self.assertIn(".num.is-review-range", styles)
+        self.assertIn(".code.has-review-thread-target", styles)
         self.assertNotIn('tr[data-file]:hover .review-add-button', styles)
 
     def test_theme_script_marks_windows_for_readability_calibration(self) -> None:

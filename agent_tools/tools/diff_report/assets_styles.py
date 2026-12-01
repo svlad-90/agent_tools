@@ -261,8 +261,12 @@ def stylesheet() -> str:
     .settings-option.is-active { border-color: var(--link); background: var(--settings-active-bg); color: var(--settings-active-text); box-shadow: inset 3px 0 0 var(--link); }
     .feedback-status { min-height: 34px; padding: 9px 10px; border: 1px solid color-mix(in srgb, var(--link) 34%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--button-hover-bg) 58%, var(--panel)); color: var(--link); font: 800 13px/1.2 var(--font-stack); }
     .diff .num { position: relative; }
+    .review-feedback-multi-target-available .diff tr[data-file] > .num { cursor: crosshair; user-select: none; }
+    .diff .num.is-review-range, .diff .num.is-review-range-start { background: color-mix(in srgb, var(--link) 30%, var(--code-bg)); color: var(--link); font-weight: 850; }
+    .diff .num.is-review-range-start { box-shadow: inset 0 0 0 2px var(--link); }
+    .diff .code.has-review-thread-target { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--link) 70%, transparent); }
     .review-add-button { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; transform: translateY(-50%); border: 1px solid var(--link); border-radius: 5px; opacity: 0; pointer-events: none; background: var(--link); color: #fff; cursor: pointer; font: 900 17px/1 var(--font-stack); box-shadow: 0 2px 8px var(--shadow); }
-    .review-feedback-available tr[data-file]:has(> .num:hover) .review-add-button:not(:disabled), .review-add-button:focus-visible { opacity: 1; pointer-events: auto; }
+    .review-feedback-available tr[data-file] > .num:hover .review-add-button:not(:disabled), .review-add-button:focus-visible { opacity: 1; pointer-events: auto; }
     .review-editor-row > td, .review-draft-row > td, .review-thread-row > td { padding: 0; background: var(--panel); }
     .review-editor, .review-draft-card, .review-thread-card { margin: 8px 12px 12px 62px; padding: 12px; border: 1px solid var(--link); border-radius: 7px; background: var(--panel); color: var(--text); box-shadow: 0 4px 16px var(--shadow); font-family: var(--font-stack); }
     .review-editor-location, .review-draft-head { margin-bottom: 8px; font-size: 13px; font-weight: 800; }
@@ -278,6 +282,7 @@ def stylesheet() -> str:
     .review-draft-text { white-space: pre-wrap; font-size: 14px; line-height: 1.45; }
     .review-thread-card.is-resolved { border-color: var(--border); opacity: .82; }
     .review-thread-card.is-outdated { border-color: var(--comment-border); }
+    .review-thread-card.is-partial { border-color: var(--comment-border); }
     .review-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; color: var(--link); font-size: 13px; }
     .review-thread-state { color: var(--muted); font-weight: 750; text-transform: capitalize; }
     .review-thread-messages { display: grid; gap: 8px; }
@@ -292,6 +297,9 @@ def stylesheet() -> str:
     .review-outdated-panel .review-thread-card { margin: 0; }
     .review-link { margin-left: 10px; padding: 3px; border: 0; background: transparent; color: var(--link); }
     .review-link-danger { color: var(--danger); }
+    .review-selection-tray { position: fixed; z-index: 1051; right: 24px; bottom: 92px; display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 32px); padding: 10px 12px; border: 1px solid var(--link); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 12px 36px var(--shadow); font-family: var(--font-stack); }
+    .review-selection-tray[hidden] { display: none; }
+    .review-selection-summary { margin-right: 4px; font-size: 13px; }
     .review-submit-tray { position: fixed; z-index: 1050; right: 24px; bottom: 24px; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; min-width: min(430px, calc(100vw - 32px)); padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 12px 36px var(--shadow); font-family: var(--font-stack); }
     .review-submit-tray[hidden] { display: none; }
     .review-submit-status { color: var(--muted); font-size: 13px; }
