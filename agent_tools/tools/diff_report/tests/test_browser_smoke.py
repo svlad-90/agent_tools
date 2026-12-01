@@ -338,6 +338,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   eventSources[0].emit("review-threads");
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const eventTriggeredLoad = threadLoads > loadsBeforeEvent;
+                  const reportContentListenerInstalled = eventSources[0].listeners.has(
+                    "report-content"
+                  );
                   const loadsBeforeReady = threadLoads;
                   eventSources[0].emit("ready");
                   await new Promise(resolve => setTimeout(resolve, 0));
@@ -347,6 +350,27 @@ class BrowserSmokeTests(unittest.TestCase):
                   const stableThreadNode = currentThreadNode === document.querySelector(
                     ".review-thread-card.is-current"
                   );
+                  let reportReloads = 0;
+                  document.addEventListener("agent-workspace-report-reload", function (event) {
+                    reportReloads += 1;
+                    event.preventDefault();
+                  });
+                  document.querySelector(
+                    ".review-thread-card.is-current [data-review-action='open-thread-reply']"
+                  ).click();
+                  document.querySelector(".review-thread-reply-input").value = "Unsaved reply";
+                  eventSources[0].emit("report-content");
+                  const reloadDeferredForDraft = reportReloads === 0
+                    && document.querySelector(".review-submit-status").textContent.includes(
+                      "reload after pending edits"
+                    );
+                  const reportStreamClosed = eventSources[0].readyState === FakeEventSource.CLOSED;
+                  document.dispatchEvent(new Event("visibilitychange"));
+                  const noReconnectWhileReloadPending = eventSources.length === 1;
+                  document.querySelector(
+                    ".review-thread-card.is-current [data-review-action='cancel-thread-reply']"
+                  ).click();
+                  const reloadReleasedAfterCancel = reportReloads === 1;
                   document.querySelector(
                     ".review-thread-card.is-current [data-review-action='open-thread-reply']"
                   ).click();
@@ -393,8 +417,13 @@ class BrowserSmokeTests(unittest.TestCase):
                     stableThreadNode,
                     renderedUserReply,
                     threadReplyLockedDuringSend,
+                    reloadDeferredForDraft,
+                    reloadReleasedAfterCancel,
+                    reportStreamClosed,
+                    noReconnectWhileReloadPending,
                     threadReply: threadReplies[0],
                     eventTriggeredLoad,
+                    reportContentListenerInstalled,
                     readyTriggeredLoad,
                     eventSourceUrl: eventSources[0] && eventSources[0].url,
                     assistantReply,
@@ -432,11 +461,16 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("stableThreadNode"), result)
         self.assertTrue(result.get("renderedUserReply"), result)
         self.assertTrue(result.get("threadReplyLockedDuringSend"), result)
+        self.assertTrue(result.get("reloadDeferredForDraft"), result)
+        self.assertTrue(result.get("reloadReleasedAfterCancel"), result)
+        self.assertTrue(result.get("reportStreamClosed"), result)
+        self.assertTrue(result.get("noReconnectWhileReloadPending"), result)
         self.assertEqual(
             "Please add a regression test too.",
             result.get("threadReply", {}).get("body"),
         )
         self.assertTrue(result.get("eventTriggeredLoad"), result)
+        self.assertTrue(result.get("reportContentListenerInstalled"), result)
         self.assertTrue(result.get("readyTriggeredLoad"), result)
         self.assertIn("/api/v1/review-events?", result.get("eventSourceUrl", ""))
         self.assertIn("Implemented the requested guard.", result.get("assistantReply", ""))

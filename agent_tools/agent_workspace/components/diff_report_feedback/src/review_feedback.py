@@ -17,6 +17,7 @@ from urllib.request import url2pathname
 
 REVIEW_FEEDBACK_DATABASE_FILE = "review-feedback.sqlite3"
 REVIEW_FEEDBACK_TOKEN_META_NAME = "agent-workspace-review-feedback-token"
+REVIEW_FEEDBACK_VERSION_META_NAME = "agent-workspace-review-feedback-version"
 REVIEW_FEEDBACK_MAX_ITEMS = 50
 REVIEW_FEEDBACK_MAX_TEXT = 8_000
 REVIEW_FEEDBACK_MAX_CODE = 16_000
@@ -81,6 +82,7 @@ class _ReviewFeedbackTokenParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.token: str | None = None
+        self.version: str | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag != "meta":
@@ -88,6 +90,8 @@ class _ReviewFeedbackTokenParser(HTMLParser):
         values = dict(attrs)
         if values.get("name") == REVIEW_FEEDBACK_TOKEN_META_NAME:
             self.token = values.get("content")
+        elif values.get("name") == REVIEW_FEEDBACK_VERSION_META_NAME:
+            self.version = values.get("content")
 
 
 def review_feedback_submission(
@@ -465,6 +469,14 @@ def review_report_token(report_path: Path) -> str:
     if parser.token is None:
         raise ValueError("diff report does not contain a review feedback token")
     return parser.token
+
+
+def review_report_version(report_path: Path) -> str:
+    parser = _ReviewFeedbackTokenParser()
+    parser.feed(report_path.read_text(encoding="utf-8"))
+    if parser.token is None:
+        raise ValueError("diff report does not contain a review feedback token")
+    return parser.version or ""
 
 
 def update_review_thread(

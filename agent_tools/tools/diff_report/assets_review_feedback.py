@@ -7,6 +7,9 @@ def review_feedback_script() -> str:
   const tokenMeta = document.querySelector(
     "meta[name='agent-workspace-review-feedback-token']"
   );
+  const versionMeta = document.querySelector(
+    "meta[name='agent-workspace-review-feedback-version']"
+  );
   if (!tokenMeta) {
     return;
   }
@@ -25,6 +28,7 @@ def review_feedback_script() -> str:
   let threadsPayloadSignature = null;
   let reviewEventSource = null;
   let reviewEventSourcePort = null;
+  let reportReloadPending = false;
 
   function feedbackServer() {
     const server = window.agentWorkspaceDiffFeedbackServer;
@@ -182,6 +186,7 @@ def review_feedback_script() -> str:
     submissionId = null;
     clearStatus();
     renderDrafts();
+    maybeReloadUpdatedReport();
   }
 
   function editDraft(key) {
@@ -471,13 +476,15 @@ def review_feedback_script() -> str:
         threadReloadRequested = false;
         loadThreads(true);
       }
+      maybeReloadUpdatedReport();
     }
   }
 
   function connectThreadEvents() {
     const server = feedbackServer();
     if (
-      !server
+      reportReloadPending
+      || !server
       || !server.data.capabilities.includes("review_feedback_events")
       || typeof window.EventSource !== "function"
     ) {
@@ -496,6 +503,7 @@ def review_feedback_script() -> str:
     const query = new URLSearchParams({
       report: window.location.href,
       report_token: tokenMeta.content,
+      report_version: versionMeta ? versionMeta.content : "",
     });
     reviewEventSource = new window.EventSource(
       `http://127.0.0.1:${server.port}/api/v1/review-events?${query.toString()}`
@@ -507,6 +515,39 @@ def review_feedback_script() -> str:
     reviewEventSource.addEventListener("review-threads", function () {
       loadThreads(true);
     });
+    reviewEventSource.addEventListener("report-content", function () {
+      reviewEventSource.close();
+      reviewEventSource = null;
+      reviewEventSourcePort = null;
+      reloadUpdatedReport();
+    });
+  }
+
+  function reloadUpdatedReport() {
+    if (
+      drafts.size
+      || activeEditor
+      || threadReplyDrafts.size
+      || sendInFlight
+      || threadMutationInFlight
+    ) {
+      reportReloadPending = true;
+      setStatus("Report updated. It will reload after pending edits are finished.", false);
+      return;
+    }
+    reportReloadPending = false;
+    const reloadEvent = new CustomEvent("agent-workspace-report-reload", {
+      cancelable: true,
+    });
+    if (document.dispatchEvent(reloadEvent)) {
+      window.location.reload();
+    }
+  }
+
+  function maybeReloadUpdatedReport() {
+    if (reportReloadPending) {
+      reloadUpdatedReport();
+    }
   }
 
   async function updateThread(threadId, action) {
@@ -553,6 +594,7 @@ def review_feedback_script() -> str:
         threadReloadRequested = false;
         loadThreads(true);
       }
+      maybeReloadUpdatedReport();
     }
   }
 
@@ -641,6 +683,7 @@ def review_feedback_script() -> str:
         threadReloadRequested = false;
         loadThreads(true);
       }
+      maybeReloadUpdatedReport();
     }
   }
 
@@ -709,7 +752,7 @@ def review_feedback_script() -> str:
     if (statusTimer) {
       window.clearTimeout(statusTimer);
     }
-    if (!drafts.size && !isError) {
+    if (!drafts.size && !isError && !reportReloadPending) {
       tray.hidden = false;
       statusTimer = window.setTimeout(function () {
         tray.hidden = true;
@@ -772,6 +815,7 @@ def review_feedback_script() -> str:
     } finally {
       sendInFlight = false;
       updateReviewControls();
+      maybeReloadUpdatedReport();
     }
   }
 
@@ -814,6 +858,7 @@ def review_feedback_script() -> str:
       saveEditor();
     } else if (action === "cancel") {
       removeEditor();
+      maybeReloadUpdatedReport();
     } else if (action === "edit") {
       editDraft(button.dataset.reviewKey);
     } else if (action === "remove") {
@@ -832,6 +877,7 @@ def review_feedback_script() -> str:
       const card = button.closest(".review-thread-card");
       threadReplyDrafts.delete(card.dataset.reviewThreadId);
       button.closest(".review-thread-reply").remove();
+      maybeReloadUpdatedReport();
     } else if (action === "send-thread-reply") {
       const editor = button.closest(".review-thread-reply");
       const body = editor.querySelector(".review-thread-reply-input").value;

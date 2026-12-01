@@ -34,6 +34,7 @@ from .review_feedback import complete_user_review_thread_reply
 from .review_feedback import list_review_threads
 from .review_feedback import review_feedback_submission
 from .review_feedback import review_feedback_thread_ids
+from .review_feedback import review_report_version
 from .review_feedback import review_report_revision
 from .review_feedback import update_review_thread
 
@@ -395,10 +396,12 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
             return
         try:
+            connected_token = self._single_query_value(query, "report_token")
+            connected_version = (query.get("report_version") or [""])[0]
             report_path, task_path, report = authorized_review_report(
                 self.server.workspace,
                 self._single_query_value(query, "report"),
-                self._single_query_value(query, "report_token"),
+                connected_token,
             )
         except (OSError, ValueError) as error:
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
@@ -414,6 +417,11 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "keep-alive")
             self._send_cors_headers()
             self.end_headers()
+            report_signature, current_report_version = _stable_report_version(report_path)
+            if current_report_version != connected_version:
+                self.wfile.write(b"event: report-content\ndata: {}\n\n")
+                self.wfile.flush()
+                return
             version = self.server.review_events.current(report_path)
             revision = review_report_revision(task_path, report)
             last_keepalive = time.monotonic()
@@ -423,6 +431,18 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                 next_version, closed = self.server.review_events.wait(report_path, version, 2.0)
                 if closed:
                     return
+                next_report_signature = _report_file_signature(report_path)
+                if next_report_signature != report_signature:
+                    try:
+                        stable_signature, current_version = _stable_report_version(report_path)
+                    except (OSError, ValueError):
+                        current_version = connected_version
+                    else:
+                        report_signature = stable_signature
+                    if current_version != connected_version:
+                        self.wfile.write(b"event: report-content\ndata: {}\n\n")
+                        self.wfile.flush()
+                        return
                 next_revision = review_report_revision(task_path, report)
                 changed = next_version != version or next_revision != revision
                 version = next_version
@@ -874,3 +894,18 @@ def _single_query_value(query: dict[str, list[str]], key: str) -> str | None:
     if not values:
         return None
     return values[0]
+
+
+def _report_file_signature(report_path: Path) -> tuple[int, int, int, int]:
+    stat = report_path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _stable_report_version(report_path: Path) -> tuple[tuple[int, int, int, int], str]:
+    for _attempt in range(3):
+        before = _report_file_signature(report_path)
+        version = review_report_version(report_path)
+        after = _report_file_signature(report_path)
+        if before == after:
+            return after, version
+    raise OSError("diff report kept changing while its content version was read")

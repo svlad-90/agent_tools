@@ -477,6 +477,95 @@ def test_diff_report_feedback_server_streams_review_events(tmp_path: Path) -> No
         handle.stop()
 
 
+def test_diff_report_feedback_server_streams_report_content_change(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret", "version-1"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    query = urllib.parse.urlencode(
+        {
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "report_version": "version-1",
+        }
+    )
+    stream = urllib.request.urlopen(
+        f"{handle.base_url}/api/v1/review-events?{query}",
+        timeout=5,
+    )
+    try:
+        assert stream.readline() == b"event: ready\n"
+        assert stream.readline() == b"data: {}\n"
+        assert stream.readline() == b"\n"
+
+        report.write_text(_report_html("report-secret", "version-2"), encoding="utf-8")
+
+        assert stream.readline() == b"event: report-content\n"
+        assert stream.readline() == b"data: {}\n"
+        assert stream.readline() == b"\n"
+    finally:
+        stream.close()
+    stale_stream = urllib.request.urlopen(
+        f"{handle.base_url}/api/v1/review-events?{query}",
+        timeout=5,
+    )
+    try:
+        assert stale_stream.readline() == b"event: report-content\n"
+        assert stale_stream.readline() == b"data: {}\n"
+        assert stale_stream.readline() == b"\n"
+    finally:
+        stale_stream.close()
+        handle.stop()
+
+
+def test_diff_report_feedback_server_rechecks_version_changed_during_stream_setup(
+    tmp_path: Path,
+) -> None:
+    from agent_tools.agent_workspace.components.diff_report_feedback.src import server as server_module
+
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret", "version-1"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    query = urllib.parse.urlencode(
+        {
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "report_version": "version-1",
+        }
+    )
+    original = server_module.review_report_version
+    calls = 0
+
+    def replace_after_version_read(path: Path) -> str:
+        nonlocal calls
+        version = original(path)
+        calls += 1
+        if calls == 1:
+            report.write_text(_report_html("report-secret", "version-2"), encoding="utf-8")
+        return version
+
+    try:
+        with mock.patch.object(
+            server_module,
+            "review_report_version",
+            side_effect=replace_after_version_read,
+        ):
+            stream = urllib.request.urlopen(
+                f"{handle.base_url}/api/v1/review-events?{query}",
+                timeout=5,
+            )
+            try:
+                assert stream.readline() == b"event: report-content\n"
+                assert stream.readline() == b"data: {}\n"
+                assert stream.readline() == b"\n"
+            finally:
+                stream.close()
+        assert calls >= 2
+    finally:
+        handle.stop()
+
+
 def test_diff_report_feedback_server_reconciles_cross_process_reply(tmp_path: Path) -> None:
     from agent_tools.agent_workspace.components.diff_report_feedback.src.review_feedback import (
         accept_review_feedback_submission,
@@ -881,8 +970,14 @@ def _json_patch(
         return json.loads(response.read().decode("utf-8"))
 
 
-def _report_html(token: str) -> str:
+def _report_html(token: str, version: str | None = None) -> str:
+    version_meta = (
+        '<meta name="agent-workspace-review-feedback-version" '
+        f'content="{version}">'
+        if version is not None
+        else ""
+    )
     return (
         '<html><head><meta name="agent-workspace-review-feedback-token" '
-        f'content="{token}"></head></html>'
+        f'content="{token}">{version_meta}</head></html>'
     )

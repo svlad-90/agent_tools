@@ -87,6 +87,9 @@ class AssetContractTests(unittest.TestCase):
             "resolve-thread",
             "delete-thread",
             "/api/v1/review-events?",
+            'addEventListener("report-content"',
+            "window.location.reload()",
+            "Report updated. It will reload after pending edits are finished.",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, script)

@@ -40,6 +40,7 @@ def render_html_report(
     comments: ReviewComments,
     *,
     enable_drawio_editing: bool = True,
+    review_feedback_token: str | None = None,
 ) -> str:
     comment_count = _comment_count(comments)
     commit_id = comments.commit_id or source.commit
@@ -51,8 +52,13 @@ def render_html_report(
     metadata_by_file = file_diff_metadata(source.diff_text)
     tree_file_order = _tree_file_order(diff_file_order)
     parts: list[str] = []
-    review_feedback_token = secrets.token_urlsafe(32) if enable_drawio_editing else None
-    parts.append(html_header(title, review_feedback_token))
+    if enable_drawio_editing:
+        review_feedback_token = review_feedback_token or secrets.token_urlsafe(32)
+        review_feedback_version = secrets.token_urlsafe(16)
+    else:
+        review_feedback_token = None
+        review_feedback_version = None
+    parts.append(html_header(title, review_feedback_token, review_feedback_version))
     parts.append(
         f"""
 <main>

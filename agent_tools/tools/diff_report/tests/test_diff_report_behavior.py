@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +21,31 @@ from agent_tools.tools.diff_report.models import DiffReportError
 
 
 class DiffReportBehaviorTests(unittest.TestCase):
+    def test_regeneration_preserves_feedback_token_and_changes_content_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "report.html"
+            diff_path.write_text("", encoding="utf-8")
+
+            generate_report(output_path=output, title="First", diff_file=diff_path)
+            first = output.read_text(encoding="utf-8")
+            first_inode = output.stat().st_ino
+            generate_report(output_path=output, title="Second", diff_file=diff_path)
+            second = output.read_text(encoding="utf-8")
+            second_inode = output.stat().st_ino
+            temporary_files = list(root.glob(".report.html.*.tmp"))
+
+        token_pattern = r'agent-workspace-review-feedback-token" content="([^"]+)'
+        version_pattern = r'agent-workspace-review-feedback-version" content="([^"]+)'
+        self.assertEqual(re.search(token_pattern, first).group(1), re.search(token_pattern, second).group(1))
+        self.assertNotEqual(
+            re.search(version_pattern, first).group(1),
+            re.search(version_pattern, second).group(1),
+        )
+        self.assertNotEqual(first_inode, second_inode)
+        self.assertEqual([], temporary_files)
+
     def test_repo_range_renders_git_metadata_and_stats(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             repo = Path(temp_dir) / "repo"
