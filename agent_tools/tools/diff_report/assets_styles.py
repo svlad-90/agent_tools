@@ -265,8 +265,10 @@ def stylesheet() -> str:
     .diff .num.is-review-range, .diff .num.is-review-range-start { background: color-mix(in srgb, var(--link) 30%, var(--code-bg)); color: var(--link); font-weight: 850; }
     .diff .num.is-review-range-start { box-shadow: inset 0 0 0 2px var(--link); }
     .diff .code.has-review-thread-target { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--link) 70%, transparent); }
-    .review-add-button { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; transform: translateY(-50%); border: 1px solid var(--link); border-radius: 5px; opacity: 0; pointer-events: none; background: var(--link); color: #fff; cursor: pointer; font: 900 17px/1 var(--font-stack); box-shadow: 0 2px 8px var(--shadow); }
-    .review-feedback-available tr[data-file] > .num:hover .review-add-button:not(:disabled), .review-add-button:focus-visible { opacity: 1; pointer-events: auto; }
+    .review-line-actions { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; gap: 3px; transform: translateY(-50%); opacity: 0; pointer-events: none; }
+    .review-add-button, .review-edit-button { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid var(--link); border-radius: 5px; background: var(--link); color: #fff; cursor: pointer; font: 900 17px/1 var(--font-stack); box-shadow: 0 2px 8px var(--shadow); }
+    .review-edit-button { background: var(--button-bg); color: var(--link); }
+    .review-feedback-available tr[data-file] > .num:hover .review-line-actions, .review-line-actions:focus-within { opacity: 1; pointer-events: auto; }
     .review-editor-row > td, .review-draft-row > td, .review-thread-row > td { padding: 0; background: var(--panel); }
     .review-editor, .review-draft-card, .review-thread-card { margin: 8px 12px 12px 62px; padding: 12px; border: 1px solid var(--link); border-radius: 7px; background: var(--panel); color: var(--text); box-shadow: 0 4px 16px var(--shadow); font-family: var(--font-stack); }
     .review-editor-location, .review-draft-head { margin-bottom: 8px; font-size: 13px; font-weight: 800; }
@@ -277,10 +279,10 @@ def stylesheet() -> str:
     .review-primary, .review-secondary { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); }
     .review-primary { border-color: var(--link); background: var(--link); color: #fff; }
     .review-secondary { background: var(--button-bg); color: var(--text); }
-    .review-primary:disabled { cursor: default; opacity: .5; }
+    .review-primary:disabled, .review-secondary:disabled, .review-add-button:disabled, .review-edit-button:disabled { cursor: default; opacity: .5; }
     .review-draft-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--link); }
     .review-draft-text { white-space: pre-wrap; font-size: 14px; line-height: 1.45; }
-    .review-thread-card.is-resolved { border-color: var(--border); opacity: .82; }
+    .review-thread-card.is-resolved { border-color: var(--border); background: color-mix(in srgb, var(--muted) 7%, var(--panel)); color: var(--muted); opacity: .88; }
     .review-thread-card.is-outdated { border-color: var(--comment-border); }
     .review-thread-card.is-partial { border-color: var(--comment-border); }
     .review-thread-card:focus { outline: 3px solid color-mix(in srgb, var(--link) 35%, transparent); outline-offset: 3px; }
@@ -291,6 +293,8 @@ def stylesheet() -> str:
     .review-thread-overview-list { display: grid; gap: 6px; }
     .review-thread-overview-item { display: grid; grid-template-columns: minmax(180px, 1fr) auto; gap: 4px 12px; width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); cursor: pointer; font: 13px/1.35 var(--font-stack); text-align: left; }
     .review-thread-overview-item:hover, .review-thread-overview-item:focus-visible { border-color: var(--link); background: var(--button-hover-bg); outline: none; }
+    .review-thread-overview-item.is-resolved { border-color: color-mix(in srgb, var(--muted) 35%, var(--border)); background: color-mix(in srgb, var(--muted) 8%, var(--panel)); color: var(--muted); }
+    .review-thread-overview-item.is-resolved:focus-visible { border-color: var(--link); box-shadow: 0 0 0 2px color-mix(in srgb, var(--link) 28%, transparent); }
     .review-thread-overview-item strong { min-width: 0; overflow-wrap: anywhere; color: var(--link); }
     .review-thread-overview-preview { grid-column: 1 / -1; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
     .review-thread-overview-empty { margin: 0; color: var(--muted); }

@@ -519,7 +519,7 @@ class BrowserSmokeTests(unittest.TestCase):
                         "@@ -1,5 +1,5 @@",
                         " one()",
                         " two()",
-                        " three()",
+                        "     three()",
                         " four()",
                         " five()",
                         "",
@@ -608,6 +608,24 @@ class BrowserSmokeTests(unittest.TestCase):
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
                   mouse(newNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
+                  mouse(newNumber(2), "mousedown", {buttons: 1});
+                  mouse(newNumber(2), "mouseup", {buttons: 0});
+                  const plainClickCleared = document.querySelector(
+                    ".review-selection-tray"
+                  ).hidden;
+                  newNumber(3).querySelector(".review-edit-button").click();
+                  const singleLineSuggestion = document.querySelector(
+                    ".review-editor-input"
+                  ).value;
+                  document.querySelector("[data-review-action='save']").click();
+                  document.querySelector("[data-review-action='edit']").click();
+                  const preservedSingleLineSuggestion = document.querySelector(
+                    ".review-editor-input"
+                  ).value;
+                  document.querySelector("[data-review-action='cancel']").click();
+                  document.querySelector("[data-review-action='remove']").click();
+                  mouse(newNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
+                  mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
                   mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(newNumber(2), "mouseup", {ctrlKey: true, buttons: 0});
                   mouse(newNumber(4), "mousedown", {buttons: 1});
@@ -616,9 +634,19 @@ class BrowserSmokeTests(unittest.TestCase):
                   const selectedSummary = document.querySelector(
                     ".review-selection-summary"
                   ).textContent;
-                  document.querySelector(
-                    "[data-review-action='comment-selection']"
-                  ).click();
+                  document.querySelector("[data-review-action='suggest-selection']").click();
+                  const multiBlockSuggestion = document.querySelector(
+                    ".review-editor-input"
+                  ).value;
+                  document.querySelector("[data-review-action='cancel']").click();
+                  mouse(newNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
+                  mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
+                  mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
+                  mouse(newNumber(2), "mouseup", {ctrlKey: true, buttons: 0});
+                  mouse(newNumber(4), "mousedown", {buttons: 1});
+                  mouse(newNumber(5), "mouseover", {buttons: 1});
+                  mouse(newNumber(5), "mouseup", {buttons: 0});
+                  newNumber(5).querySelector(".review-add-button").click();
                   const editorLocation = document.querySelector(
                     ".review-editor-location"
                   ).textContent;
@@ -652,6 +680,10 @@ class BrowserSmokeTests(unittest.TestCase):
                     selectedSummary,
                     genericDownAccepted,
                     genericTrayHidden,
+                    plainClickCleared,
+                    singleLineSuggestion,
+                    preservedSingleLineSuggestion,
+                    multiBlockSuggestion,
                     downgradeBlocked,
                     editorLocation,
                     pendingLocation,
@@ -673,6 +705,18 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertEqual("2 selected blocks", result.get("selectedSummary"), result)
         self.assertTrue(result.get("genericDownAccepted"), result)
         self.assertTrue(result.get("genericTrayHidden"), result)
+        self.assertTrue(result.get("plainClickCleared"), result)
+        self.assertEqual("    three()", result.get("singleLineSuggestion"), result)
+        self.assertEqual(
+            "    three()",
+            result.get("preservedSingleLineSuggestion"),
+            result,
+        )
+        self.assertEqual(
+            "one()\ntwo()\n...\nfour()\nfive()",
+            result.get("multiBlockSuggestion"),
+            result,
+        )
         self.assertTrue(result.get("downgradeBlocked"), result)
         self.assertIn("src/demo.py:1-2", result.get("editorLocation", ""))
         self.assertIn("src/demo.py:4-5", result.get("editorLocation", ""))
@@ -860,6 +904,7 @@ class BrowserSmokeTests(unittest.TestCase):
                     overviewText: overviewItems.map(function (item) {
                       return item.textContent;
                     }).join("\n"),
+                    resolvedOverviewGrey: partialOverview.classList.contains("is-resolved"),
                     focusedPartial: document.activeElement.classList.contains("is-partial"),
                   };
                 })()""",
@@ -877,6 +922,7 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertIn("Partially stale targets", result.get("overviewText", ""))
         self.assertIn("resolved · Partially outdated", result.get("overviewText", ""))
         self.assertIn("Fully stale targets", result.get("overviewText", ""))
+        self.assertTrue(result.get("resolvedOverviewGrey"), result)
         self.assertTrue(result.get("focusedPartial"), result)
 
     def test_clearing_range_selection_releases_deferred_report_reload(self) -> None:

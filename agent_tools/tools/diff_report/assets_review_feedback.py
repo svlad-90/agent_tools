@@ -249,8 +249,12 @@ def review_feedback_script() -> str:
     picker.querySelector(".review-selection-summary").textContent = pendingRangeStart
       ? `Choose the second ${pendingRangeStart.side} line for this block`
       : `${selectedBlocks.length} selected ${selectedBlocks.length === 1 ? "block" : "blocks"}`;
-    picker.querySelector("[data-review-action='comment-selection']").disabled =
-      selectedBlocks.length === 0 || !multiTargetFeedbackServer() || queuedSubmissionPending();
+    const selectionDisabled = selectedBlocks.length === 0
+      || !multiTargetFeedbackServer()
+      || queuedSubmissionPending()
+      || sendInFlight;
+    picker.querySelector("[data-review-action='comment-selection']").disabled = selectionDisabled;
+    picker.querySelector("[data-review-action='suggest-selection']").disabled = selectionDisabled;
   }
 
   function ensureSelectionTray() {
@@ -265,8 +269,19 @@ def review_feedback_script() -> str:
     summary.className = "review-selection-summary";
     tray.append(
       summary,
-      makeButton("Add comment", "review-primary", "comment-selection"),
+      makeButton("+", "review-primary", "comment-selection"),
+      makeButton("✎", "review-secondary", "suggest-selection"),
       makeButton("Clear", "review-secondary", "clear-selection")
+    );
+    tray.querySelector("[data-review-action='comment-selection']").title =
+      "Comment on selected blocks";
+    tray.querySelector("[data-review-action='comment-selection']").setAttribute(
+      "aria-label", "Comment on selected blocks"
+    );
+    tray.querySelector("[data-review-action='suggest-selection']").title =
+      "Suggest edits for selected blocks";
+    tray.querySelector("[data-review-action='suggest-selection']").setAttribute(
+      "aria-label", "Suggest edits for selected blocks"
     );
     document.body.append(tray);
     return tray;
@@ -300,8 +315,15 @@ def review_feedback_script() -> str:
       const button = makeButton("+", "review-add-button", "open");
       button.title = "Add review comment";
       button.setAttribute("aria-label", "Add review comment on this line");
+      const edit = makeButton("✎", "review-edit-button", "suggest");
+      edit.title = "Suggest an edit";
+      edit.setAttribute("aria-label", "Suggest an edit on this line");
       button.disabled = !feedbackServer();
-      numberCell.prepend(button);
+      edit.disabled = !feedbackServer();
+      const actions = document.createElement("span");
+      actions.className = "review-line-actions";
+      actions.append(button, edit);
+      numberCell.prepend(actions);
     }
   }
 
@@ -311,7 +333,7 @@ def review_feedback_script() -> str:
         !multiTargetFeedbackServer()
         || queuedSubmissionPending()
         || event.button !== 0
-        || event.target.closest(".review-add-button")
+        || event.target.closest(".review-line-actions")
       ) {
         return;
       }
@@ -356,6 +378,9 @@ def review_feedback_script() -> str:
         return;
       }
       if (!event.ctrlKey && !event.metaKey) {
+        if (selectedBlocks.length || pendingRangeStart) {
+          clearSelection();
+        }
         maybeReloadUpdatedReport();
         return;
       }
@@ -385,7 +410,7 @@ def review_feedback_script() -> str:
     }
   }
 
-  function openEditor(row, requestedTargets) {
+  function openEditor(row, requestedTargets, initialText) {
     const targets = requestedTargets || [rowTarget(row)];
     if (
       !targets.length
@@ -411,7 +436,7 @@ def review_feedback_script() -> str:
     textarea.className = "review-editor-input";
     textarea.placeholder = "Leave feedback for the agent...";
     textarea.rows = 4;
-    textarea.value = existing ? existing.text : "";
+    textarea.value = existing ? existing.text : initialText || "";
     textarea.id = `review-editor-${targets[0].side}-${targets[0].line}`;
     location.htmlFor = textarea.id;
     const actions = document.createElement("div");
@@ -429,13 +454,41 @@ def review_feedback_script() -> str:
     textarea.focus();
   }
 
+  function openSelectionEditor() {
+    const targets = selectedBlocks.slice();
+    const rows = targets.flatMap(targetRows);
+    const anchor = rows[rows.length - 1];
+    if (!anchor) {
+      return;
+    }
+    clearSelection();
+    openEditor(anchor, targets);
+  }
+
+  function suggestionText(targets) {
+    return targets.map(function (target) { return target.code; }).join("\n...\n");
+  }
+
+  function openSuggestionEditor(row, requestedTargets) {
+    const targets = requestedTargets || [rowTarget(row)];
+    const rows = targets.flatMap(targetRows);
+    const anchor = rows[rows.length - 1];
+    if (!anchor) {
+      return;
+    }
+    if (selectedBlocks.length) {
+      clearSelection();
+    }
+    openEditor(anchor, targets, suggestionText(targets));
+  }
+
   function saveEditor() {
     if (!activeEditor) {
       return;
     }
     const textarea = activeEditor.querySelector(".review-editor-input");
-    const text = textarea.value.trim();
-    if (!text) {
+    const text = textarea.value;
+    if (!text.trim()) {
       textarea.focus();
       return;
     }
@@ -724,6 +777,7 @@ def review_feedback_script() -> str:
     for (const entry of entries) {
       const button = makeButton("", "review-thread-overview-item", "jump-thread");
       button.dataset.reviewThreadId = entry.thread.id;
+      button.classList.toggle("is-resolved", entry.thread.status === "resolved");
       const location = document.createElement("strong");
       location.textContent = threadLocationLabel(entry.thread);
       const status = document.createElement("span");
@@ -1114,7 +1168,9 @@ def review_feedback_script() -> str:
     document.documentElement.classList.toggle(
       "review-feedback-multi-target-available", Boolean(multiTargetFeedbackServer())
     );
-    for (const button of document.querySelectorAll(".review-add-button")) {
+    for (const button of document.querySelectorAll(
+      ".review-add-button, .review-edit-button"
+    )) {
       button.disabled = !available || sendInFlight || queued;
     }
     for (const control of document.querySelectorAll(
@@ -1264,15 +1320,20 @@ def review_feedback_script() -> str:
     }
     const action = button.dataset.reviewAction;
     if (action === "open") {
-      openEditor(button.closest("tr"));
-    } else if (action === "comment-selection") {
-      const targets = selectedBlocks.slice();
-      const rows = targets.flatMap(targetRows);
-      const anchor = rows[rows.length - 1];
-      clearSelection();
-      if (anchor) {
-        openEditor(anchor, targets);
+      if (selectedBlocks.length) {
+        openSelectionEditor();
+      } else {
+        openEditor(button.closest("tr"));
       }
+    } else if (action === "suggest") {
+      openSuggestionEditor(
+        button.closest("tr"),
+        selectedBlocks.length ? selectedBlocks.slice() : undefined
+      );
+    } else if (action === "comment-selection") {
+      openSelectionEditor();
+    } else if (action === "suggest-selection") {
+      openSuggestionEditor(null, selectedBlocks.slice());
     } else if (action === "clear-selection") {
       clearSelection();
       maybeReloadUpdatedReport();
@@ -1311,7 +1372,7 @@ def review_feedback_script() -> str:
     } else if (action === "jump-thread") {
       const card = document.getElementById(`review-thread-${button.dataset.reviewThreadId}`);
       if (card) {
-        card.scrollIntoView({behavior: "smooth", block: "center"});
+        card.scrollIntoView({block: "center"});
         card.focus({preventScroll: true});
       }
     }

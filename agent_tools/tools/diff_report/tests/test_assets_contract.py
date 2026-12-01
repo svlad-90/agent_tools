@@ -114,12 +114,20 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn("window.agentWorkspaceDiffFeedbackServer = reviewResult", feedback)
 
         styles = stylesheet()
-        self.assertIn('tr[data-file] > .num:hover .review-add-button', styles)
+        self.assertIn('tr[data-file] > .num:hover .review-line-actions', styles)
+        self.assertIn("review-edit-button", script)
+        self.assertIn("suggestionText", script)
+        self.assertIn('"aria-label", "Comment on selected blocks"', script)
+        self.assertIn('"aria-label", "Suggest edits for selected blocks"', script)
         self.assertIn(".review-selection-tray", styles)
         self.assertIn(".num.is-review-range", styles)
         self.assertIn(".code.has-review-thread-target", styles)
         self.assertIn(".review-thread-overview-list", styles)
+        self.assertIn(".review-thread-overview-item.is-resolved", styles)
+        self.assertIn(".review-thread-overview-item.is-resolved:focus-visible", styles)
+        self.assertIn(".review-edit-button:disabled", styles)
         self.assertNotIn('tr[data-file]:hover .review-add-button', styles)
+        self.assertNotIn('scrollIntoView({behavior: "smooth"', script)
 
     def test_theme_script_marks_windows_for_readability_calibration(self) -> None:
         script = theme_script()
