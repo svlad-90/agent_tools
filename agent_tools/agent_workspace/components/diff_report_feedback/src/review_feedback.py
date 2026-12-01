@@ -47,13 +47,26 @@ class ReviewFeedbackSubmission:
 
 
 @dataclass(frozen=True)
+class ReviewThreadReply:
+    message_id: str
+    thread_id: str
+    task: str
+    task_path: Path
+    report: str
+    report_path: Path
+    body: str
+    prompt: str
+
+
+@dataclass(frozen=True)
 class ReviewFeedbackDelivery:
     status: str
     destination: str | None = None
     error: str | None = None
 
 
-ReviewFeedbackSink = Callable[[ReviewFeedbackSubmission], ReviewFeedbackDelivery]
+ReviewFeedbackRequest = ReviewFeedbackSubmission | ReviewThreadReply
+ReviewFeedbackSink = Callable[[ReviewFeedbackRequest], ReviewFeedbackDelivery]
 
 
 class ReviewFeedbackConflictError(RuntimeError):
@@ -127,6 +140,8 @@ def format_review_feedback_prompt(
                 "",
                 f"{index}. {item.file_path}:{item.line} ({item.side} side)",
                 f"Thread ID: {thread_id}",
+                "Assistant Reply ID: "
+                f"{_review_assistant_reply_id(thread_id, f'submission:{submission_id}')}",
                 f"Feedback: {item.text}",
             ]
         )
@@ -139,6 +154,7 @@ def format_review_feedback_prompt(
             "Please inspect every item, make the necessary changes, and report how each item was addressed.",
             "Record each answer in its review thread with the Workspace MCP tool "
             "diff_report_review_reply. Use the task and Thread ID shown above. "
+            "Pass the matching Assistant Reply ID as reply_id. "
             f"Task: {task}. Do not resolve threads; that decision belongs to the user.",
         ]
     )
@@ -316,11 +332,28 @@ def _create_schema(connection: sqlite3.Connection) -> None:
             author TEXT NOT NULL,
             body TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            delivery_status TEXT,
+            destination TEXT,
+            error TEXT,
             deleted_at TEXT,
             FOREIGN KEY (thread_id) REFERENCES review_threads(id)
         )
         """
     )
+    message_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(review_messages)")
+    }
+    for column in ("delivery_status", "destination", "error"):
+        if column not in message_columns:
+            try:
+                connection.execute(f"ALTER TABLE review_messages ADD COLUMN {column} TEXT")
+            except sqlite3.OperationalError:
+                migrated_columns = {
+                    str(row[1])
+                    for row in connection.execute("PRAGMA table_info(review_messages)")
+                }
+                if column not in migrated_columns:
+                    raise
     connection.execute(
         "CREATE INDEX IF NOT EXISTS review_threads_report ON review_threads(report, created_at)"
     )
@@ -389,7 +422,7 @@ def list_review_threads(
         for row in rows:
             messages = connection.execute(
                 """
-                SELECT id, author, body, created_at
+                SELECT id, author, body, created_at, delivery_status, destination, error
                 FROM review_messages
                 WHERE thread_id = ? AND deleted_at IS NULL
                 ORDER BY created_at, id
@@ -482,6 +515,7 @@ def append_review_thread_reply(
     task_path: Path,
     raw_thread_id: object,
     raw_body: object,
+    raw_reply_id: object = None,
 ) -> dict[str, object]:
     thread_id = _submission_id(raw_thread_id)
     if not isinstance(raw_body, str) or not raw_body.strip():
@@ -493,7 +527,11 @@ def append_review_thread_reply(
     if not database_path.is_file():
         raise ReviewThreadNotFoundError("review thread was not found")
     now = datetime.now(timezone.utc).isoformat()
-    message_id = str(uuid.uuid5(uuid.UUID(thread_id), f"assistant:{body}"))
+    message_id = (
+        _submission_id(raw_reply_id)
+        if raw_reply_id is not None
+        else str(uuid.uuid5(uuid.UUID(thread_id), f"assistant:{body}"))
+    )
     with sqlite3.connect(database_path, timeout=5) as connection:
         connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
@@ -515,22 +553,165 @@ def append_review_thread_reply(
             _bump_review_revision(connection, str(thread[0]))
         row = connection.execute(
             """
-            SELECT id, author, body, created_at
+            SELECT id, thread_id, author, body, created_at
             FROM review_messages
-            WHERE id = ? AND thread_id = ? AND deleted_at IS NULL
+            WHERE id = ? AND deleted_at IS NULL
             """,
-            (message_id, thread_id),
+            (message_id,),
         ).fetchone()
     if row is None:
         raise RuntimeError("review reply could not be stored")
+    if row[1] != thread_id or row[2] != "assistant" or row[3] != body:
+        raise ReviewFeedbackConflictError(
+            "assistant reply id was already used for different content"
+        )
     return {
         "id": row[0],
         "thread_id": thread_id,
         "report": thread[0],
-        "author": row[1],
-        "body": row[2],
-        "created_at": row[3],
+        "author": row[2],
+        "body": row[3],
+        "created_at": row[4],
     }
+
+
+def accept_user_review_thread_reply(
+    workspace: Path,
+    raw_report: object,
+    raw_token: object,
+    raw_thread_id: object,
+    raw_message_id: object,
+    raw_body: object,
+) -> tuple[ReviewThreadReply, ReviewFeedbackDelivery | None]:
+    report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
+    report = report_path.relative_to(task_path).as_posix()
+    thread_id = _submission_id(raw_thread_id)
+    message_id = _submission_id(raw_message_id)
+    if not isinstance(raw_body, str) or not raw_body.strip():
+        raise ValueError("review reply must not be empty")
+    body = raw_body.strip()
+    if len(body) > REVIEW_FEEDBACK_MAX_TEXT:
+        raise ValueError("review reply is too long")
+    database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    if not database_path.is_file():
+        raise ReviewThreadNotFoundError("review thread was not found")
+    now = datetime.now(timezone.utc).isoformat()
+    task = task_path.relative_to(workspace).as_posix()
+    with sqlite3.connect(database_path, timeout=5) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+        _create_schema(connection)
+        thread = connection.execute(
+            """
+            SELECT id FROM review_threads
+            WHERE id = ? AND report = ? AND deleted_at IS NULL
+            """,
+            (thread_id, report),
+        ).fetchone()
+        if thread is None:
+            raise ReviewThreadNotFoundError("review thread was not found")
+        inserted = connection.execute(
+            """
+            INSERT OR IGNORE INTO review_messages (
+                id, thread_id, author, body, created_at, delivery_status
+            ) VALUES (?, ?, 'user', ?, ?, 'accepted')
+            """,
+            (message_id, thread_id, body, now),
+        ).rowcount
+        row = connection.execute(
+            """
+            SELECT thread_id, author, body, delivery_status, destination, error
+            FROM review_messages
+            WHERE id = ? AND deleted_at IS NULL
+            """,
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("review reply idempotency record disappeared")
+        if row["thread_id"] != thread_id or row["author"] != "user" or row["body"] != body:
+            raise ReviewFeedbackConflictError(
+                "review reply id was already used for different content"
+            )
+        if not inserted and row["delivery_status"] == "queued":
+            claimed = connection.execute(
+                """
+                UPDATE review_messages
+                SET delivery_status = 'accepted', destination = NULL, error = NULL
+                WHERE id = ? AND delivery_status = 'queued'
+                """,
+                (message_id,),
+            ).rowcount
+            inserted = claimed
+        messages = connection.execute(
+            """
+            SELECT author, body FROM review_messages
+            WHERE thread_id = ? AND deleted_at IS NULL
+            ORDER BY created_at, id
+            """,
+            (thread_id,),
+        ).fetchall()
+        if inserted:
+            _bump_review_revision(connection, report)
+    prompt_lines = [
+        f"Follow-up in diff report review thread {thread_id} ({report}):",
+        "",
+        "Conversation:",
+    ]
+    for message in messages:
+        label = "Assistant" if message["author"] == "assistant" else "User"
+        prompt_lines.append(f"{label}: {message['body']}")
+    prompt_lines.extend(
+        [
+            "",
+            "Please address the latest user reply. Record your answer with the Workspace MCP "
+            f"tool diff_report_review_reply using task {task}, Thread ID {thread_id}, and "
+            "Assistant Reply ID "
+            f"{_review_assistant_reply_id(thread_id, f'message:{message_id}')} as reply_id. "
+            "Do not resolve the thread; that decision belongs to the user.",
+        ]
+    )
+    reply = ReviewThreadReply(
+        message_id=message_id,
+        thread_id=thread_id,
+        task=task,
+        task_path=task_path,
+        report=report,
+        report_path=report_path,
+        body=body,
+        prompt="\n".join(prompt_lines),
+    )
+    if inserted:
+        return reply, None
+    status = "queued" if row["delivery_status"] == "accepted" else str(row["delivery_status"])
+    return reply, ReviewFeedbackDelivery(status, row["destination"], row["error"])
+
+
+def complete_user_review_thread_reply(
+    reply: ReviewThreadReply,
+    delivery: ReviewFeedbackDelivery,
+) -> None:
+    database_path = reply.task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    with sqlite3.connect(database_path, timeout=5) as connection:
+        _create_schema(connection)
+        updated = connection.execute(
+            """
+            UPDATE review_messages
+            SET delivery_status = ?, destination = ?, error = ?
+            WHERE id = ? AND thread_id = ? AND author = 'user'
+              AND delivery_status = 'accepted' AND deleted_at IS NULL
+            """,
+            (
+                delivery.status,
+                delivery.destination,
+                delivery.error,
+                reply.message_id,
+                reply.thread_id,
+            ),
+        ).rowcount
+        if updated == 1:
+            _bump_review_revision(connection, reply.report)
+    if updated != 1:
+        raise RuntimeError("review reply delivery state could not be updated")
 
 
 def review_report_revision(task_path: Path, report: str) -> int:
@@ -656,6 +837,10 @@ def _stored_feedback_item(raw: object) -> ReviewFeedbackItem:
 
 def _review_thread_id(submission_id: str, index: int) -> str:
     return str(uuid.uuid5(uuid.UUID(submission_id), f"thread:{index}"))
+
+
+def _review_assistant_reply_id(thread_id: str, turn_id: str) -> str:
+    return str(uuid.uuid5(uuid.UUID(thread_id), f"assistant-reply:{turn_id}"))
 
 
 def _authorized_report(

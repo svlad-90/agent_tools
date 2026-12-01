@@ -179,6 +179,86 @@ def test_diff_report_feedback_server_delivers_review_feedback_to_sink(tmp_path: 
         handle.stop()
 
 
+def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    delivered = []
+
+    def deliver(request):
+        delivered.append(request)
+        if hasattr(request, "message_id") and len(delivered) == 2:
+            return ReviewFeedbackDelivery(status="queued", error="agent is busy")
+        return ReviewFeedbackDelivery(status="delivered", destination="codex:session-7")
+
+    handle = start_diff_report_feedback_server(tmp_path, port=0, review_feedback_sink=deliver)
+    try:
+        submitted = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                "id": str(uuid.uuid4()),
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "items": [
+                    {
+                        "file": "src/service.py",
+                        "line": 11,
+                        "side": "new",
+                        "text": "Please preserve this behavior.",
+                    }
+                ],
+            },
+            expected_status=200,
+        )
+        thread_id = submitted["thread_ids"][0]
+        message_id = str(uuid.uuid4())
+        payload = {
+            "id": message_id,
+            "thread_id": thread_id,
+            "body": "Can you also add a regression test?",
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+        }
+
+        replied = _json_post(
+            f"{handle.base_url}/api/v1/review-thread/reply",
+            payload,
+            expected_status=202,
+        )
+        repeated = _json_post(
+            f"{handle.base_url}/api/v1/review-thread/reply",
+            payload,
+            expected_status=200,
+        )
+        conflict = _json_post(
+            f"{handle.base_url}/api/v1/review-thread/reply",
+            {**payload, "body": "Different content."},
+            expected_status=409,
+        )
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+        listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+
+        assert replied["status"] == "queued"
+        assert replied["error"] == "agent is busy"
+        assert repeated["status"] == "delivered"
+        assert repeated["destination"] == "codex:session-7"
+        assert conflict["error"] == "review reply id was already used for different content"
+        assert len(delivered) == 3
+        assert delivered[1].thread_id == thread_id
+        assert "User: Please preserve this behavior." in delivered[1].prompt
+        assert "User: Can you also add a regression test?" in delivered[1].prompt
+        messages = listed["threads"][0]["messages"]
+        assert [message["body"] for message in messages] == [
+            "Please preserve this behavior.",
+            "Can you also add a regression test?",
+        ]
+        assert messages[1]["delivery_status"] == "delivered"
+    finally:
+        handle.stop()
+
+
 def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_path: Path) -> None:
     report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
     report.parent.mkdir(parents=True)

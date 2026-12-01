@@ -64,7 +64,7 @@ from ...commands.api import task_action_shell_command
 from ...commands.api import task_check_shell_command
 from ...diff_report_feedback.api import DiffReportFeedbackServerHandle
 from ...diff_report_feedback.api import ReviewFeedbackDelivery
-from ...diff_report_feedback.api import ReviewFeedbackSubmission
+from ...diff_report_feedback.api import ReviewFeedbackRequest
 from ...diff_report_feedback.api import start_diff_report_feedback_server
 from ...harness_adapter.api import AgentType
 from ...harness_adapter.api import HarnessDebugEvent
@@ -3752,7 +3752,7 @@ class WorkspaceGtkGui:
 
     def _deliver_diff_review_feedback(
         self,
-        submission: ReviewFeedbackSubmission,
+        submission: ReviewFeedbackRequest,
     ) -> ReviewFeedbackDelivery:
         completed = threading.Event()
         guard = threading.Lock()
@@ -3785,7 +3785,7 @@ class WorkspaceGtkGui:
 
     def _deliver_diff_review_feedback_on_main_thread(
         self,
-        submission: ReviewFeedbackSubmission,
+        submission: ReviewFeedbackRequest,
     ) -> ReviewFeedbackDelivery:
         if getattr(self, "_closing", False):
             return ReviewFeedbackDelivery("queued", error="Agent Workspace is closing")

@@ -92,6 +92,7 @@ def _diff_report_review_reply(context: ToolContext, arguments: JsonObject) -> To
             task_path,
             string_arg(arguments, "thread_id"),
             string_arg(arguments, "body"),
+            arguments.get("reply_id"),
         )
     except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
         return _error_result(error)
@@ -453,6 +454,13 @@ def _review_reply_input_schema() -> JsonObject:
             "body": {
                 "type": "string",
                 "description": "Concise explanation of how this feedback item was addressed.",
+            },
+            "reply_id": {
+                "type": "string",
+                "description": (
+                    "Assistant Reply ID from the delivered review prompt. Reuse it when "
+                    "retrying the same answer so delivery remains idempotent."
+                ),
             },
         },
         "required": ["task", "thread_id", "body"],

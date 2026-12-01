@@ -27,8 +27,10 @@ from .review_feedback import ReviewFeedbackSink
 from .review_feedback import ReviewFeedbackSubmission
 from .review_feedback import ReviewThreadNotFoundError
 from .review_feedback import accept_review_feedback_submission
+from .review_feedback import accept_user_review_thread_reply
 from .review_feedback import authorized_review_report
 from .review_feedback import complete_review_feedback_submission
+from .review_feedback import complete_user_review_thread_reply
 from .review_feedback import list_review_threads
 from .review_feedback import review_feedback_submission
 from .review_feedback import review_feedback_thread_ids
@@ -183,6 +185,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/review-feedback":
             self._handle_review_feedback()
             return
+        if parsed.path == "/api/v1/review-thread/reply":
+            self._handle_review_thread_reply()
+            return
         if parsed.path == "/api/v1/review-events/notify":
             self._handle_notify_review_events()
             return
@@ -272,6 +277,70 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             return
         self._send_json({"ok": True, "report": report, "threads": threads})
+
+    def _handle_review_thread_reply(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "review feedback request is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("review reply payload must be an object")
+            reply, previous_delivery = accept_user_review_thread_reply(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+                payload.get("thread_id"),
+                payload.get("id"),
+                payload.get("body"),
+            )
+        except ReviewThreadNotFoundError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.NOT_FOUND)
+            return
+        except ReviewFeedbackConflictError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.CONFLICT)
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if previous_delivery is None:
+            delivery = ReviewFeedbackDelivery(status="queued")
+            sink = self.server.review_feedback_sink
+            if sink is not None:
+                try:
+                    delivery = sink(reply)
+                except Exception as error:  # noqa: BLE001 - durable queue is the fallback.
+                    delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
+            if delivery.status not in {"delivered", "queued"}:
+                delivery = ReviewFeedbackDelivery(
+                    status="queued",
+                    error=f"unsupported delivery status: {delivery.status}",
+                )
+            try:
+                complete_user_review_thread_reply(reply, delivery)
+            except (OSError, RuntimeError, sqlite3.Error) as error:
+                self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+        else:
+            delivery = previous_delivery
+
+        self.server.review_events.publish(reply.report_path)
+        status = HTTPStatus.OK if delivery.status == "delivered" else HTTPStatus.ACCEPTED
+        self._send_json(
+            {
+                "ok": True,
+                "id": reply.message_id,
+                "thread_id": reply.thread_id,
+                "status": delivery.status,
+                "destination": delivery.destination,
+                "error": delivery.error,
+            },
+            status,
+        )
 
     def _handle_update_review_thread(self) -> None:
         if not self._review_feedback_request_is_authorized():

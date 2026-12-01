@@ -98,7 +98,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   };
                   const submissions = [];
                   const mutations = [];
+                  const threadReplies = [];
                   let resolveSubmit = null;
+                  let resolveThreadReply = null;
                   let resolveFirstThreadLoad = null;
                   let threadLoads = 0;
                   const eventSources = [];
@@ -155,7 +157,15 @@ class BrowserSmokeTests(unittest.TestCase):
                         author: "assistant",
                         body: "Implemented the requested guard.",
                         created_at: "2026-11-30T10:01:00+00:00",
-                      }] : [];
+                      }, ...threadReplies.map(function (reply, index) {
+                        return {
+                          id: reply.id,
+                          author: "user",
+                          body: reply.body,
+                          created_at: `2026-11-30T10:02:0${index}+00:00`,
+                          delivery_status: "delivered",
+                        };
+                      })] : [];
                       return {
                         ok: true,
                         status: 200,
@@ -243,6 +253,21 @@ class BrowserSmokeTests(unittest.TestCase):
                         },
                       };
                     }
+                    if (String(url).endsWith("/api/v1/review-thread/reply")) {
+                      const reply = JSON.parse(options.body);
+                      threadReplies.push(reply);
+                      return new Promise(function (resolve) {
+                        resolveThreadReply = function () {
+                          resolve({
+                            ok: true,
+                            status: 200,
+                            json: async function () {
+                              return {status: "delivered", destination: "codex:session-1"};
+                            },
+                          });
+                        };
+                      });
+                    }
                     if (!String(url).endsWith("/api/v1/review-feedback")) {
                       throw new Error("unexpected fetch: " + url);
                     }
@@ -323,6 +348,21 @@ class BrowserSmokeTests(unittest.TestCase):
                     ".review-thread-card.is-current"
                   );
                   document.querySelector(
+                    ".review-thread-card.is-current [data-review-action='open-thread-reply']"
+                  ).click();
+                  const threadReplyInput = document.querySelector(".review-thread-reply-input");
+                  threadReplyInput.value = "Please add a regression test too.";
+                  document.querySelector(
+                    ".review-thread-card.is-current [data-review-action='send-thread-reply']"
+                  ).click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const threadReplyLockedDuringSend = threadReplyInput.disabled;
+                  resolveThreadReply();
+                  await new Promise(resolve => setTimeout(resolve, 50));
+                  const renderedUserReply = Array.from(document.querySelectorAll(
+                    ".review-thread-card.is-current .review-thread-message.is-user"
+                  )).some(node => node.textContent.includes("Please add a regression test too."));
+                  document.querySelector(
                     ".review-thread-card.is-current [data-review-action='resolve-thread']"
                   ).click();
                   await new Promise(resolve => setTimeout(resolve, 0));
@@ -351,6 +391,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     sameSubmissionId: submissions[0].id === submissions[1].id,
                     renderedThread,
                     stableThreadNode,
+                    renderedUserReply,
+                    threadReplyLockedDuringSend,
+                    threadReply: threadReplies[0],
                     eventTriggeredLoad,
                     readyTriggeredLoad,
                     eventSourceUrl: eventSources[0] && eventSources[0].url,
@@ -387,6 +430,12 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("sameSubmissionId"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertTrue(result.get("stableThreadNode"), result)
+        self.assertTrue(result.get("renderedUserReply"), result)
+        self.assertTrue(result.get("threadReplyLockedDuringSend"), result)
+        self.assertEqual(
+            "Please add a regression test too.",
+            result.get("threadReply", {}).get("body"),
+        )
         self.assertTrue(result.get("eventTriggeredLoad"), result)
         self.assertTrue(result.get("readyTriggeredLoad"), result)
         self.assertIn("/api/v1/review-events?", result.get("eventSourceUrl", ""))
@@ -398,7 +447,7 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("outdatedThread"), result)
         self.assertTrue(result.get("relocatedThread"), result)
         self.assertEqual(3, result.get("outdatedCount"), result)
-        self.assertEqual("Review sent to codex:session-1", result.get("status"))
+        self.assertEqual("Thread reply sent", result.get("status"))
 
     def test_report_json_self_test_runs_in_browser(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

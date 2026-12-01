@@ -13,11 +13,13 @@ def review_feedback_script() -> str:
 
   const drafts = new Map();
   const threads = new Map();
+  const threadReplyDrafts = new Map();
   let activeEditor = null;
   let submissionId = null;
   let statusTimer = null;
   let sendInFlight = false;
-  let threadRequestInFlight = false;
+  let threadLoadInFlight = false;
+  let threadMutationInFlight = false;
   let threadReloadRequested = false;
   let loadedServerPort = null;
   let threadsPayloadSignature = null;
@@ -321,10 +323,19 @@ def review_feedback_script() -> str:
       const item = document.createElement("div");
       item.className = `review-thread-message is-${message.author}`;
       const author = document.createElement("strong");
-      author.textContent = message.author === "assistant" ? "AI" : "You";
+      const delivery = message.author === "user" && message.delivery_status === "queued"
+        ? " · queued"
+        : "";
+      author.textContent = `${message.author === "assistant" ? "AI" : "You"}${delivery}`;
       const body = document.createElement("div");
       body.textContent = message.body;
       item.append(author, body);
+      item._reviewMessage = message;
+      if (message.author === "user" && message.delivery_status === "queued") {
+        const retry = makeButton("Retry", "review-link", "retry-thread-reply");
+        retry.dataset.reviewThreadId = thread.id;
+        item.append(retry);
+      }
       messages.append(item);
     }
     const actions = document.createElement("div");
@@ -336,6 +347,8 @@ def review_feedback_script() -> str:
       stateAction
     );
     const remove = makeButton("Delete", "review-link review-link-danger", "delete-thread");
+    const reply = makeButton("Reply", "review-link", "open-thread-reply");
+    reply.dataset.reviewThreadId = thread.id;
     stateButton.dataset.reviewThreadId = thread.id;
     remove.dataset.reviewThreadId = thread.id;
     stateButton.setAttribute(
@@ -346,8 +359,11 @@ def review_feedback_script() -> str:
       "aria-label",
       `Delete review thread at ${thread.file}:${thread.line}`
     );
-    actions.append(stateButton, remove);
+    actions.append(reply, stateButton, remove);
     card.append(head, messages, actions);
+    if (threadReplyDrafts.has(thread.id)) {
+      appendThreadReplyEditor(card, thread.id);
+    }
     return card;
   }
 
@@ -362,6 +378,10 @@ def review_feedback_script() -> str:
   }
 
   function renderThreads() {
+    const focusedReply = document.activeElement
+      && document.activeElement.classList.contains("review-thread-reply-input")
+      ? document.activeElement.closest(".review-thread-card").dataset.reviewThreadId
+      : null;
     removeRenderedThreads();
     const outdated = [];
     for (const thread of threads.values()) {
@@ -394,6 +414,16 @@ def review_feedback_script() -> str:
       }
       document.body.insertBefore(panel, ensureTray());
     }
+    if (focusedReply) {
+      const card = document.querySelector(
+        `.review-thread-card[data-review-thread-id="${cssEscape(focusedReply)}"]`
+      );
+      const input = card && card.querySelector(".review-thread-reply-input");
+      if (input) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    }
   }
 
   async function loadThreads(force) {
@@ -401,14 +431,14 @@ def review_feedback_script() -> str:
     if (!server) {
       return;
     }
-    if (threadRequestInFlight) {
+    if (threadLoadInFlight) {
       threadReloadRequested = threadReloadRequested || Boolean(force);
       return;
     }
     if (!force && loadedServerPort === server.port) {
       return;
     }
-    threadRequestInFlight = true;
+    threadLoadInFlight = true;
     try {
       const query = new URLSearchParams({
         report: window.location.href,
@@ -436,7 +466,7 @@ def review_feedback_script() -> str:
     } catch (error) {
       setStatus(`Could not load review threads: ${error.message || error}`, true);
     } finally {
-      threadRequestInFlight = false;
+      threadLoadInFlight = false;
       if (threadReloadRequested) {
         threadReloadRequested = false;
         loadThreads(true);
@@ -481,10 +511,10 @@ def review_feedback_script() -> str:
 
   async function updateThread(threadId, action) {
     const server = feedbackServer();
-    if (!server || threadRequestInFlight) {
+    if (!server || threadMutationInFlight) {
       return;
     }
-    threadRequestInFlight = true;
+    threadMutationInFlight = true;
     updateReviewControls();
     try {
       const response = await fetch(
@@ -517,7 +547,95 @@ def review_feedback_script() -> str:
     } catch (error) {
       setStatus(`Thread update failed: ${error.message || error}`, true);
     } finally {
-      threadRequestInFlight = false;
+      threadMutationInFlight = false;
+      updateReviewControls();
+      if (threadReloadRequested) {
+        threadReloadRequested = false;
+        loadThreads(true);
+      }
+    }
+  }
+
+  function appendThreadReplyEditor(card, threadId) {
+    const draft = threadReplyDrafts.get(threadId);
+    if (!draft || card.querySelector(".review-thread-reply")) {
+      return;
+    }
+    const actions = card.querySelector(".review-thread-actions");
+    const editor = document.createElement("div");
+    editor.className = "review-thread-reply";
+    const textarea = document.createElement("textarea");
+    textarea.className = "review-thread-reply-input";
+    textarea.placeholder = "Continue this thread...";
+    textarea.rows = 3;
+    textarea.value = draft.body;
+    const editorActions = document.createElement("div");
+    editorActions.className = "review-editor-actions";
+    const send = makeButton("Send reply", "review-primary", "send-thread-reply");
+    send.dataset.reviewThreadId = threadId;
+    editorActions.append(
+      send,
+      makeButton("Cancel", "review-secondary", "cancel-thread-reply")
+    );
+    editor.append(textarea, editorActions);
+    card.insertBefore(editor, actions);
+  }
+
+  function openThreadReply(button) {
+    const card = button.closest(".review-thread-card");
+    if (!card || card.querySelector(".review-thread-reply")) {
+      return;
+    }
+    const threadId = button.dataset.reviewThreadId;
+    if (!threadReplyDrafts.has(threadId)) {
+      threadReplyDrafts.set(threadId, {id: newSubmissionId(), body: ""});
+    }
+    appendThreadReplyEditor(card, threadId);
+    card.querySelector(".review-thread-reply-input").focus();
+  }
+
+  async function sendThreadReply(threadId, messageId, body) {
+    const server = feedbackServer();
+    if (!server || threadMutationInFlight || !body.trim()) {
+      return;
+    }
+    threadMutationInFlight = true;
+    updateReviewControls();
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/v1/review-thread/reply`,
+        {
+          method: "POST",
+          mode: "cors",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({
+            id: messageId,
+            thread_id: threadId,
+            body: body.trim(),
+            report: window.location.href,
+            report_token: tokenMeta.content,
+          }),
+        }
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || `HTTP ${response.status}`);
+      }
+      setStatus(
+        result.status === "delivered"
+          ? "Thread reply sent"
+          : "Agent is not safely idle. Reply queued; use Retry later.",
+        false
+      );
+      const activeDraft = threadReplyDrafts.get(threadId);
+      if (activeDraft && activeDraft.id === messageId) {
+        threadReplyDrafts.delete(threadId);
+      }
+      await loadThreads(true);
+    } catch (error) {
+      setStatus(`Thread reply failed: ${error.message || error}`, true);
+    } finally {
+      threadMutationInFlight = false;
       updateReviewControls();
       if (threadReloadRequested) {
         threadReloadRequested = false;
@@ -563,10 +681,11 @@ def review_feedback_script() -> str:
     }
     for (const control of document.querySelectorAll(
       ".review-editor [data-review-action], .review-editor-input, "
-      + ".review-draft-row [data-review-action], .review-thread-card [data-review-action]"
+      + ".review-draft-row [data-review-action], .review-thread-card [data-review-action], "
+      + ".review-thread-reply-input"
     )) {
       const threadControl = Boolean(control.closest(".review-thread-card"));
-      control.disabled = sendInFlight || (threadControl && threadRequestInFlight);
+      control.disabled = sendInFlight || (threadControl && threadMutationInFlight);
     }
     updateTray();
   }
@@ -669,6 +788,17 @@ def review_feedback_script() -> str:
     }
   });
 
+  document.addEventListener("input", function (event) {
+    if (!event.target.classList.contains("review-thread-reply-input")) {
+      return;
+    }
+    const card = event.target.closest(".review-thread-card");
+    const draft = card && threadReplyDrafts.get(card.dataset.reviewThreadId);
+    if (draft) {
+      draft.body = event.target.value;
+    }
+  });
+
   document.addEventListener("click", function (event) {
     const button = event.target.closest("[data-review-action]");
     if (!button) {
@@ -696,6 +826,20 @@ def review_feedback_script() -> str:
       updateThread(button.dataset.reviewThreadId, "reopen");
     } else if (action === "delete-thread") {
       updateThread(button.dataset.reviewThreadId, "delete");
+    } else if (action === "open-thread-reply") {
+      openThreadReply(button);
+    } else if (action === "cancel-thread-reply") {
+      const card = button.closest(".review-thread-card");
+      threadReplyDrafts.delete(card.dataset.reviewThreadId);
+      button.closest(".review-thread-reply").remove();
+    } else if (action === "send-thread-reply") {
+      const editor = button.closest(".review-thread-reply");
+      const body = editor.querySelector(".review-thread-reply-input").value;
+      const draft = threadReplyDrafts.get(button.dataset.reviewThreadId);
+      sendThreadReply(button.dataset.reviewThreadId, draft.id, body);
+    } else if (action === "retry-thread-reply") {
+      const message = button.closest(".review-thread-message")._reviewMessage;
+      sendThreadReply(button.dataset.reviewThreadId, message.id, message.body);
     }
   });
 

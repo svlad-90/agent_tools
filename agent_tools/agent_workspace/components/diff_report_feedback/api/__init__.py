@@ -8,6 +8,8 @@ from ..src.server import start_diff_report_feedback_server
 from ..src.review_feedback import ReviewFeedbackDelivery
 from ..src.review_feedback import ReviewFeedbackItem
 from ..src.review_feedback import ReviewFeedbackSubmission
+from ..src.review_feedback import ReviewFeedbackRequest
+from ..src.review_feedback import ReviewThreadReply
 from ..src.review_feedback import append_review_thread_reply
 from ..src.review_feedback import review_report_token
 from ..src.review_feedback import review_report_revision
@@ -21,6 +23,8 @@ __all__ = [
     "ReviewFeedbackDelivery",
     "ReviewFeedbackItem",
     "ReviewFeedbackSubmission",
+    "ReviewFeedbackRequest",
+    "ReviewThreadReply",
     "append_review_thread_reply",
     "review_report_token",
     "review_report_revision",

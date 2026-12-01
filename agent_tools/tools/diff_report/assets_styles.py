@@ -283,6 +283,10 @@ def stylesheet() -> str:
     .review-thread-messages { display: grid; gap: 8px; }
     .review-thread-message { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 8px; white-space: pre-wrap; font-size: 14px; line-height: 1.45; }
     .review-thread-message.is-assistant { padding-top: 8px; border-top: 1px solid var(--border); }
+    .review-thread-message > .review-link { grid-column: 2; justify-self: start; margin-left: 0; }
+    .review-thread-reply { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
+    .review-thread-reply-input { display: block; box-sizing: border-box; width: 100%; min-height: 72px; resize: vertical; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: 14px/1.45 var(--font-stack); }
+    .review-thread-reply-input:focus { border-color: var(--link); outline: 2px solid color-mix(in srgb, var(--link) 22%, transparent); }
     .review-thread-actions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 8px; }
     .review-outdated-panel { display: grid; gap: 8px; }
     .review-outdated-panel .review-thread-card { margin: 0; }

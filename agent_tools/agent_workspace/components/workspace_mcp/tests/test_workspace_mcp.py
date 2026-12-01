@@ -1713,18 +1713,32 @@ def test_workspace_mcp_diff_report_records_agent_review_reply(tmp_path: Path) ->
         "task": "tasks/sample",
         "thread_id": thread_id,
         "body": "Added an explicit empty-value guard and regression coverage.",
+        "reply_id": "20000000-0000-4000-8000-000000000001",
     }
 
     feedback_handle = start_diff_report_feedback_server(tmp_path)
     try:
         response = _mcp_call(server, "diff_report_review_reply", arguments)
         repeated = _mcp_call(server, "diff_report_review_reply", arguments)
+        conflict = _mcp_call(
+            server,
+            "diff_report_review_reply",
+            {**arguments, "body": "Different answer with a reused reply ID."},
+        )
+        next_turn = _mcp_call(
+            server,
+            "diff_report_review_reply",
+            {**arguments, "reply_id": "20000000-0000-4000-8000-000000000002"},
+        )
     finally:
         feedback_handle.stop()
 
     assert response["result"]["isError"] is False
     assert response["result"]["structuredContent"]["notified"] is True
     assert repeated["result"]["structuredContent"] == response["result"]["structuredContent"]
+    assert conflict["result"]["isError"] is True
+    assert "already used for different content" in conflict["result"]["content"][0]["text"]
+    assert next_turn["result"]["isError"] is False
     database = report.parent / "review-feedback.sqlite3"
     with sqlite3.connect(database) as connection:
         messages = connection.execute(
@@ -1737,6 +1751,7 @@ def test_workspace_mcp_diff_report_records_agent_review_reply(tmp_path: Path) ->
         )
     assert messages == [
         ("user", "Handle the empty value."),
+        ("assistant", "Added an explicit empty-value guard and regression coverage."),
         ("assistant", "Added an explicit empty-value guard and regression coverage."),
     ]
     rejected = _mcp_call(
