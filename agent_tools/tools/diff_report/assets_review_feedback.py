@@ -15,6 +15,7 @@ def review_feedback_script() -> str:
   }
 
   const drafts = new Map();
+  const codeSuggestionDrafts = new Set();
   const threads = new Map();
   const threadReplyDrafts = new Map();
   const selectedBlocks = [];
@@ -217,15 +218,21 @@ def review_feedback_script() -> str:
   function clearSelection() {
     selectedBlocks.length = 0;
     pendingRangeStart = null;
-    dragRange = null;
+    setDragRange(null);
     renderSelection();
   }
 
+  function setDragRange(nextRange) {
+    dragRange = nextRange;
+    document.documentElement.classList.toggle("review-range-dragging", Boolean(nextRange));
+  }
+
   function cancelDragRange() {
-    if (!dragRange) {
+    const wasDragging = Boolean(dragRange);
+    setDragRange(null);
+    if (!wasDragging) {
       return;
     }
-    dragRange = null;
     maybeReloadUpdatedReport();
   }
 
@@ -345,7 +352,12 @@ def review_feedback_script() -> str:
         return;
       }
       event.preventDefault();
-      dragRange = { start: point, end: point, moved: false };
+      const focusedAction = document.activeElement
+        && document.activeElement.closest(".review-line-actions");
+      if (focusedAction) {
+        document.activeElement.blur();
+      }
+      setDragRange({ start: point, end: point, moved: false });
     });
     document.addEventListener("mouseover", function (event) {
       if (!dragRange || !(event.buttons & 1)) {
@@ -363,7 +375,7 @@ def review_feedback_script() -> str:
         return;
       }
       const completed = dragRange;
-      dragRange = null;
+      setDragRange(null);
       const releasePoint = gutterPoint(event.target.closest(".num"));
       if (
         releasePoint
@@ -413,7 +425,7 @@ def review_feedback_script() -> str:
     }
   }
 
-  function openEditor(row, requestedTargets, initialText) {
+  function openEditor(row, requestedTargets, initialText, codeSuggestion) {
     const targets = requestedTargets || [rowTarget(row)];
     if (
       !targets.length
@@ -433,6 +445,7 @@ def review_feedback_script() -> str:
     cell.colSpan = 3;
     const editor = document.createElement("div");
     editor.className = "review-editor";
+    editor.classList.toggle("is-code-suggestion", Boolean(codeSuggestion));
     const location = document.createElement("label");
     location.className = "review-editor-location";
     location.textContent = targets.map(targetLabel).join(" · ");
@@ -483,7 +496,7 @@ def review_feedback_script() -> str:
     if (selectedBlocks.length) {
       clearSelection();
     }
-    openEditor(anchor, targets, suggestionText(targets));
+    openEditor(anchor, targets, suggestionText(targets), true);
   }
 
   function saveEditor() {
@@ -497,7 +510,15 @@ def review_feedback_script() -> str:
       return;
     }
     const targets = activeEditor._reviewTargets;
-    drafts.set(draftKey(targets), { ...targets[0], targets, text });
+    const key = draftKey(targets);
+    drafts.set(key, { ...targets[0], targets, text });
+    if (activeEditor.querySelector(".review-editor").classList.contains(
+      "is-code-suggestion"
+    )) {
+      codeSuggestionDrafts.add(key);
+    } else {
+      codeSuggestionDrafts.delete(key);
+    }
     submissionId = null;
     submissionQueued = false;
     clearStatus();
@@ -507,6 +528,7 @@ def review_feedback_script() -> str:
 
   function removeDraft(key) {
     drafts.delete(key);
+    codeSuggestionDrafts.delete(key);
     submissionId = null;
     submissionQueued = false;
     clearStatus();
@@ -525,7 +547,7 @@ def review_feedback_script() -> str:
       : `tr[data-file="${cssEscape(target.file)}"][data-old-line="${target.line}"]`;
     const row = document.querySelector(selector);
     if (row) {
-      openEditor(row, draft.targets);
+      openEditor(row, draft.targets, undefined, codeSuggestionDrafts.has(key));
     }
   }
 
@@ -1485,6 +1507,7 @@ def review_feedback_script() -> str:
       }
       if (result.status === "delivered") {
         drafts.clear();
+        codeSuggestionDrafts.clear();
         submissionId = null;
         submissionQueued = false;
         removeRenderedDrafts();

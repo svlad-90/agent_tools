@@ -613,6 +613,16 @@ class BrowserSmokeTests(unittest.TestCase):
                   const plainClickCleared = document.querySelector(
                     ".review-selection-tray"
                   ).hidden;
+                  mouse(newNumber(2), "mousedown", {buttons: 1});
+                  window.dispatchEvent(new Event("blur"));
+                  const blurClearedDrag = !document.documentElement.classList.contains(
+                    "review-range-dragging"
+                  );
+                  mouse(newNumber(2), "mousedown", {buttons: 1});
+                  document.dispatchEvent(new MouseEvent("mouseleave"));
+                  const mouseleaveClearedDrag = !document.documentElement.classList.contains(
+                    "review-range-dragging"
+                  );
                   newNumber(3).querySelector(".review-edit-button").click();
                   const singleLineSuggestion = document.querySelector(
                     ".review-editor-input"
@@ -628,16 +638,35 @@ class BrowserSmokeTests(unittest.TestCase):
                   mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
                   mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(newNumber(2), "mouseup", {ctrlKey: true, buttons: 0});
+                  newNumber(3).querySelector(".review-add-button").focus();
                   mouse(newNumber(4), "mousedown", {buttons: 1});
                   mouse(newNumber(5), "mouseover", {buttons: 1});
+                  const dragClassSet = document.documentElement.classList.contains(
+                    "review-range-dragging"
+                  );
+                  const visibleActionsDuringDrag = Array.from(document.querySelectorAll(
+                    ".review-line-actions"
+                  )).filter(function (actions) {
+                    return getComputedStyle(actions).opacity !== "0";
+                  }).length;
                   mouse(newNumber(5), "mouseup", {buttons: 0});
+                  const dragClassCleared = !document.documentElement.classList.contains(
+                    "review-range-dragging"
+                  );
+                  const actionFocusCleared = !document.activeElement.closest(
+                    ".review-line-actions"
+                  );
                   const selectedSummary = document.querySelector(
                     ".review-selection-summary"
                   ).textContent;
                   document.querySelector("[data-review-action='suggest-selection']").click();
-                  const multiBlockSuggestion = document.querySelector(
-                    ".review-editor-input"
-                  ).value;
+                  const suggestionInput = document.querySelector(".review-editor-input");
+                  const multiBlockSuggestion = suggestionInput.value;
+                  const suggestionFontSize = getComputedStyle(suggestionInput).fontSize;
+                  const suggestionFontFamily = getComputedStyle(suggestionInput).fontFamily;
+                  const suggestionUsesCodeFont = suggestionInput.closest(
+                    ".review-editor"
+                  ).classList.contains("is-code-suggestion");
                   document.querySelector("[data-review-action='cancel']").click();
                   mouse(newNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
@@ -678,12 +707,21 @@ class BrowserSmokeTests(unittest.TestCase):
                   }
                   return {
                     selectedSummary,
+                    dragClassSet,
+                    dragClassCleared,
+                    actionFocusCleared,
+                    visibleActionsDuringDrag,
                     genericDownAccepted,
                     genericTrayHidden,
                     plainClickCleared,
+                    blurClearedDrag,
+                    mouseleaveClearedDrag,
                     singleLineSuggestion,
                     preservedSingleLineSuggestion,
                     multiBlockSuggestion,
+                    suggestionFontSize,
+                    suggestionFontFamily,
+                    suggestionUsesCodeFont,
                     downgradeBlocked,
                     editorLocation,
                     pendingLocation,
@@ -703,9 +741,15 @@ class BrowserSmokeTests(unittest.TestCase):
             )
 
         self.assertEqual("2 selected blocks", result.get("selectedSummary"), result)
+        self.assertTrue(result.get("dragClassSet"), result)
+        self.assertTrue(result.get("dragClassCleared"), result)
+        self.assertTrue(result.get("actionFocusCleared"), result)
+        self.assertEqual(0, result.get("visibleActionsDuringDrag"), result)
         self.assertTrue(result.get("genericDownAccepted"), result)
         self.assertTrue(result.get("genericTrayHidden"), result)
         self.assertTrue(result.get("plainClickCleared"), result)
+        self.assertTrue(result.get("blurClearedDrag"), result)
+        self.assertTrue(result.get("mouseleaveClearedDrag"), result)
         self.assertEqual("    three()", result.get("singleLineSuggestion"), result)
         self.assertEqual(
             "    three()",
@@ -717,6 +761,9 @@ class BrowserSmokeTests(unittest.TestCase):
             result.get("multiBlockSuggestion"),
             result,
         )
+        self.assertEqual("16px", result.get("suggestionFontSize"), result)
+        self.assertIn("Cascadia Mono", result.get("suggestionFontFamily", ""), result)
+        self.assertTrue(result.get("suggestionUsesCodeFont"), result)
         self.assertTrue(result.get("downgradeBlocked"), result)
         self.assertIn("src/demo.py:1-2", result.get("editorLocation", ""))
         self.assertIn("src/demo.py:4-5", result.get("editorLocation", ""))

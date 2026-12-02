@@ -269,10 +269,12 @@ def stylesheet() -> str:
     .review-add-button, .review-edit-button { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid var(--link); border-radius: 5px; background: var(--link); color: #fff; cursor: pointer; font: 900 17px/1 var(--font-stack); box-shadow: 0 2px 8px var(--shadow); }
     .review-edit-button { background: var(--button-bg); color: var(--link); }
     .review-feedback-available tr[data-file] > .num:hover .review-line-actions, .review-line-actions:focus-within { opacity: 1; pointer-events: auto; }
+    .review-range-dragging .review-line-actions { opacity: 0 !important; pointer-events: none !important; }
     .review-editor-row > td, .review-draft-row > td, .review-thread-row > td { padding: 0; background: var(--panel); }
     .review-editor, .review-draft-card, .review-thread-card { margin: 8px 12px 12px 62px; padding: 12px; border: 1px solid var(--link); border-radius: 7px; background: var(--panel); color: var(--text); box-shadow: 0 4px 16px var(--shadow); font-family: var(--font-stack); }
     .review-editor-location, .review-draft-head { margin-bottom: 8px; font-size: 13px; font-weight: 800; }
-    .review-editor-input { display: block; box-sizing: border-box; width: 100%; min-height: 88px; resize: vertical; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: 14px/1.45 var(--font-stack); }
+    .review-editor-input { display: block; box-sizing: border-box; width: 100%; min-height: 88px; resize: vertical; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: 16px/1.45 var(--font-stack); }
+    .review-editor.is-code-suggestion .review-editor-input { font-family: var(--code-font-stack); }
     .review-editor-input:focus { border-color: var(--link); outline: 2px solid color-mix(in srgb, var(--link) 22%, transparent); }
     .review-editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
     .review-primary, .review-secondary, .review-link { border-radius: 6px; cursor: pointer; font: 750 13px/1 var(--font-stack); }
