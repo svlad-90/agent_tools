@@ -264,7 +264,6 @@ def stylesheet() -> str:
     .review-feedback-multi-target-available .diff tr[data-file] > .num { cursor: crosshair; user-select: none; }
     .diff .num.is-review-range, .diff .num.is-review-range-start, .diff .num.is-review-range-preview, .diff tr.is-review-editor-target > .num { background: color-mix(in srgb, var(--link) 30%, var(--code-bg)); color: var(--link); font-weight: 850; }
     .diff .num.is-review-range-start { box-shadow: inset 0 0 0 2px var(--link); }
-    .diff .num.is-review-range-preview { box-shadow: inset 0 0 0 1px var(--link); }
     .diff tr.is-review-editor-target > .code { box-shadow: inset 4px 0 0 color-mix(in srgb, var(--link) 78%, transparent); }
     .diff .code.has-review-thread-target { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--link) 70%, transparent); }
     .review-line-actions { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; gap: 3px; transform: translateY(-50%); opacity: 0; pointer-events: none; }

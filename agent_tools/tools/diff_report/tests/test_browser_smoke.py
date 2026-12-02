@@ -626,7 +626,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   const plainClickCleared = document.querySelector(
                     ".review-selection-tray"
                   ).hidden;
-                  const plainAction = newNumber(3).querySelector(".review-add-button");
+                  const plainAction = oldNumber(3).querySelector(".review-add-button");
                   mouse(plainAction, "mousedown", {buttons: 1});
                   mouse(plainAction, "mouseup", {buttons: 0});
                   mouse(plainAction, "click", {buttons: 0});
@@ -635,12 +635,12 @@ class BrowserSmokeTests(unittest.TestCase):
                   ));
                   document.querySelector("[data-review-action='cancel']").click();
                   key(
-                    newNumber(1).querySelector(".review-add-button"),
+                    oldNumber(1).querySelector(".review-add-button"),
                     " ",
                     {ctrlKey: true}
                   );
                   key(
-                    newNumber(2).querySelector(".review-add-button"),
+                    oldNumber(2).querySelector(".review-add-button"),
                     " ",
                     {ctrlKey: true}
                   );
@@ -653,12 +653,18 @@ class BrowserSmokeTests(unittest.TestCase):
                   const blurClearedDrag = !document.documentElement.classList.contains(
                     "review-range-dragging"
                   );
+                  const blurClearedPreview = !document.querySelector(
+                    ".is-review-range-preview"
+                  );
                   mouse(newNumber(2), "mousedown", {buttons: 1});
                   document.dispatchEvent(new MouseEvent("mouseleave"));
                   const mouseleaveClearedDrag = !document.documentElement.classList.contains(
                     "review-range-dragging"
                   );
-                  newNumber(3).querySelector(".review-edit-button").click();
+                  const mouseleaveClearedPreview = !document.querySelector(
+                    ".is-review-range-preview"
+                  );
+                  oldNumber(3).querySelector(".review-edit-button").click();
                   const singleLineSuggestion = document.querySelector(
                     ".review-editor-input"
                   ).value;
@@ -673,7 +679,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   mouse(oldNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
                   mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(newNumber(2), "mouseup", {ctrlKey: true, buttons: 0});
-                  const draggedAction = newNumber(4).querySelector(".review-add-button");
+                  const draggedAction = oldNumber(4).querySelector(".review-add-button");
                   draggedAction.focus();
                   mouse(draggedAction, "mousedown", {buttons: 1});
                   mouse(newNumber(5), "mouseover", {buttons: 1});
@@ -688,6 +694,11 @@ class BrowserSmokeTests(unittest.TestCase):
                   const previewCellsDuringDrag = document.querySelectorAll(
                     ".num.is-review-range-preview"
                   ).length;
+                  const previewCellBoxShadow = getComputedStyle(
+                    document.querySelector(".num.is-review-range-preview")
+                  ).boxShadow;
+                  const actionsInLeftGutter = draggedAction.closest(".num")
+                    === oldNumber(4);
                   mouse(newNumber(5), "mouseup", {buttons: 0});
                   mouse(draggedAction, "click", {buttons: 0});
                   const draggedActionClickSuppressed = !document.querySelector(
@@ -721,7 +732,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   mouse(newNumber(4), "mousedown", {buttons: 1});
                   mouse(newNumber(5), "mouseover", {buttons: 1});
                   mouse(newNumber(5), "mouseup", {buttons: 0});
-                  newNumber(5).querySelector(".review-add-button").click();
+                  oldNumber(5).querySelector(".review-add-button").click();
                   const editorLocation = document.querySelector(
                     ".review-editor-location"
                   ).textContent;
@@ -761,6 +772,8 @@ class BrowserSmokeTests(unittest.TestCase):
                     actionFocusCleared,
                     visibleActionsDuringDrag,
                     previewCellsDuringDrag,
+                    previewCellBoxShadow,
+                    actionsInLeftGutter,
                     draggedActionClickSuppressed,
                     selectedCells,
                     genericDownAccepted,
@@ -769,7 +782,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     plainActionClickWorks,
                     keyboardSelectionSummary,
                     blurClearedDrag,
+                    blurClearedPreview,
                     mouseleaveClearedDrag,
+                    mouseleaveClearedPreview,
                     singleLineSuggestion,
                     preservedSingleLineSuggestion,
                     multiBlockSuggestion,
@@ -801,6 +816,8 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("actionFocusCleared"), result)
         self.assertEqual(0, result.get("visibleActionsDuringDrag"), result)
         self.assertEqual(4, result.get("previewCellsDuringDrag"), result)
+        self.assertEqual("none", result.get("previewCellBoxShadow"), result)
+        self.assertTrue(result.get("actionsInLeftGutter"), result)
         self.assertTrue(result.get("draggedActionClickSuppressed"), result)
         self.assertEqual(8, result.get("selectedCells"), result)
         self.assertTrue(result.get("genericDownAccepted"), result)
@@ -809,7 +826,9 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("plainActionClickWorks"), result)
         self.assertEqual("1 selected block", result.get("keyboardSelectionSummary"), result)
         self.assertTrue(result.get("blurClearedDrag"), result)
+        self.assertTrue(result.get("blurClearedPreview"), result)
         self.assertTrue(result.get("mouseleaveClearedDrag"), result)
+        self.assertTrue(result.get("mouseleaveClearedPreview"), result)
         self.assertEqual("    three()", result.get("singleLineSuggestion"), result)
         self.assertEqual(
             "    three()",
@@ -897,10 +916,14 @@ class BrowserSmokeTests(unittest.TestCase):
                   const oldStart = document.querySelector(
                     "tr[data-old-line='2'] > .num:nth-child(1)"
                   );
+                  const firstAddition = document.querySelector(
+                    "tr.add[data-new-line='2']"
+                  );
                   const newEnd = document.querySelector(
                     "tr[data-new-line='4'] > .num:nth-child(2)"
                   );
                   const startButton = oldStart.querySelector(".review-add-button");
+                  const additionButton = firstAddition.querySelector(".review-add-button");
                   const mouse = function (node, type, init) {
                     node.dispatchEvent(new MouseEvent(type, {
                       bubbles: true,
@@ -909,11 +932,41 @@ class BrowserSmokeTests(unittest.TestCase):
                       ...init,
                     }));
                   };
+                  const additionActionsInLeftGutter = additionButton.closest(".num")
+                    === firstAddition.querySelector(":scope > .num");
+                  additionButton.dispatchEvent(new KeyboardEvent("keydown", {
+                    bubbles: true,
+                    cancelable: true,
+                    key: " ",
+                    ctrlKey: true,
+                  }));
+                  const additionKeyboardSelectionWorks = document.querySelector(
+                    ".review-selection-summary"
+                  ).textContent.includes("Choose the second line");
+                  document.querySelector("[data-review-action='clear-selection']").click();
+                  const nativeDocumentQuerySelectorAll = document.querySelectorAll.bind(
+                    document
+                  );
+                  let visualRowDiscoveryQueries = 0;
+                  document.querySelectorAll = function (selector) {
+                    if (/^tr\[data-file="[^"]+"\]$/.test(String(selector))) {
+                      visualRowDiscoveryQueries += 1;
+                    }
+                    return nativeDocumentQuerySelectorAll(selector);
+                  };
                   mouse(startButton, "mousedown", {buttons: 1});
+                  mouse(firstAddition.querySelector(":scope > .num:nth-child(2)"), "mouseover", {
+                    buttons: 1,
+                  });
+                  mouse(newEnd, "mouseover", {buttons: 1});
+                  mouse(firstAddition.nextElementSibling.querySelector(
+                    ":scope > .num:nth-child(2)"
+                  ), "mouseover", {buttons: 1});
                   mouse(newEnd, "mouseover", {buttons: 1});
                   const previewCells = document.querySelectorAll(
                     ".num.is-review-range-preview"
                   ).length;
+                  document.querySelectorAll = nativeDocumentQuerySelectorAll;
                   mouse(newEnd, "mouseup", {buttons: 0});
                   mouse(startButton, "click", {buttons: 0});
                   const selectedCells = document.querySelectorAll(
@@ -928,6 +981,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   const editorRow = document.querySelector(".review-editor-row");
                   return {
                     previewCells,
+                    visualRowDiscoveryQueries,
+                    additionActionsInLeftGutter,
+                    additionKeyboardSelectionWorks,
                     selectedCells,
                     summary,
                     editorTargetRows: document.querySelectorAll(
@@ -947,6 +1003,9 @@ class BrowserSmokeTests(unittest.TestCase):
             )
 
         self.assertEqual(10, result.get("previewCells"), result)
+        self.assertEqual(1, result.get("visualRowDiscoveryQueries"), result)
+        self.assertTrue(result.get("additionActionsInLeftGutter"), result)
+        self.assertTrue(result.get("additionKeyboardSelectionWorks"), result)
         self.assertEqual(10, result.get("selectedCells"), result)
         self.assertEqual("2 selected blocks", result.get("summary"), result)
         self.assertEqual(5, result.get("editorTargetRows"), result)

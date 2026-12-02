@@ -242,13 +242,94 @@ def review_feedback_script() -> str:
     renderSelection();
   }
 
+  function clearDragPreview(range) {
+    if (!range || range.previewStart === undefined) {
+      return;
+    }
+    for (let index = range.previewStart; index <= range.previewEnd; index += 1) {
+      for (const cell of range.rows[index].querySelectorAll(":scope > .num")) {
+        cell.classList.remove("is-review-range-preview");
+      }
+    }
+  }
+
+  function setPreviewClass(rows, start, end, enabled) {
+    if (start > end) {
+      return;
+    }
+    for (let index = start; index <= end; index += 1) {
+      for (const cell of rows[index].querySelectorAll(":scope > .num")) {
+        cell.classList.toggle("is-review-range-preview", enabled);
+      }
+    }
+  }
+
+  function updateDragPreview(range) {
+    if (!range.rows) {
+      range.rows = Array.from(document.querySelectorAll(
+        `tr[data-file="${cssEscape(range.start.file)}"]`
+      )).filter(function (row) { return rowTarget(row); });
+      range.rowIndexes = new Map(range.rows.map(function (row, index) {
+        return [row, index];
+      }));
+    }
+    const firstIndex = range.rowIndexes.get(range.start.row);
+    const lastIndex = range.rowIndexes.get(range.end.row);
+    if (firstIndex === undefined || lastIndex === undefined) {
+      clearDragPreview(range);
+      range.previewStart = undefined;
+      range.previewEnd = undefined;
+      range.previewCount = 0;
+      return;
+    }
+    const nextStart = Math.min(firstIndex, lastIndex);
+    const nextEnd = Math.max(firstIndex, lastIndex);
+    if (range.previewStart !== undefined) {
+      setPreviewClass(
+        range.rows,
+        range.previewStart,
+        Math.min(range.previewEnd, nextStart - 1),
+        false
+      );
+      setPreviewClass(
+        range.rows,
+        Math.max(range.previewStart, nextEnd + 1),
+        range.previewEnd,
+        false
+      );
+      setPreviewClass(
+        range.rows,
+        nextStart,
+        Math.min(nextEnd, range.previewStart - 1),
+        true
+      );
+      setPreviewClass(
+        range.rows,
+        Math.max(nextStart, range.previewEnd + 1),
+        nextEnd,
+        true
+      );
+    } else {
+      setPreviewClass(range.rows, nextStart, nextEnd, true);
+    }
+    range.previewStart = nextStart;
+    range.previewEnd = nextEnd;
+    range.previewCount = nextEnd - nextStart + 1;
+  }
+
   function setDragRange(nextRange) {
+    if (dragRange && dragRange !== nextRange) {
+      clearDragPreview(dragRange);
+    }
     dragRange = nextRange;
     document.documentElement.classList.toggle("review-range-dragging", Boolean(nextRange));
     document.documentElement.classList.toggle(
       "review-range-drag-moved", Boolean(nextRange && nextRange.moved)
     );
-    renderSelection();
+    if (nextRange) {
+      updateDragPreview(nextRange);
+    }
+    renderSelectionTray();
   }
 
   function cancelDragRange() {
@@ -262,11 +343,9 @@ def review_feedback_script() -> str:
 
   function renderSelection() {
     for (const cell of document.querySelectorAll(
-      ".is-review-range, .is-review-range-start, .is-review-range-preview"
+      ".is-review-range, .is-review-range-start"
     )) {
-      cell.classList.remove(
-        "is-review-range", "is-review-range-start", "is-review-range-preview"
-      );
+      cell.classList.remove("is-review-range", "is-review-range-start");
     }
     for (const target of selectedBlocks) {
       for (const row of targetRows(target)) {
@@ -280,16 +359,13 @@ def review_feedback_script() -> str:
         cell.classList.add("is-review-range-start");
       }
     }
-    if (dragRange) {
-      for (const row of rowsBetweenPoints(dragRange.start, dragRange.end)) {
-        for (const cell of row.querySelectorAll(":scope > .num")) {
-          cell.classList.add("is-review-range-preview");
-        }
-      }
-    }
+    renderSelectionTray();
+  }
+
+  function renderSelectionTray() {
     const picker = ensureSelectionTray();
     picker.hidden = selectedBlocks.length === 0 && !pendingRangeStart && !dragRange;
-    const previewRows = dragRange ? rowsBetweenPoints(dragRange.start, dragRange.end).length : 0;
+    const previewRows = dragRange ? dragRange.previewCount : 0;
     picker.querySelector(".review-selection-summary").textContent = dragRange
       ? `Selecting ${previewRows} ${previewRows === 1 ? "line" : "lines"}`
       : pendingRangeStart
@@ -357,7 +433,7 @@ def review_feedback_script() -> str:
       if (row.querySelector(".review-add-button") || !target) {
         continue;
       }
-      const numberCell = row.querySelectorAll(":scope > .num")[target.side === "old" ? 0 : 1];
+      const numberCell = row.querySelector(":scope > .num");
       if (!numberCell) {
         continue;
       }
