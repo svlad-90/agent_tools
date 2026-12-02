@@ -14,6 +14,100 @@ import pytest
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
 from agent_tools.agent_workspace.components.diff_report_feedback.api import start_diff_report_feedback_server
 from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackDelivery
+from agent_tools.agent_workspace.components.diff_report_feedback.src import (
+    review_feedback as review_feedback_module,
+)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_review_feedback_database_connection_is_always_closed(
+    tmp_path: Path,
+    raises: bool,
+) -> None:
+    class FakeConnection:
+        def __init__(self) -> None:
+            self.exited = False
+            self.closed = False
+
+        def __enter__(self) -> "FakeConnection":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            self.exited = True
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = FakeConnection()
+    with mock.patch.object(
+        review_feedback_module.sqlite3,
+        "connect",
+        return_value=connection,
+    ) as connect:
+        if raises:
+            with pytest.raises(RuntimeError, match="test failure"):
+                with review_feedback_module._open_database(tmp_path / "review.sqlite3"):
+                    raise RuntimeError("test failure")
+        else:
+            with review_feedback_module._open_database(tmp_path / "review.sqlite3") as opened:
+                assert opened is connection
+
+    connect.assert_called_once_with(tmp_path / "review.sqlite3", timeout=5)
+    assert connection.exited is True
+    assert connection.closed is True
+
+
+def test_review_feedback_database_commits_and_rolls_back_transactions(tmp_path: Path) -> None:
+    database = tmp_path / "review.sqlite3"
+    with review_feedback_module._open_database(database) as connection:
+        connection.execute("CREATE TABLE entries (value INTEGER NOT NULL)")
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("INSERT INTO entries VALUES (1)")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connection.execute("SELECT 1")
+
+    with pytest.raises(RuntimeError, match="rollback"):
+        with review_feedback_module._open_database(database) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO entries VALUES (2)")
+            raise RuntimeError("rollback")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connection.execute("SELECT 1")
+
+    verification = sqlite3.connect(database)
+    try:
+        assert verification.execute("SELECT value FROM entries").fetchall() == [(1,)]
+    finally:
+        verification.close()
+
+
+def test_review_feedback_database_closes_when_transaction_exit_fails(
+    tmp_path: Path,
+) -> None:
+    class FailingConnection:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __enter__(self) -> "FailingConnection":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            raise sqlite3.OperationalError("commit failed")
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = FailingConnection()
+    with mock.patch.object(
+        review_feedback_module.sqlite3,
+        "connect",
+        return_value=connection,
+    ):
+        with pytest.raises(sqlite3.OperationalError, match="commit failed"):
+            with review_feedback_module._open_database(tmp_path / "review.sqlite3"):
+                pass
+
+    assert connection.closed is True
 
 
 def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -9,6 +10,7 @@ import secrets
 import sqlite3
 from typing import Callable
 from typing import Iterable
+from typing import Iterator
 import uuid
 from urllib.parse import unquote
 from urllib.parse import urlparse
@@ -22,6 +24,16 @@ REVIEW_FEEDBACK_MAX_ITEMS = 50
 REVIEW_FEEDBACK_MAX_TARGETS = 20
 REVIEW_FEEDBACK_MAX_TEXT = 8_000
 REVIEW_FEEDBACK_MAX_CODE = 16_000
+
+
+@contextmanager
+def _open_database(database_path: Path) -> Iterator[sqlite3.Connection]:
+    connection = sqlite3.connect(database_path, timeout=5)
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 @dataclass(frozen=True)
@@ -186,7 +198,7 @@ def accept_review_feedback_submission(
     database_path = _database_path(submission)
     database_path.parent.mkdir(parents=True, exist_ok=True)
     items_json = _items_json(submission.items)
-    with sqlite3.connect(database_path, timeout=5) as connection:
+    with _open_database(database_path) as connection:
         _create_schema(connection)
         inserted = connection.execute(
             """
@@ -239,7 +251,7 @@ def complete_review_feedback_submission(
     submission: ReviewFeedbackSubmission,
     delivery: ReviewFeedbackDelivery,
 ) -> None:
-    with sqlite3.connect(_database_path(submission), timeout=5) as connection:
+    with _open_database(_database_path(submission)) as connection:
         updated = connection.execute(
             """
             UPDATE submissions
@@ -436,7 +448,7 @@ def list_review_threads(
     database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
     if not database_path.exists():
         return report, []
-    with sqlite3.connect(database_path, timeout=5) as connection:
+    with _open_database(database_path) as connection:
         connection.row_factory = sqlite3.Row
         _create_schema(connection)
         rows = connection.execute(
@@ -547,7 +559,7 @@ def update_review_thread(
         raise ReviewThreadNotFoundError("review thread was not found")
     now = datetime.now(timezone.utc).isoformat()
     status = "resolved" if raw_action == "resolve" else "open"
-    with sqlite3.connect(database_path, timeout=5) as connection:
+    with _open_database(database_path) as connection:
         _create_schema(connection)
         if raw_action == "delete":
             updated = connection.execute(
@@ -595,7 +607,7 @@ def append_review_thread_reply(
         if raw_reply_id is not None
         else str(uuid.uuid5(uuid.UUID(thread_id), f"assistant:{body}"))
     )
-    with sqlite3.connect(database_path, timeout=5) as connection:
+    with _open_database(database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
         thread = connection.execute(
@@ -660,7 +672,7 @@ def accept_user_review_thread_reply(
         raise ReviewThreadNotFoundError("review thread was not found")
     now = datetime.now(timezone.utc).isoformat()
     task = task_path.relative_to(workspace).as_posix()
-    with sqlite3.connect(database_path, timeout=5) as connection:
+    with _open_database(database_path) as connection:
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
@@ -754,7 +766,7 @@ def complete_user_review_thread_reply(
     delivery: ReviewFeedbackDelivery,
 ) -> None:
     database_path = reply.task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
-    with sqlite3.connect(database_path, timeout=5) as connection:
+    with _open_database(database_path) as connection:
         _create_schema(connection)
         updated = connection.execute(
             """
@@ -781,7 +793,7 @@ def review_report_revision(task_path: Path, report: str) -> int:
     database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
     if not database_path.is_file():
         return 0
-    with sqlite3.connect(database_path, timeout=5) as connection:
+    with _open_database(database_path) as connection:
         try:
             row = connection.execute(
                 "SELECT revision FROM review_report_revisions WHERE report = ?",
