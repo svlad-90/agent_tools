@@ -309,13 +309,22 @@ class BrowserSmokeTests(unittest.TestCase):
                   }));
                   const focusedAfterServerRefresh = document.activeElement === input;
                   const enabledAfterServerRefresh = !input.disabled;
+                  const editor = input.closest(".review-editor");
+                  const editorUsesAvailableWidth = editor.parentElement.clientWidth
+                    - editor.getBoundingClientRect().width <= 26;
+                  const minimumEditorHeight = input.getBoundingClientRect().height;
+                  input.value = Array.from({length: 20}, function (_item, index) {
+                    return `line ${index}`;
+                  }).join("\n");
+                  input.dispatchEvent(new Event("input", {bubbles: true}));
+                  const maximumEditorHeight = input.getBoundingClientRect().height;
+                  const editorScrollsAfterTenLines = getComputedStyle(input).overflowY === "auto";
                   input.value = "Please keep the old behavior.";
                   document.querySelector("[data-review-action='save']").click();
                   const pending = document.querySelector(".review-draft-card");
-                  document.querySelector("[data-review-action='send']").click();
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const lockedDuringSend = add.disabled
-                    && document.querySelector("[data-review-action='send']").disabled;
+                    && document.querySelector("[data-review-action='retry-draft']").disabled;
                   add.click();
                   const editorOpenedDuringSend = Boolean(document.querySelector(".review-editor-row"));
                   resolveSubmit();
@@ -333,12 +342,12 @@ class BrowserSmokeTests(unittest.TestCase):
                     return item.textContent.includes("queued");
                   });
                   const queuedCreationLocked = add.disabled;
+                  const queuedStatus = document.querySelector(".review-submit-status").textContent;
                   add.click();
                   const queuedEditorBlocked = !document.querySelector(".review-editor-row");
-                  const queuedStatus = document.querySelector(".review-submit-status").textContent;
-                  document.querySelector("[data-review-action='send']").click();
+                  document.querySelector("[data-review-action='retry-draft']").click();
                   await new Promise(resolve => setTimeout(resolve, 50));
-                  const submitted = submissions[1];
+                  const submitted = submissions[0];
                   const currentThreadNode = document.querySelector(
                     ".review-thread-card.is-current"
                   );
@@ -420,6 +429,10 @@ class BrowserSmokeTests(unittest.TestCase):
                     focusedBeforeServerRefresh,
                     focusedAfterServerRefresh,
                     enabledAfterServerRefresh,
+                    editorUsesAvailableWidth,
+                    minimumEditorHeight,
+                    maximumEditorHeight,
+                    editorScrollsAfterTenLines,
                     lockedDuringSend,
                     editorOpenedDuringSend,
                     queuedLockedBeforeThreadLoad,
@@ -469,15 +482,19 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("focusedBeforeServerRefresh"), result)
         self.assertTrue(result.get("focusedAfterServerRefresh"), result)
         self.assertTrue(result.get("enabledAfterServerRefresh"), result)
+        self.assertTrue(result.get("editorUsesAvailableWidth"), result)
+        self.assertGreaterEqual(result.get("minimumEditorHeight", 0), 100)
+        self.assertLessEqual(result.get("maximumEditorHeight", 999), 260)
+        self.assertTrue(result.get("editorScrollsAfterTenLines"), result)
         self.assertTrue(result.get("lockedDuringSend"), result)
         self.assertFalse(result.get("editorOpenedDuringSend"), result)
         self.assertTrue(result.get("queuedLockedBeforeThreadLoad"), result)
-        self.assertTrue(result.get("queuedDraftHidden"), result)
+        self.assertFalse(result.get("queuedDraftHidden"), result)
         self.assertTrue(result.get("queuedThreadVisible"), result)
         self.assertTrue(result.get("queuedOverviewVisible"), result)
         self.assertTrue(result.get("queuedCreationLocked"), result)
         self.assertTrue(result.get("queuedEditorBlocked"), result)
-        self.assertIn("retry Send later", result.get("queuedStatus", ""))
+        self.assertIn("Retry remains available", result.get("queuedStatus", ""))
         self.assertTrue(result.get("sameSubmissionId"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertTrue(result.get("stableThreadNode"), result)
@@ -668,13 +685,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   const singleLineSuggestion = document.querySelector(
                     ".review-editor-input"
                   ).value;
-                  document.querySelector("[data-review-action='save']").click();
-                  document.querySelector("[data-review-action='edit']").click();
-                  const preservedSingleLineSuggestion = document.querySelector(
-                    ".review-editor-input"
-                  ).value;
                   document.querySelector("[data-review-action='cancel']").click();
-                  document.querySelector("[data-review-action='remove']").click();
                   mouse(oldNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(oldNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
                   mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
@@ -741,12 +752,11 @@ class BrowserSmokeTests(unittest.TestCase):
                   ).length;
                   const input = document.querySelector(".review-editor-input");
                   input.value = "Review both blocks together.";
+                  window.agentWorkspaceDiffFeedbackServer.data.capabilities = ["review_feedback"];
                   document.querySelector("[data-review-action='save']").click();
                   const pendingLocation = document.querySelector(
                     ".review-draft-head strong"
                   ).textContent;
-                  window.agentWorkspaceDiffFeedbackServer.data.capabilities = ["review_feedback"];
-                  document.querySelector("[data-review-action='send']").click();
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const downgradeBlocked = !submission && document.querySelector(
                     ".review-submit-status"
@@ -754,7 +764,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   window.agentWorkspaceDiffFeedbackServer.data.capabilities.push(
                     "review_feedback_multi_target"
                   );
-                  document.querySelector("[data-review-action='send']").click();
+                  document.querySelector("[data-review-action='retry-draft']").click();
                   for (let attempt = 0; attempt < 50 && !submission; attempt += 1) {
                     await new Promise(resolve => setTimeout(resolve, 20));
                   }
@@ -786,7 +796,6 @@ class BrowserSmokeTests(unittest.TestCase):
                     mouseleaveClearedDrag,
                     mouseleaveClearedPreview,
                     singleLineSuggestion,
-                    preservedSingleLineSuggestion,
                     multiBlockSuggestion,
                     suggestionFontSize,
                     suggestionFontFamily,
@@ -830,11 +839,6 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("mouseleaveClearedDrag"), result)
         self.assertTrue(result.get("mouseleaveClearedPreview"), result)
         self.assertEqual("    three()", result.get("singleLineSuggestion"), result)
-        self.assertEqual(
-            "    three()",
-            result.get("preservedSingleLineSuggestion"),
-            result,
-        )
         self.assertEqual(
             "one()\ntwo()\n...\nfour()\nfive()",
             result.get("multiBlockSuggestion"),

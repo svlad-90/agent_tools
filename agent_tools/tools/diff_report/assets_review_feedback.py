@@ -52,12 +52,8 @@ def review_feedback_script() -> str:
       : null;
   }
 
-  function queuedSubmissionPending() {
-    return Boolean(submissionId && (
-      submissionQueued || Array.from(threads.values()).some(function (thread) {
-        return thread.submission_id === submissionId && thread.delivery_status === "queued";
-      })
-    ));
+  function unresolvedSubmissionPending() {
+    return Boolean(submissionId && drafts.size);
   }
 
   function rowTarget(row, requestedSide) {
@@ -373,7 +369,7 @@ def review_feedback_script() -> str:
         : `${selectedBlocks.length} selected ${selectedBlocks.length === 1 ? "block" : "blocks"}`;
     const selectionDisabled = selectedBlocks.length === 0
       || !multiTargetFeedbackServer()
-      || queuedSubmissionPending()
+      || unresolvedSubmissionPending()
       || sendInFlight
       || reportContentSwapInFlight;
     picker.querySelector("[data-review-action='comment-selection']").disabled = selectionDisabled;
@@ -461,7 +457,7 @@ def review_feedback_script() -> str:
         || event.key !== " "
         || !event.target.closest(".review-line-actions")
         || !multiTargetFeedbackServer()
-        || queuedSubmissionPending()
+        || unresolvedSubmissionPending()
         || reportContentSwapInFlight
       ) {
         return;
@@ -483,7 +479,7 @@ def review_feedback_script() -> str:
     document.addEventListener("mousedown", function (event) {
       if (
         !multiTargetFeedbackServer()
-        || queuedSubmissionPending()
+        || unresolvedSubmissionPending()
         || reportContentSwapInFlight
         || event.button !== 0
       ) {
@@ -599,7 +595,7 @@ def review_feedback_script() -> str:
       !targets.length
       || targets.some(function (target) { return !target; })
       || !feedbackServer()
-      || queuedSubmissionPending()
+      || unresolvedSubmissionPending()
       || reportContentSwapInFlight
     ) {
       return;
@@ -637,7 +633,22 @@ def review_feedback_script() -> str:
     row.after(editorRow);
     activeEditor = editorRow;
     renderEditorTargets();
+    resizeEditorInput(textarea);
     textarea.focus();
+  }
+
+  function resizeEditorInput(textarea) {
+    const style = getComputedStyle(textarea);
+    const lineHeight = Number.parseFloat(style.lineHeight) || 23;
+    const verticalChrome = Number.parseFloat(style.paddingTop)
+      + Number.parseFloat(style.paddingBottom)
+      + Number.parseFloat(style.borderTopWidth)
+      + Number.parseFloat(style.borderBottomWidth);
+    const minimum = lineHeight * 4 + verticalChrome;
+    const maximum = lineHeight * 10 + verticalChrome;
+    textarea.style.height = "auto";
+    textarea.style.height = `${Math.max(minimum, Math.min(textarea.scrollHeight, maximum))}px`;
+    textarea.style.overflowY = textarea.scrollHeight > maximum ? "auto" : "hidden";
   }
 
   function openSelectionEditor() {
@@ -688,18 +699,22 @@ def review_feedback_script() -> str:
     } else {
       codeSuggestionDrafts.delete(key);
     }
-    submissionId = null;
-    submissionQueued = false;
+    if (!submissionId) {
+      submissionQueued = false;
+    }
     clearStatus();
     removeEditor();
     renderDrafts();
+    sendReview();
   }
 
   function removeDraft(key) {
     drafts.delete(key);
     codeSuggestionDrafts.delete(key);
-    submissionId = null;
-    submissionQueued = false;
+    if (!drafts.size) {
+      submissionId = null;
+      submissionQueued = false;
+    }
     clearStatus();
     renderDrafts();
     maybeReloadUpdatedReport();
@@ -738,6 +753,7 @@ def review_feedback_script() -> str:
     for (const [key, draft] of drafts) {
       const persisted = submissionId && Array.from(threads.values()).some(function (thread) {
         return thread.submission_id === submissionId
+          && thread.delivery_status !== "queued"
           && draftKey(threadTargets(thread)) === draftKey(draft.targets);
       });
       if (persisted) {
@@ -759,11 +775,12 @@ def review_feedback_script() -> str:
       const location = document.createElement("strong");
       location.textContent = `Pending · ${draft.targets.map(targetLabel).join(" · ")}`;
       const actions = document.createElement("span");
+      const retry = makeButton("Retry", "review-link", "retry-draft");
       const edit = makeButton("Edit", "review-link", "edit");
       const remove = makeButton("Remove", "review-link review-link-danger", "remove");
       edit.dataset.reviewKey = key;
       remove.dataset.reviewKey = key;
-      actions.append(edit, remove);
+      actions.append(retry, edit, remove);
       const body = document.createElement("div");
       body.className = "review-draft-text";
       body.textContent = draft.text;
@@ -1548,30 +1565,24 @@ def review_feedback_script() -> str:
     tray = document.createElement("aside");
     tray.className = "review-submit-tray";
     tray.hidden = true;
-    const summary = document.createElement("strong");
-    summary.className = "review-submit-summary";
     const status = document.createElement("span");
     status.className = "review-submit-status";
-    const send = makeButton("Send review", "review-primary", "send");
-    tray.append(summary, status, send);
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    tray.append(status);
     document.body.append(tray);
     return tray;
   }
 
   function updateTray() {
     const tray = ensureTray();
-    const count = drafts.size;
     const status = tray.querySelector(".review-submit-status");
-    tray.hidden = count === 0 && !status.textContent;
-    tray.querySelector(".review-submit-summary").textContent =
-      `${count} pending ${count === 1 ? "comment" : "comments"}`;
-    tray.querySelector("[data-review-action='send']").disabled =
-      reportContentSwapInFlight || sendInFlight || !feedbackServer();
+    tray.hidden = !status.textContent;
   }
 
   function updateReviewControls() {
     const available = Boolean(feedbackServer());
-    const queued = queuedSubmissionPending();
+    const unresolved = unresolvedSubmissionPending();
     document.documentElement.classList.toggle("review-feedback-available", available);
     document.documentElement.classList.toggle(
       "review-feedback-multi-target-available", Boolean(multiTargetFeedbackServer())
@@ -1579,7 +1590,7 @@ def review_feedback_script() -> str:
     for (const button of document.querySelectorAll(
       ".review-add-button, .review-edit-button"
     )) {
-      button.disabled = !available || sendInFlight || queued || reportContentSwapInFlight;
+      button.disabled = !available || sendInFlight || unresolved || reportContentSwapInFlight;
     }
     for (const control of document.querySelectorAll(
       ".review-editor [data-review-action], .review-editor-input, "
@@ -1587,8 +1598,12 @@ def review_feedback_script() -> str:
       + ".review-thread-reply-input, .review-selection-tray [data-review-action]"
     )) {
       const threadControl = Boolean(control.closest(".review-thread-card"));
+      const retryDraft = control.dataset.reviewAction === "retry-draft";
+      const editDraft = control.dataset.reviewAction === "edit";
       control.disabled = reportContentSwapInFlight
         || sendInFlight
+        || (retryDraft && !available)
+        || (editDraft && unresolved)
         || (threadControl && threadMutationInFlight);
     }
     updateTray();
@@ -1653,7 +1668,7 @@ def review_feedback_script() -> str:
     const tray = ensureTray();
     sendInFlight = true;
     updateReviewControls();
-    setStatus("Sending...", false);
+    setStatus("Sending comment...", false);
     submissionId = submissionId || newSubmissionId();
     try {
       const response = await fetch(
@@ -1681,11 +1696,10 @@ def review_feedback_script() -> str:
         submissionQueued = false;
         removeRenderedDrafts();
         renderThreads();
-        const destination = result.destination ? ` to ${result.destination}` : "";
-        setStatus(`Review sent${destination}`, false);
+        setStatus("Comment sent to the agent", false);
       } else {
         submissionQueued = true;
-        setStatus("Agent is not safely idle. Review queued; retry Send later.", false);
+        setStatus("Agent is busy. Comment queued; Retry remains available.", false);
       }
       await loadThreads(true);
     } catch (error) {
@@ -1711,6 +1725,10 @@ def review_feedback_script() -> str:
   });
 
   document.addEventListener("input", function (event) {
+    if (event.target.classList.contains("review-editor-input")) {
+      resizeEditorInput(event.target);
+      return;
+    }
     if (!event.target.classList.contains("review-thread-reply-input")) {
       return;
     }
@@ -1762,7 +1780,7 @@ def review_feedback_script() -> str:
       editDraft(button.dataset.reviewKey);
     } else if (action === "remove") {
       removeDraft(button.dataset.reviewKey);
-    } else if (action === "send") {
+    } else if (action === "retry-draft") {
       sendReview();
     } else if (action === "resolve-thread") {
       updateThread(button.dataset.reviewThreadId, "resolve");

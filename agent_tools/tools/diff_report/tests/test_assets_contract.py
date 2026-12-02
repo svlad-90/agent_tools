@@ -70,8 +70,9 @@ class AssetContractTests(unittest.TestCase):
         for fragment in (
             "review-add-button",
             "Leave feedback for the agent...",
-            "Pending ·",
-            "Send review",
+            "Sending comment...",
+            "retry-draft",
+            "resizeEditorInput",
             "/api/v1/review-feedback",
             "report_token: tokenMeta.content",
             "items: Array.from(drafts.values())",
