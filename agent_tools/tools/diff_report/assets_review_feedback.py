@@ -21,6 +21,7 @@ def review_feedback_script() -> str:
   const selectedBlocks = [];
   let pendingRangeStart = null;
   let dragRange = null;
+  let suppressNextLineActionClick = false;
   let activeEditor = null;
   let submissionId = null;
   let submissionQueued = false;
@@ -124,10 +125,7 @@ def review_feedback_script() -> str:
     if (!row) {
       return null;
     }
-    const cells = Array.from(row.querySelectorAll(":scope > .num"));
-    const side = cells.indexOf(cell) === 0 ? "old" : "new";
-    const target = rowTarget(row, side);
-    return target ? { row, cell, file: target.file, side, line: target.line } : null;
+    return { row, file: row.dataset.file };
   }
 
   function targetRows(target) {
@@ -160,31 +158,32 @@ def review_feedback_script() -> str:
     return { before, after };
   }
 
-  function targetFromPoints(first, last) {
-    if (!first || !last || first.file !== last.file || first.side !== last.side) {
-      return null;
+  function rowsBetweenPoints(first, last) {
+    if (!first || !last || first.file !== last.file) {
+      return [];
     }
-    const startLine = Math.min(first.line, last.line);
-    const endLine = Math.max(first.line, last.line);
-    const rows = rowsForSide(first.file, first.side).filter(function (row) {
-      const line = lineNumber(row, first.side);
-      return line >= startLine && line <= endLine;
-    });
-    if (!rows.length) {
-      return null;
+    const rows = Array.from(document.querySelectorAll(
+      `tr[data-file="${cssEscape(first.file)}"]`
+    )).filter(function (row) { return rowTarget(row); });
+    const firstIndex = rows.indexOf(first.row);
+    const lastIndex = rows.indexOf(last.row);
+    if (firstIndex < 0 || lastIndex < 0) {
+      return [];
     }
-    if (rows.length !== endLine - startLine + 1) {
-      setStatus("A review block cannot cross hidden lines or diff hunks.", true);
-      return null;
-    }
-    const allRows = rowsForSide(first.file, first.side);
+    return rows.slice(Math.min(firstIndex, lastIndex), Math.max(firstIndex, lastIndex) + 1);
+  }
+
+  function targetFromRows(rows, side) {
+    const startLine = lineNumber(rows[0], side);
+    const endLine = lineNumber(rows[rows.length - 1], side);
+    const allRows = rowsForSide(rows[0].dataset.file, side);
     const firstIndex = allRows.indexOf(rows[0]);
-    const context = rangeContext(allRows, firstIndex, rows.length, first.side, "source-v1");
+    const context = rangeContext(allRows, firstIndex, rows.length, side, "source-v1");
     return {
-      file: first.file,
+      file: rows[0].dataset.file,
       line: startLine,
       end_line: endLine,
-      side: first.side,
+      side,
       code: rows.map(function (row) { return rowCode(row, "source-v1"); }).join("\n"),
       anchor_format: "source-v1",
       context_before: context.before,
@@ -192,26 +191,47 @@ def review_feedback_script() -> str:
     };
   }
 
+  function targetsFromPoints(first, last) {
+    const rows = rowsBetweenPoints(first, last);
+    const runs = [];
+    for (const row of rows) {
+      const target = rowTarget(row);
+      const previous = runs[runs.length - 1];
+      if (
+        previous
+        && previous.side === target.side
+        && lineNumber(row, target.side) === previous.lastLine + 1
+      ) {
+        previous.rows.push(row);
+        previous.lastLine += 1;
+      } else {
+        runs.push({side: target.side, lastLine: target.line, rows: [row]});
+      }
+    }
+    return runs.map(function (run) { return targetFromRows(run.rows, run.side); });
+  }
+
   function targetLabel(target) {
     const endLine = Number(target.end_line || target.line);
-    return `${target.file}:${target.line}${endLine === target.line ? "" : `-${endLine}`}`;
+    const lines = `${target.line}${endLine === target.line ? "" : `-${endLine}`}`;
+    return `${target.file}:${lines} (${target.side})`;
   }
 
   function selectionKey(target) {
     return JSON.stringify([target.file, target.side, target.line, target.end_line || target.line]);
   }
 
-  function addSelectedBlock(target) {
-    if (!target || selectedBlocks.some(function (item) {
-      return selectionKey(item) === selectionKey(target);
-    })) {
-      return;
-    }
-    if (selectedBlocks.length >= 20) {
+  function addSelectedBlocks(targets) {
+    const additions = targets.filter(function (target) {
+      return target && !selectedBlocks.some(function (item) {
+        return selectionKey(item) === selectionKey(target);
+      });
+    });
+    if (selectedBlocks.length + additions.length > 20) {
       setStatus("A comment can include at most 20 blocks.", true);
       return;
     }
-    selectedBlocks.push(target);
+    selectedBlocks.push(...additions);
     renderSelection();
   }
 
@@ -225,6 +245,10 @@ def review_feedback_script() -> str:
   function setDragRange(nextRange) {
     dragRange = nextRange;
     document.documentElement.classList.toggle("review-range-dragging", Boolean(nextRange));
+    document.documentElement.classList.toggle(
+      "review-range-drag-moved", Boolean(nextRange && nextRange.moved)
+    );
+    renderSelection();
   }
 
   function cancelDragRange() {
@@ -237,26 +261,40 @@ def review_feedback_script() -> str:
   }
 
   function renderSelection() {
-    for (const cell of document.querySelectorAll(".is-review-range, .is-review-range-start")) {
-      cell.classList.remove("is-review-range", "is-review-range-start");
+    for (const cell of document.querySelectorAll(
+      ".is-review-range, .is-review-range-start, .is-review-range-preview"
+    )) {
+      cell.classList.remove(
+        "is-review-range", "is-review-range-start", "is-review-range-preview"
+      );
     }
     for (const target of selectedBlocks) {
       for (const row of targetRows(target)) {
-        const index = target.side === "old" ? 0 : 1;
-        const cell = row.querySelectorAll(":scope > .num")[index];
-        if (cell) {
+        for (const cell of row.querySelectorAll(":scope > .num")) {
           cell.classList.add("is-review-range");
         }
       }
     }
     if (pendingRangeStart) {
-      pendingRangeStart.cell.classList.add("is-review-range-start");
+      for (const cell of pendingRangeStart.row.querySelectorAll(":scope > .num")) {
+        cell.classList.add("is-review-range-start");
+      }
+    }
+    if (dragRange) {
+      for (const row of rowsBetweenPoints(dragRange.start, dragRange.end)) {
+        for (const cell of row.querySelectorAll(":scope > .num")) {
+          cell.classList.add("is-review-range-preview");
+        }
+      }
     }
     const picker = ensureSelectionTray();
-    picker.hidden = selectedBlocks.length === 0 && !pendingRangeStart;
-    picker.querySelector(".review-selection-summary").textContent = pendingRangeStart
-      ? `Choose the second ${pendingRangeStart.side} line for this block`
-      : `${selectedBlocks.length} selected ${selectedBlocks.length === 1 ? "block" : "blocks"}`;
+    picker.hidden = selectedBlocks.length === 0 && !pendingRangeStart && !dragRange;
+    const previewRows = dragRange ? rowsBetweenPoints(dragRange.start, dragRange.end).length : 0;
+    picker.querySelector(".review-selection-summary").textContent = dragRange
+      ? `Selecting ${previewRows} ${previewRows === 1 ? "line" : "lines"}`
+      : pendingRangeStart
+        ? "Choose the second line for this block"
+        : `${selectedBlocks.length} selected ${selectedBlocks.length === 1 ? "block" : "blocks"}`;
     const selectionDisabled = selectedBlocks.length === 0
       || !multiTargetFeedbackServer()
       || queuedSubmissionPending()
@@ -276,6 +314,8 @@ def review_feedback_script() -> str:
     tray.hidden = true;
     const summary = document.createElement("strong");
     summary.className = "review-selection-summary";
+    summary.setAttribute("role", "status");
+    summary.setAttribute("aria-live", "polite");
     tray.append(
       summary,
       makeButton("+", "review-primary", "comment-selection"),
@@ -324,9 +364,11 @@ def review_feedback_script() -> str:
       const button = makeButton("+", "review-add-button", "open");
       button.title = "Add review comment";
       button.setAttribute("aria-label", "Add review comment on this line");
+      button.setAttribute("aria-keyshortcuts", "Control+Space");
       const edit = makeButton("✎", "review-edit-button", "suggest");
       edit.title = "Suggest an edit";
       edit.setAttribute("aria-label", "Suggest an edit on this line");
+      edit.setAttribute("aria-keyshortcuts", "Control+Space");
       button.disabled = !feedbackServer();
       edit.disabled = !feedbackServer();
       const actions = document.createElement("span");
@@ -337,13 +379,37 @@ def review_feedback_script() -> str:
   }
 
   function installRangeSelection() {
+    document.addEventListener("keydown", function (event) {
+      if (
+        !(event.ctrlKey || event.metaKey)
+        || event.key !== " "
+        || !event.target.closest(".review-line-actions")
+        || !multiTargetFeedbackServer()
+        || queuedSubmissionPending()
+        || reportContentSwapInFlight
+      ) {
+        return;
+      }
+      const point = gutterPoint(event.target.closest(".num"));
+      if (!point) {
+        return;
+      }
+      event.preventDefault();
+      if (!pendingRangeStart || pendingRangeStart.file !== point.file) {
+        pendingRangeStart = point;
+        renderSelection();
+        return;
+      }
+      addSelectedBlocks(targetsFromPoints(pendingRangeStart, point));
+      pendingRangeStart = null;
+      renderSelection();
+    });
     document.addEventListener("mousedown", function (event) {
       if (
         !multiTargetFeedbackServer()
         || queuedSubmissionPending()
         || reportContentSwapInFlight
         || event.button !== 0
-        || event.target.closest(".review-line-actions")
       ) {
         return;
       }
@@ -357,18 +423,24 @@ def review_feedback_script() -> str:
       if (focusedAction) {
         document.activeElement.blur();
       }
-      setDragRange({ start: point, end: point, moved: false });
+      setDragRange({
+        start: point,
+        end: point,
+        moved: false,
+        startedOnAction: Boolean(event.target.closest(".review-line-actions")),
+      });
     });
     document.addEventListener("mouseover", function (event) {
       if (!dragRange || !(event.buttons & 1)) {
         return;
       }
       const point = gutterPoint(event.target.closest(".num"));
-      if (!point || point.file !== dragRange.start.file || point.side !== dragRange.start.side) {
+      if (!point || point.file !== dragRange.start.file) {
         return;
       }
       dragRange.end = point;
-      dragRange.moved = dragRange.moved || point.line !== dragRange.start.line;
+      dragRange.moved = dragRange.moved || point.row !== dragRange.start.row;
+      setDragRange(dragRange);
     });
     document.addEventListener("mouseup", function (event) {
       if (!dragRange) {
@@ -380,16 +452,22 @@ def review_feedback_script() -> str:
       if (
         releasePoint
         && releasePoint.file === completed.start.file
-        && releasePoint.side === completed.start.side
       ) {
         completed.end = releasePoint;
-        completed.moved = completed.moved || releasePoint.line !== completed.start.line;
+        completed.moved = completed.moved || releasePoint.row !== completed.start.row;
       }
       if (completed.moved) {
         event.preventDefault();
+        if (completed.startedOnAction) {
+          suppressNextLineActionClick = true;
+          window.setTimeout(function () { suppressNextLineActionClick = false; }, 0);
+        }
         pendingRangeStart = null;
-        addSelectedBlock(targetFromPoints(completed.start, completed.end));
+        addSelectedBlocks(targetsFromPoints(completed.start, completed.end));
         maybeReloadUpdatedReport();
+        return;
+      }
+      if (completed.startedOnAction) {
         return;
       }
       if (!event.ctrlKey && !event.metaKey) {
@@ -403,13 +481,12 @@ def review_feedback_script() -> str:
       if (
         !pendingRangeStart
         || pendingRangeStart.file !== completed.start.file
-        || pendingRangeStart.side !== completed.start.side
       ) {
         pendingRangeStart = completed.start;
         renderSelection();
         return;
       }
-      addSelectedBlock(targetFromPoints(pendingRangeStart, completed.start));
+      addSelectedBlocks(targetsFromPoints(pendingRangeStart, completed.start));
       pendingRangeStart = null;
       renderSelection();
       maybeReloadUpdatedReport();
@@ -422,6 +499,21 @@ def review_feedback_script() -> str:
     if (activeEditor) {
       activeEditor.remove();
       activeEditor = null;
+      renderEditorTargets();
+    }
+  }
+
+  function renderEditorTargets() {
+    for (const row of document.querySelectorAll("tr.is-review-editor-target")) {
+      row.classList.remove("is-review-editor-target");
+    }
+    if (!activeEditor) {
+      return;
+    }
+    for (const target of activeEditor._reviewTargets) {
+      for (const row of targetRows(target)) {
+        row.classList.add("is-review-editor-target");
+      }
     }
   }
 
@@ -468,6 +560,7 @@ def review_feedback_script() -> str:
     editorRow._reviewTargets = targets;
     row.after(editorRow);
     activeEditor = editorRow;
+    renderEditorTargets();
     textarea.focus();
   }
 
@@ -1555,6 +1648,11 @@ def review_feedback_script() -> str:
   document.addEventListener("click", function (event) {
     const button = event.target.closest("[data-review-action]");
     if (!button) {
+      return;
+    }
+    if (suppressNextLineActionClick && button.closest(".review-line-actions")) {
+      suppressNextLineActionClick = false;
+      event.preventDefault();
       return;
     }
     if (sendInFlight || reportContentSwapInFlight) {

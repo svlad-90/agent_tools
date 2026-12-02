@@ -587,11 +587,24 @@ class BrowserSmokeTests(unittest.TestCase):
                       `tr[data-new-line='${line}'] > .num:nth-child(2)`
                     );
                   };
+                  const oldNumber = function (line) {
+                    return document.querySelector(
+                      `tr[data-old-line='${line}'] > .num:nth-child(1)`
+                    );
+                  };
                   const mouse = function (node, type, init) {
                     return node.dispatchEvent(new MouseEvent(type, {
                       bubbles: true,
                       cancelable: true,
                       button: 0,
+                      ...init,
+                    }));
+                  };
+                  const key = function (node, value, init) {
+                    return node.dispatchEvent(new KeyboardEvent("keydown", {
+                      bubbles: true,
+                      cancelable: true,
+                      key: value,
                       ...init,
                     }));
                   };
@@ -613,6 +626,28 @@ class BrowserSmokeTests(unittest.TestCase):
                   const plainClickCleared = document.querySelector(
                     ".review-selection-tray"
                   ).hidden;
+                  const plainAction = newNumber(3).querySelector(".review-add-button");
+                  mouse(plainAction, "mousedown", {buttons: 1});
+                  mouse(plainAction, "mouseup", {buttons: 0});
+                  mouse(plainAction, "click", {buttons: 0});
+                  const plainActionClickWorks = Boolean(document.querySelector(
+                    ".review-editor"
+                  ));
+                  document.querySelector("[data-review-action='cancel']").click();
+                  key(
+                    newNumber(1).querySelector(".review-add-button"),
+                    " ",
+                    {ctrlKey: true}
+                  );
+                  key(
+                    newNumber(2).querySelector(".review-add-button"),
+                    " ",
+                    {ctrlKey: true}
+                  );
+                  const keyboardSelectionSummary = document.querySelector(
+                    ".review-selection-summary"
+                  ).textContent;
+                  document.querySelector("[data-review-action='clear-selection']").click();
                   mouse(newNumber(2), "mousedown", {buttons: 1});
                   window.dispatchEvent(new Event("blur"));
                   const blurClearedDrag = !document.documentElement.classList.contains(
@@ -634,12 +669,13 @@ class BrowserSmokeTests(unittest.TestCase):
                   ).value;
                   document.querySelector("[data-review-action='cancel']").click();
                   document.querySelector("[data-review-action='remove']").click();
-                  mouse(newNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
-                  mouse(newNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
+                  mouse(oldNumber(1), "mousedown", {ctrlKey: true, buttons: 1});
+                  mouse(oldNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
                   mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(newNumber(2), "mouseup", {ctrlKey: true, buttons: 0});
-                  newNumber(3).querySelector(".review-add-button").focus();
-                  mouse(newNumber(4), "mousedown", {buttons: 1});
+                  const draggedAction = newNumber(4).querySelector(".review-add-button");
+                  draggedAction.focus();
+                  mouse(draggedAction, "mousedown", {buttons: 1});
                   mouse(newNumber(5), "mouseover", {buttons: 1});
                   const dragClassSet = document.documentElement.classList.contains(
                     "review-range-dragging"
@@ -649,7 +685,14 @@ class BrowserSmokeTests(unittest.TestCase):
                   )).filter(function (actions) {
                     return getComputedStyle(actions).opacity !== "0";
                   }).length;
+                  const previewCellsDuringDrag = document.querySelectorAll(
+                    ".num.is-review-range-preview"
+                  ).length;
                   mouse(newNumber(5), "mouseup", {buttons: 0});
+                  mouse(draggedAction, "click", {buttons: 0});
+                  const draggedActionClickSuppressed = !document.querySelector(
+                    ".review-editor"
+                  );
                   const dragClassCleared = !document.documentElement.classList.contains(
                     "review-range-dragging"
                   );
@@ -659,6 +702,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   const selectedSummary = document.querySelector(
                     ".review-selection-summary"
                   ).textContent;
+                  const selectedCells = document.querySelectorAll(
+                    ".num.is-review-range"
+                  ).length;
                   document.querySelector("[data-review-action='suggest-selection']").click();
                   const suggestionInput = document.querySelector(".review-editor-input");
                   const multiBlockSuggestion = suggestionInput.value;
@@ -679,6 +725,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   const editorLocation = document.querySelector(
                     ".review-editor-location"
                   ).textContent;
+                  const editorTargetRows = document.querySelectorAll(
+                    "tr.is-review-editor-target"
+                  ).length;
                   const input = document.querySelector(".review-editor-input");
                   input.value = "Review both blocks together.";
                   document.querySelector("[data-review-action='save']").click();
@@ -711,9 +760,14 @@ class BrowserSmokeTests(unittest.TestCase):
                     dragClassCleared,
                     actionFocusCleared,
                     visibleActionsDuringDrag,
+                    previewCellsDuringDrag,
+                    draggedActionClickSuppressed,
+                    selectedCells,
                     genericDownAccepted,
                     genericTrayHidden,
                     plainClickCleared,
+                    plainActionClickWorks,
+                    keyboardSelectionSummary,
                     blurClearedDrag,
                     mouseleaveClearedDrag,
                     singleLineSuggestion,
@@ -724,6 +778,7 @@ class BrowserSmokeTests(unittest.TestCase):
                     suggestionUsesCodeFont,
                     downgradeBlocked,
                     editorLocation,
+                    editorTargetRows,
                     pendingLocation,
                     highlighted: document.querySelectorAll(".num.is-review-range").length,
                     anchoredRows: document.querySelectorAll(
@@ -745,9 +800,14 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("dragClassCleared"), result)
         self.assertTrue(result.get("actionFocusCleared"), result)
         self.assertEqual(0, result.get("visibleActionsDuringDrag"), result)
+        self.assertEqual(4, result.get("previewCellsDuringDrag"), result)
+        self.assertTrue(result.get("draggedActionClickSuppressed"), result)
+        self.assertEqual(8, result.get("selectedCells"), result)
         self.assertTrue(result.get("genericDownAccepted"), result)
         self.assertTrue(result.get("genericTrayHidden"), result)
         self.assertTrue(result.get("plainClickCleared"), result)
+        self.assertTrue(result.get("plainActionClickWorks"), result)
+        self.assertEqual("1 selected block", result.get("keyboardSelectionSummary"), result)
         self.assertTrue(result.get("blurClearedDrag"), result)
         self.assertTrue(result.get("mouseleaveClearedDrag"), result)
         self.assertEqual("    three()", result.get("singleLineSuggestion"), result)
@@ -767,6 +827,7 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("downgradeBlocked"), result)
         self.assertIn("src/demo.py:1-2", result.get("editorLocation", ""))
         self.assertIn("src/demo.py:4-5", result.get("editorLocation", ""))
+        self.assertEqual(4, result.get("editorTargetRows"), result)
         self.assertIn("src/demo.py:1-2", result.get("pendingLocation", ""))
         self.assertEqual(0, result.get("highlighted"), result)
         self.assertEqual(4, result.get("anchoredRows"), result)
@@ -780,6 +841,131 @@ class BrowserSmokeTests(unittest.TestCase):
                 (target.get("line"), target.get("end_line"), target.get("code"))
                 for target in item.get("targets", [])
             ],
+        )
+
+    def test_diff_review_drag_treats_old_and_new_gutters_as_visual_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1,4 +1,5 @@",
+                        " context_before()",
+                        "-old_one()",
+                        "-old_two()",
+                        "+new_one()",
+                        "+new_two()",
+                        "+new_three()",
+                        " context_after()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(
+                output_path=output,
+                title="Mixed gutter review browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {
+                      capabilities: ["review_feedback", "review_feedback_multi_target"],
+                    },
+                  };
+                  window.fetch = async function (url) {
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: []}; },
+                      };
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  const oldStart = document.querySelector(
+                    "tr[data-old-line='2'] > .num:nth-child(1)"
+                  );
+                  const newEnd = document.querySelector(
+                    "tr[data-new-line='4'] > .num:nth-child(2)"
+                  );
+                  const startButton = oldStart.querySelector(".review-add-button");
+                  const mouse = function (node, type, init) {
+                    node.dispatchEvent(new MouseEvent(type, {
+                      bubbles: true,
+                      cancelable: true,
+                      button: 0,
+                      ...init,
+                    }));
+                  };
+                  mouse(startButton, "mousedown", {buttons: 1});
+                  mouse(newEnd, "mouseover", {buttons: 1});
+                  const previewCells = document.querySelectorAll(
+                    ".num.is-review-range-preview"
+                  ).length;
+                  mouse(newEnd, "mouseup", {buttons: 0});
+                  mouse(startButton, "click", {buttons: 0});
+                  const selectedCells = document.querySelectorAll(
+                    ".num.is-review-range"
+                  ).length;
+                  const summary = document.querySelector(
+                    ".review-selection-summary"
+                  ).textContent;
+                  document.querySelector(
+                    "[data-review-action='comment-selection']"
+                  ).click();
+                  const editorRow = document.querySelector(".review-editor-row");
+                  return {
+                    previewCells,
+                    selectedCells,
+                    summary,
+                    editorTargetRows: document.querySelectorAll(
+                      "tr.is-review-editor-target"
+                    ).length,
+                    targets: editorRow._reviewTargets.map(function (target) {
+                      return {
+                        side: target.side,
+                        line: target.line,
+                        endLine: target.end_line,
+                        code: target.code,
+                      };
+                    }),
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertEqual(10, result.get("previewCells"), result)
+        self.assertEqual(10, result.get("selectedCells"), result)
+        self.assertEqual("2 selected blocks", result.get("summary"), result)
+        self.assertEqual(5, result.get("editorTargetRows"), result)
+        self.assertEqual(
+            [
+                {
+                    "side": "old",
+                    "line": 2,
+                    "endLine": 3,
+                    "code": "old_one()\nold_two()",
+                },
+                {
+                    "side": "new",
+                    "line": 2,
+                    "endLine": 4,
+                    "code": "new_one()\nnew_two()\nnew_three()",
+                },
+            ],
+            result.get("targets"),
         )
 
     def test_diff_review_ranges_respect_hunks_and_classify_stale_anchors(self) -> None:
