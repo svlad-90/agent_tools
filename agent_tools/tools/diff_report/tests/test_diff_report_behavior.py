@@ -77,6 +77,8 @@ class DiffReportBehaviorTests(unittest.TestCase):
         self.assertIn("Commit Message", html)
         self.assertIn("Body details.", html)
         self.assertIn("Diff Stats", html)
+        self.assertIn('<section id="diff-stats">', html)
+        self.assertIn('<div class="diff-files" data-report-fragment="diff-files">', html)
         self.assertIn("Files changed", html)
         self.assertIn("<strong>1</strong>", html)
         self.assertIn("print(&#x27;new&#x27;)", html)

@@ -33,6 +33,7 @@ def review_feedback_script() -> str:
   let reviewEventSource = null;
   let reviewEventSourcePort = null;
   let reportReloadPending = false;
+  let reportContentSwapInFlight = false;
 
   function feedbackServer() {
     const server = window.agentWorkspaceDiffFeedbackServer;
@@ -252,7 +253,8 @@ def review_feedback_script() -> str:
     const selectionDisabled = selectedBlocks.length === 0
       || !multiTargetFeedbackServer()
       || queuedSubmissionPending()
-      || sendInFlight;
+      || sendInFlight
+      || reportContentSwapInFlight;
     picker.querySelector("[data-review-action='comment-selection']").disabled = selectionDisabled;
     picker.querySelector("[data-review-action='suggest-selection']").disabled = selectionDisabled;
   }
@@ -332,6 +334,7 @@ def review_feedback_script() -> str:
       if (
         !multiTargetFeedbackServer()
         || queuedSubmissionPending()
+        || reportContentSwapInFlight
         || event.button !== 0
         || event.target.closest(".review-line-actions")
       ) {
@@ -417,6 +420,7 @@ def review_feedback_script() -> str:
       || targets.some(function (target) { return !target; })
       || !feedbackServer()
       || queuedSubmissionPending()
+      || reportContentSwapInFlight
     ) {
       return;
     }
@@ -965,6 +969,218 @@ def review_feedback_script() -> str:
     });
   }
 
+  function reportContentSwapServer() {
+    const server = feedbackServer();
+    return server && server.data.capabilities.includes("review_report_content")
+      ? server
+      : null;
+  }
+
+  function fullReloadUpdatedReport() {
+    const reloadEvent = new CustomEvent("agent-workspace-report-reload", {
+      cancelable: true,
+    });
+    if (document.dispatchEvent(reloadEvent)) {
+      window.location.reload();
+    }
+  }
+
+  function reviewNavNodeKey(node) {
+    if (node.classList.contains("review-nav-file")) {
+      const link = node.querySelector(':scope > .review-nav-row a[href^="#"]');
+      return link ? `file:${link.getAttribute("href") || ""}` : "";
+    }
+    const labels = [];
+    let current = node;
+    while (current && current.classList.contains("review-nav-dir")) {
+      const label = current.querySelector(":scope > .review-nav-row .review-nav-label");
+      if (!label) {
+        return "";
+      }
+      labels.unshift(label.textContent || "");
+      current = current.parentElement
+        ? current.parentElement.closest(".review-nav-dir")
+        : null;
+    }
+    return `dir:${labels.join("/")}`;
+  }
+
+  function captureReportViewState() {
+    const nav = document.getElementById("review-comments");
+    const active = document.activeElement;
+    let focus = null;
+    if (nav && active && nav.contains(active)) {
+      const link = active.closest("a[href]");
+      focus = link
+        ? {kind: "nav-link", href: link.getAttribute("href") || ""}
+        : active.classList.contains("review-nav-resizer")
+          ? {kind: "nav-resizer"}
+          : null;
+    } else if (active && typeof active.closest === "function") {
+      const action = active.closest("[data-review-action]");
+      const row = action ? action.closest("tr[data-file]") : null;
+      const target = row ? rowTarget(row) : null;
+      if (action && target) {
+        focus = {
+          kind: "line-action",
+          action: action.dataset.reviewAction || "",
+          file: target.file,
+          line: target.line,
+          side: target.side,
+        };
+      }
+    }
+    return {
+      focus: focus,
+      navOpenKeys: nav
+        ? Array.from(nav.querySelectorAll(".review-nav-node.is-open"))
+            .map(reviewNavNodeKey)
+            .filter(Boolean)
+        : [],
+      navScrollTop: nav ? nav.scrollTop : 0,
+    };
+  }
+
+  function restoreReportViewState(state, restoreFocus) {
+    const nav = document.getElementById("review-comments");
+    if (nav) {
+      const openKeys = new Set(state.navOpenKeys);
+      for (const node of nav.querySelectorAll(".review-nav-node")) {
+        node.classList.toggle("is-open", openKeys.has(reviewNavNodeKey(node)));
+      }
+      nav.scrollTop = state.navScrollTop;
+    }
+    if (!restoreFocus || !state.focus) {
+      return;
+    }
+    let control = null;
+    if (state.focus.kind === "nav-link" && nav) {
+      control = Array.from(nav.querySelectorAll("a[href]")).find(function (link) {
+        return (link.getAttribute("href") || "") === state.focus.href;
+      }) || null;
+    } else if (state.focus.kind === "nav-resizer" && nav) {
+      control = nav.querySelector(".review-nav-resizer");
+    } else if (state.focus.kind === "line-action") {
+      for (const row of document.querySelectorAll("tr[data-file]")) {
+        const target = rowTarget(row);
+        if (
+          target
+          && target.file === state.focus.file
+          && target.line === state.focus.line
+          && target.side === state.focus.side
+        ) {
+          control = Array.from(row.querySelectorAll("[data-review-action]")).find(function (item) {
+            return (item.dataset.reviewAction || "") === state.focus.action;
+          }) || null;
+          break;
+        }
+      }
+    }
+    if (control) {
+      control.focus({preventScroll: true});
+    }
+  }
+
+  function reportFragmentsAreCompatible(nextDocument, selectors) {
+    return selectors.every(function (selector) {
+      return Boolean(document.querySelector(selector))
+        === Boolean(nextDocument.querySelector(selector));
+    });
+  }
+
+  function replaceOptionalReportFragment(nextDocument, selector) {
+    const current = document.querySelector(selector);
+    const replacement = nextDocument.querySelector(selector);
+    if (current && replacement) {
+      current.replaceWith(document.importNode(replacement, true));
+    }
+  }
+
+  async function swapUpdatedReportContent(server) {
+    const initialFocus = captureReportViewState().focus;
+    let userInteractedDuringFetch = false;
+    const interactionController = new AbortController();
+    const markInteraction = function () {
+      userInteractedDuringFetch = true;
+    };
+    document.addEventListener("pointerdown", markInteraction, {
+      capture: true,
+      signal: interactionController.signal,
+    });
+    document.addEventListener("focusin", markInteraction, {
+      capture: true,
+      signal: interactionController.signal,
+    });
+    window.addEventListener("wheel", markInteraction, {
+      passive: true,
+      signal: interactionController.signal,
+    });
+    reportContentSwapInFlight = true;
+    updateReviewControls();
+    try {
+      const query = new URLSearchParams({
+        report: window.location.href,
+        report_token: tokenMeta.content,
+      });
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/v1/review-report-content?${query.toString()}`,
+        {mode: "cors", cache: "no-store"}
+      );
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const nextDocument = new DOMParser().parseFromString(await response.text(), "text/html");
+      const nextToken = nextDocument.querySelector(
+        "meta[name='agent-workspace-review-feedback-token']"
+      );
+      const nextVersion = nextDocument.querySelector(
+        "meta[name='agent-workspace-review-feedback-version']"
+      );
+      const currentFiles = document.querySelector(".diff-files");
+      const nextFiles = nextDocument.querySelector(".diff-files");
+      const optionalSelectors = ["#diff-stats", "#review-comments"];
+      if (
+        !nextToken
+        || nextToken.content !== tokenMeta.content
+        || !nextVersion
+        || !currentFiles
+        || !nextFiles
+        || !reportFragmentsAreCompatible(nextDocument, optionalSelectors)
+      ) {
+        throw new Error("updated report has an incompatible structure");
+      }
+      interactionController.abort();
+      const viewState = captureReportViewState();
+      if (!userInteractedDuringFetch && !viewState.focus) {
+        viewState.focus = initialFocus;
+      }
+      for (const selector of optionalSelectors) {
+        replaceOptionalReportFragment(nextDocument, selector);
+      }
+      currentFiles.replaceWith(document.importNode(nextFiles, true));
+      if (versionMeta) {
+        versionMeta.content = nextVersion.content;
+      }
+      installLineButtons();
+      renderThreads();
+      renderSelection();
+      reportReloadPending = false;
+      document.dispatchEvent(new CustomEvent("agent-workspace-report-content-replaced"));
+      restoreReportViewState(viewState, true);
+      connectThreadEvents();
+    } catch (error) {
+      setStatus(`Live report update failed: ${error.message || error}. Reloading...`, true);
+      fullReloadUpdatedReport();
+    } finally {
+      interactionController.abort();
+      reportContentSwapInFlight = false;
+      updateReviewControls();
+      if (reportReloadPending) {
+        maybeReloadUpdatedReport();
+      }
+    }
+  }
+
   function reloadUpdatedReport() {
     if (
       drafts.size
@@ -975,17 +1191,18 @@ def review_feedback_script() -> str:
       || threadReplyDrafts.size
       || sendInFlight
       || threadMutationInFlight
+      || reportContentSwapInFlight
     ) {
       reportReloadPending = true;
-      setStatus("Report updated. It will reload after pending edits are finished.", false);
+      setStatus("Report updated. It will refresh after pending edits are finished.", false);
       return;
     }
     reportReloadPending = false;
-    const reloadEvent = new CustomEvent("agent-workspace-report-reload", {
-      cancelable: true,
-    });
-    if (document.dispatchEvent(reloadEvent)) {
-      window.location.reload();
+    const server = reportContentSwapServer();
+    if (server) {
+      swapUpdatedReportContent(server);
+    } else {
+      fullReloadUpdatedReport();
     }
   }
 
@@ -997,7 +1214,7 @@ def review_feedback_script() -> str:
 
   async function updateThread(threadId, action) {
     const server = feedbackServer();
-    if (!server || threadMutationInFlight) {
+    if (!server || threadMutationInFlight || reportContentSwapInFlight) {
       return;
     }
     threadMutationInFlight = true;
@@ -1083,7 +1300,7 @@ def review_feedback_script() -> str:
 
   async function sendThreadReply(threadId, messageId, body) {
     const server = feedbackServer();
-    if (!server || threadMutationInFlight || !body.trim()) {
+    if (!server || threadMutationInFlight || reportContentSwapInFlight || !body.trim()) {
       return;
     }
     threadMutationInFlight = true;
@@ -1158,7 +1375,7 @@ def review_feedback_script() -> str:
     tray.querySelector(".review-submit-summary").textContent =
       `${count} pending ${count === 1 ? "comment" : "comments"}`;
     tray.querySelector("[data-review-action='send']").disabled =
-      sendInFlight || !feedbackServer();
+      reportContentSwapInFlight || sendInFlight || !feedbackServer();
   }
 
   function updateReviewControls() {
@@ -1171,7 +1388,7 @@ def review_feedback_script() -> str:
     for (const button of document.querySelectorAll(
       ".review-add-button, .review-edit-button"
     )) {
-      button.disabled = !available || sendInFlight || queued;
+      button.disabled = !available || sendInFlight || queued || reportContentSwapInFlight;
     }
     for (const control of document.querySelectorAll(
       ".review-editor [data-review-action], .review-editor-input, "
@@ -1179,7 +1396,9 @@ def review_feedback_script() -> str:
       + ".review-thread-reply-input, .review-selection-tray [data-review-action]"
     )) {
       const threadControl = Boolean(control.closest(".review-thread-card"));
-      control.disabled = sendInFlight || (threadControl && threadMutationInFlight);
+      control.disabled = reportContentSwapInFlight
+        || sendInFlight
+        || (threadControl && threadMutationInFlight);
     }
     updateTray();
     renderSelection();
@@ -1225,7 +1444,7 @@ def review_feedback_script() -> str:
 
   async function sendReview() {
     const server = feedbackServer();
-    if (!server || !drafts.size) {
+    if (!server || !drafts.size || reportContentSwapInFlight) {
       return;
     }
     const requiresMultiTarget = Array.from(drafts.values()).some(function (draft) {
@@ -1315,7 +1534,7 @@ def review_feedback_script() -> str:
     if (!button) {
       return;
     }
-    if (sendInFlight) {
+    if (sendInFlight || reportContentSwapInFlight) {
       return;
     }
     const action = button.dataset.reviewAction;

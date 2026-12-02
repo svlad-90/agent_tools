@@ -374,7 +374,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   eventSources[0].emit("report-content");
                   const reloadDeferredForDraft = reportReloads === 0
                     && document.querySelector(".review-submit-status").textContent.includes(
-                      "reload after pending edits"
+                      "refresh after pending edits"
                     );
                   const reportStreamClosed = eventSources[0].readyState === FakeEventSource.CLOSED;
                   document.dispatchEvent(new Event("visibilitychange"));
@@ -1099,6 +1099,315 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertEqual("MAIN", result.get("overviewParent"), result)
         self.assertEqual("MAIN", result.get("outdatedParent"), result)
         self.assertIn("Still keep this discussion visible.", result.get("overviewText", ""))
+
+    def test_report_content_event_swaps_diff_fragments_without_page_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1 +1 @@",
+                        "-old_value()",
+                        "+current_value()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(
+                output_path=output,
+                title="AJAX report refresh browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  const sources = [];
+                  class FakeEventSource {
+                    static CLOSED = 2;
+                    constructor(url) {
+                      this.url = String(url);
+                      this.readyState = 1;
+                      this.listeners = new Map();
+                      sources.push(this);
+                    }
+                    addEventListener(name, callback) {
+                      this.listeners.set(name, callback);
+                    }
+                    close() {
+                      this.readyState = FakeEventSource.CLOSED;
+                    }
+                    emit(name) {
+                      this.listeners.get(name)(new Event(name));
+                    }
+                  }
+                  window.EventSource = FakeEventSource;
+                  const versionMeta = document.querySelector(
+                    "meta[name='agent-workspace-review-feedback-version']"
+                  );
+                  const freshVersion = "ajax-version-2";
+                  let freshHtml = document.documentElement.outerHTML
+                    .replace(versionMeta.content, freshVersion)
+                    .replace("current_value()", "fresh_value()");
+                  const freshDocument = new DOMParser().parseFromString(freshHtml, "text/html");
+                  const freshNav = freshDocument.querySelector("#review-comments");
+                  freshNav.style.height = "32px";
+                  freshNav.style.overflow = "auto";
+                  freshNav.querySelector(".review-nav-file").classList.remove("is-open");
+                  for (const actions of freshDocument.querySelectorAll(".review-line-actions")) {
+                    actions.remove();
+                  }
+                  freshHtml = freshDocument.documentElement.outerHTML;
+                  let resolveReportContent = null;
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {
+                      capabilities: [
+                        "review_feedback",
+                        "review_feedback_events",
+                        "review_report_content",
+                      ],
+                    },
+                  };
+                  window.fetch = async function (url) {
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: []}; },
+                      };
+                    }
+                    if (String(url).includes("/api/v1/review-report-content?")) {
+                      return new Promise(function (resolve) {
+                        resolveReportContent = function () {
+                          resolve({
+                            ok: true,
+                            status: 200,
+                            text: async function () { return freshHtml; },
+                          });
+                        };
+                      });
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  let reloadEvents = 0;
+                  let replacementEvents = 0;
+                  document.addEventListener("agent-workspace-report-reload", function (event) {
+                    reloadEvents += 1;
+                    event.preventDefault();
+                  });
+                  document.addEventListener("agent-workspace-report-content-replaced", function () {
+                    replacementEvents += 1;
+                  });
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  for (let attempt = 0; attempt < 50 && !sources.length; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  const currentNav = document.querySelector("#review-comments");
+                  currentNav.style.height = "32px";
+                  currentNav.style.overflow = "auto";
+                  currentNav.querySelector(".review-nav-file").classList.add("is-open");
+                  currentNav.scrollTop = 12;
+                  let expectedNavScrollTop = currentNav.scrollTop;
+                  const focusedButton = document.querySelector(".review-add-button");
+                  focusedButton.focus();
+                  const focusEstablished = document.activeElement === focusedButton;
+                  sources[0].emit("report-content");
+                  for (let attempt = 0; attempt < 50 && !resolveReportContent; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  const addButton = document.querySelector(".review-add-button");
+                  const controlsLockedDuringSwap = addButton.disabled;
+                  addButton.click();
+                  const editorBlockedDuringSwap = !document.querySelector(".review-editor-row");
+                  currentNav.querySelector(".review-nav-file").classList.remove("is-open");
+                  currentNav.scrollTop = 6;
+                  expectedNavScrollTop = currentNav.scrollTop;
+                  resolveReportContent();
+                  for (let attempt = 0; attempt < 50 && !replacementEvents; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  await new Promise(resolve => requestAnimationFrame(function () {
+                    requestAnimationFrame(resolve);
+                  }));
+                  const controlsUnlockedAfterSwap = !document.querySelector(
+                    ".review-add-button"
+                  ).disabled;
+                  const focusPreserved = document.activeElement.classList.contains(
+                    "review-add-button"
+                  );
+                  const navFile = document.querySelector("#review-comments .review-nav-file");
+                  const navStatePreserved = !navFile.classList.contains("is-open");
+                  const navScrollPreserved = document.querySelector("#review-comments").scrollTop
+                    === expectedNavScrollTop;
+                  navFile.classList.remove("is-open");
+                  navFile.querySelector(":scope > .review-nav-row").dispatchEvent(
+                    new MouseEvent("click", {bubbles: true, cancelable: true})
+                  );
+                  return {
+                    reloadEvents,
+                    replacementEvents,
+                    freshCode: document.querySelector(".diff-files").textContent.includes(
+                      "fresh_value()"
+                    ),
+                    currentCodeGone: !document.querySelector(".diff-files").textContent.includes(
+                      "current_value()"
+                    ),
+                    version: versionMeta.content,
+                    lineControlRestored: Boolean(document.querySelector(".review-add-button")),
+                    controlsUnlockedAfterSwap,
+                    controlsLockedDuringSwap,
+                    editorBlockedDuringSwap,
+                    focusEstablished,
+                    focusPreserved,
+                    navScrollPreserved,
+                    navStatePreserved,
+                    navLifecycleRebound: navFile.classList.contains("is-open"),
+                    firstStreamClosed: sources[0].readyState === FakeEventSource.CLOSED,
+                    reconnected: sources.length === 2
+                      && sources[1].url.includes(`report_version=${freshVersion}`),
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertEqual(0, result.get("reloadEvents"), result)
+        self.assertEqual(1, result.get("replacementEvents"), result)
+        self.assertTrue(result.get("freshCode"), result)
+        self.assertTrue(result.get("currentCodeGone"), result)
+        self.assertEqual("ajax-version-2", result.get("version"), result)
+        self.assertTrue(result.get("lineControlRestored"), result)
+        self.assertTrue(result.get("controlsUnlockedAfterSwap"), result)
+        self.assertTrue(result.get("controlsLockedDuringSwap"), result)
+        self.assertTrue(result.get("editorBlockedDuringSwap"), result)
+        self.assertTrue(result.get("focusEstablished"), result)
+        self.assertTrue(result.get("focusPreserved"), result)
+        self.assertTrue(result.get("navScrollPreserved"), result)
+        self.assertTrue(result.get("navStatePreserved"), result)
+        self.assertTrue(result.get("navLifecycleRebound"), result)
+        self.assertTrue(result.get("firstStreamClosed"), result)
+        self.assertTrue(result.get("reconnected"), result)
+
+    def test_incompatible_report_content_falls_back_without_partial_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1 +1 @@",
+                        "-old_value()",
+                        "+current_value()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(
+                output_path=output,
+                title="AJAX incompatible refresh browser smoke",
+                diff_file=diff_path,
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  const sources = [];
+                  class FakeEventSource {
+                    static CLOSED = 2;
+                    constructor() {
+                      this.readyState = 1;
+                      this.listeners = new Map();
+                      sources.push(this);
+                    }
+                    addEventListener(name, callback) {
+                      this.listeners.set(name, callback);
+                    }
+                    close() {
+                      this.readyState = FakeEventSource.CLOSED;
+                    }
+                    emit(name) {
+                      this.listeners.get(name)(new Event(name));
+                    }
+                  }
+                  window.EventSource = FakeEventSource;
+                  const malformed = new DOMParser().parseFromString(
+                    document.documentElement.outerHTML,
+                    "text/html"
+                  );
+                  malformed.querySelector("#review-comments").remove();
+                  malformed.querySelector("#diff-stats").textContent = "MUTATED STATS";
+                  malformed.querySelector(".diff-files").textContent = "MUTATED CODE";
+                  window.agentWorkspaceDiffFeedbackServer = {
+                    port: 8765,
+                    data: {
+                      capabilities: [
+                        "review_feedback",
+                        "review_feedback_events",
+                        "review_report_content",
+                      ],
+                    },
+                  };
+                  window.fetch = async function (url) {
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: []}; },
+                      };
+                    }
+                    if (String(url).includes("/api/v1/review-report-content?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        text: async function () { return malformed.documentElement.outerHTML; },
+                      };
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  let reloadEvents = 0;
+                  document.addEventListener("agent-workspace-report-reload", function (event) {
+                    reloadEvents += 1;
+                    event.preventDefault();
+                  });
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  for (let attempt = 0; attempt < 50 && !sources.length; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  sources[0].emit("report-content");
+                  for (let attempt = 0; attempt < 50 && !reloadEvents; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  return {
+                    reloadEvents,
+                    statsUnchanged: !document.querySelector("#diff-stats").textContent.includes(
+                      "MUTATED STATS"
+                    ),
+                    codeUnchanged: document.querySelector(".diff-files").textContent.includes(
+                      "current_value()"
+                    ),
+                    reviewNavPreserved: Boolean(document.querySelector("#review-comments")),
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertEqual(1, result.get("reloadEvents"), result)
+        self.assertTrue(result.get("statsUnchanged"), result)
+        self.assertTrue(result.get("codeUnchanged"), result)
+        self.assertTrue(result.get("reviewNavPreserved"), result)
 
     def test_report_json_self_test_runs_in_browser(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

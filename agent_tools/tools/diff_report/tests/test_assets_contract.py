@@ -89,7 +89,7 @@ class AssetContractTests(unittest.TestCase):
             "/api/v1/review-events?",
             'addEventListener("report-content"',
             "window.location.reload()",
-            "Report updated. It will reload after pending edits are finished.",
+            "Report updated. It will refresh after pending edits are finished.",
             "comment-selection",
             "selectedBlocks",
             "targetFromPoints",
@@ -101,6 +101,14 @@ class AssetContractTests(unittest.TestCase):
             "Review comments",
             "review-thread-overview-item",
             "jump-thread",
+            "/api/v1/review-report-content?",
+            "agent-workspace-report-content-replaced",
+            "replaceOptionalReportFragment",
+            "reportFragmentsAreCompatible",
+            "captureReportViewState",
+            "restoreReportViewState",
+            "userInteractedDuringFetch",
+            "interactionController.abort()",
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, script)
@@ -126,6 +134,7 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn(".review-thread-overview-item.is-resolved", styles)
         self.assertIn(".review-thread-overview-item.is-resolved:focus-visible", styles)
         self.assertIn(".review-edit-button:disabled", styles)
+        self.assertIn(".diff-files { display: contents; }", styles)
         self.assertNotIn('tr[data-file]:hover .review-add-button', styles)
         self.assertNotIn('scrollIntoView({behavior: "smooth"', script)
 
@@ -467,7 +476,10 @@ class AssetContractTests(unittest.TestCase):
 	            "activeWrap.classList.contains(\"is-open\")",
             "function setActive(index)",
             "detailsBody.innerHTML = step.dataset.storyBodyHtml || \"\";",
-            "function initReviewNavActiveComment()",
+            "function initReviewNavActiveComment(signal, scheduleInitialUpdate)",
+            "function resetReviewNavLifecycle(scheduleInitialUpdate)",
+            "reviewNavLifecycle.abort();",
+            'document.addEventListener("agent-workspace-report-content-replaced"',
             'document.querySelectorAll(".review-comment[id][data-comment-file]")',
             ".review-nav-comments a.is-current-comment",
             "data-review-comment-link",

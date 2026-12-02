@@ -330,6 +330,7 @@ def stylesheet() -> str:
     .copy-context-menu button:hover, .copy-context-menu button:focus-visible { background: var(--button-hover-bg); color: var(--link); outline: none; }
     header, section, .file { width: min(100%, var(--content-width)); max-width: 100%; min-width: 0; margin-right: auto; margin-left: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin-bottom: 16px; }
     .file { border-top: 0; }
+    .diff-files { display: contents; }
     header, section { padding: 20px; }
     h1, h2 { margin: 0 0 12px; line-height: 1.2; }
     h1 { font-size: 28px; }

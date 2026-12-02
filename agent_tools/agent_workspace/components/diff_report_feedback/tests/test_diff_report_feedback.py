@@ -126,6 +126,7 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
             "review_feedback",
             "review_feedback_multi_target",
             "review_feedback_events",
+            "review_report_content",
         ]
         assert handshake["artifact_roots"] == ["tasks/*/report/drawio"]
         assert handshake["review_feedback"]["delivery"] == "queue"
@@ -150,6 +151,79 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
 
     finally:
         handle.stop()
+
+
+def test_diff_report_feedback_server_returns_authorized_report_content(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    content = _report_html("report-secret", "version-2").replace(
+        "</html>", "<body><main>fresh report</main></body></html>"
+    )
+    report.write_text(content, encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    try:
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+        with urllib.request.urlopen(
+            f"{handle.base_url}/api/v1/review-report-content?{query}", timeout=5
+        ) as response:
+            assert response.headers.get_content_type() == "text/html"
+            assert response.read().decode("utf-8") == content
+
+        bad_query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "wrong-secret"}
+        )
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(
+                f"{handle.base_url}/api/v1/review-report-content?{bad_query}", timeout=5
+            )
+        assert error.value.code == 400
+
+        with mock.patch(
+            "agent_tools.agent_workspace.components.diff_report_feedback.src.server."
+            "_MAX_REVIEW_REPORT_BYTES",
+            20,
+        ):
+            with pytest.raises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(
+                    f"{handle.base_url}/api/v1/review-report-content?{query}", timeout=5
+                )
+        assert error.value.code == 413
+    finally:
+        handle.stop()
+
+
+def test_review_report_content_is_bounded_before_token_parsing(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    read_sizes = []
+
+    class OversizedReport:
+        def __enter__(self) -> "OversizedReport":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int) -> bytes:
+            read_sizes.append(size)
+            return b"x" * size
+
+    with mock.patch.object(Path, "open", return_value=OversizedReport()):
+        with pytest.raises(
+            review_feedback_module.ReviewReportTooLargeError,
+            match="too large",
+        ):
+            review_feedback_module.authorized_review_report_content(
+                tmp_path,
+                report.as_uri(),
+                "report-secret",
+                32,
+            )
+
+    assert read_sizes == [33]
 
 
 def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tmp_path: Path) -> None:

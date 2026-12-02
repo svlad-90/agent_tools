@@ -85,6 +85,7 @@ def render_html_report(
         parts.append(_render_story_section(comments))
     if comment_count or diff_file_order:
         parts.append(_render_comments_index(comments, diff_file_order, comment_count, metadata_by_file))
+    parts.append('  <div class="diff-files" data-report-fragment="diff-files">\n')
     parts.append(
         render_diff(
             source.diff_text,
@@ -108,6 +109,7 @@ def render_html_report(
             file_order=tree_file_order,
         )
     )
+    parts.append("  </div>\n")
     parts.append(_render_settings_launcher(" report-settings-launcher"))
     parts.append(_render_to_top_button())
     parts.append(_render_story_nav_toggle_button())
@@ -139,7 +141,7 @@ def _commit_body_without_subject(message: str) -> str:
 
 def _render_diff_stats_section(stats: DiffStats) -> str:
     return (
-        '  <section><h2>Diff Stats</h2><div class="diff-stats">'
+        '  <section id="diff-stats"><h2>Diff Stats</h2><div class="diff-stats">'
         '<div class="diff-stats-row diff-stats-lines">'
         f'<div><span class="label">Added lines</span><strong class="diff-stat-add">+{stats.lines_added}</strong></div>'
         f'<div><span class="label">Deleted lines</span><strong class="diff-stat-del">-{stats.lines_deleted}</strong></div>'

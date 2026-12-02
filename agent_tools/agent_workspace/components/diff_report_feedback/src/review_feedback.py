@@ -104,6 +104,10 @@ class ReviewThreadNotFoundError(RuntimeError):
     pass
 
 
+class ReviewReportTooLargeError(ValueError):
+    pass
+
+
 class _ReviewFeedbackTokenParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -524,6 +528,28 @@ def authorized_review_report(
 ) -> tuple[Path, Path, str]:
     report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
     return report_path, task_path, report_path.relative_to(task_path).as_posix()
+
+
+def authorized_review_report_content(
+    workspace: Path,
+    raw_report: object,
+    raw_token: object,
+    max_bytes: int,
+) -> bytes:
+    if not isinstance(raw_token, str) or not raw_token:
+        raise ValueError("report token is required")
+    report_path, _task_path = _resolve_report_path(workspace, raw_report)
+    with report_path.open("rb") as report_file:
+        content = report_file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise ReviewReportTooLargeError("review report is too large")
+    parser = _ReviewFeedbackTokenParser()
+    parser.feed(content.decode("utf-8"))
+    if parser.token is None:
+        raise ValueError("diff report does not contain a review feedback token")
+    if not secrets.compare_digest(raw_token, parser.token):
+        raise ValueError("report token does not match the diff report")
+    return content
 
 
 def review_report_token(report_path: Path) -> str:

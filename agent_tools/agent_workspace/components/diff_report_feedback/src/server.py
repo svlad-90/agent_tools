@@ -25,10 +25,12 @@ from .review_feedback import ReviewFeedbackDelivery
 from .review_feedback import ReviewFeedbackConflictError
 from .review_feedback import ReviewFeedbackSink
 from .review_feedback import ReviewFeedbackSubmission
+from .review_feedback import ReviewReportTooLargeError
 from .review_feedback import ReviewThreadNotFoundError
 from .review_feedback import accept_review_feedback_submission
 from .review_feedback import accept_user_review_thread_reply
 from .review_feedback import authorized_review_report
+from .review_feedback import authorized_review_report_content
 from .review_feedback import complete_review_feedback_submission
 from .review_feedback import complete_user_review_thread_reply
 from .review_feedback import list_review_threads
@@ -47,10 +49,12 @@ DIFF_REPORT_FEEDBACK_CAPABILITIES = (
     "review_feedback",
     "review_feedback_multi_target",
     "review_feedback_events",
+    "review_report_content",
 )
 DIFF_REPORT_FEEDBACK_PORTS = tuple(range(8765, 8770))
 _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
 _MAX_REVIEW_FEEDBACK_BYTES = 256 * 1024
+_MAX_REVIEW_REPORT_BYTES = 64 * 1024 * 1024
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _ARTIFACT_ROOTS = ("tasks/*/report/drawio",)
 
@@ -163,6 +167,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/v1/review-threads":
             self._handle_get_review_threads(parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/v1/review-report-content":
+            self._handle_get_review_report_content(parse_qs(parsed.query))
             return
         if parsed.path == "/api/v1/review-events":
             self._handle_review_events(parse_qs(parsed.query))
@@ -279,6 +286,31 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             return
         self._send_json({"ok": True, "report": report, "threads": threads})
+
+    def _handle_get_review_report_content(self, query: dict[str, list[str]]) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "review report request is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            content = authorized_review_report_content(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                self._single_query_value(query, "report_token"),
+                _MAX_REVIEW_REPORT_BYTES,
+            )
+        except ReviewReportTooLargeError as error:
+            self._send_json(
+                {"error": str(error)},
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return
+        except (OSError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self._send_bytes(content, "text/html; charset=utf-8")
 
     def _handle_review_thread_reply(self) -> None:
         if not self._review_feedback_request_is_authorized():
