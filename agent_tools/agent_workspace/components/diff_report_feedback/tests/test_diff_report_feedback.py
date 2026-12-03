@@ -278,6 +278,7 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
         assert "src/service.py:42 (new side)" in row[1]
         assert f"Thread ID: {response['thread_ids'][0]}" in row[1]
         assert "diff_report_review_reply" in row[1]
+        assert "regenerate this same HTML report" in row[1]
         assert row[2] == "queued"
 
         other_report = tmp_path / "tasks" / "other" / "report" / "diff" / "review.html"
@@ -581,6 +582,7 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
         assert delivered[1].thread_id == thread_id
         assert "User: Please preserve this behavior." in delivered[1].prompt
         assert "User: Can you also add a regression test?" in delivered[1].prompt
+        assert "regenerate this same HTML report" in delivered[1].prompt
         messages = listed["threads"][0]["messages"]
         assert [message["body"] for message in messages] == [
             "Please preserve this behavior.",

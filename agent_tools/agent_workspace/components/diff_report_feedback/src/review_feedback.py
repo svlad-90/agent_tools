@@ -187,6 +187,9 @@ def format_review_feedback_prompt(
         [
             "",
             "Please inspect every item, make the necessary changes, and report how each item was addressed.",
+            "If addressing the feedback changes reviewed code, synchronize the report's existing "
+            "diff or source artifacts and regenerate this same HTML report before recording replies. "
+            "Reuse its existing generation inputs; do not hand-edit generated HTML.",
             "Record each answer in its review thread with the Workspace MCP tool "
             "diff_report_review_reply. Use the task and Thread ID shown above. "
             "Pass the matching Assistant Reply ID as reply_id. "
@@ -963,6 +966,9 @@ def _format_user_review_reply_prompt(
         [
             "",
             "Please address the latest user reply.",
+            "If the reply changes reviewed code, synchronize the report's existing diff or source "
+            "artifacts and regenerate this same HTML report first. Reuse its existing generation "
+            "inputs; do not hand-edit generated HTML.",
             f"Record your answer with the Workspace MCP tool diff_report_review_reply using task "
             f"{task}, Thread ID {thread_id}, and "
             "Assistant Reply ID "
