@@ -108,6 +108,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   let resolveFirstThreadLoad = null;
                   let threadLoads = 0;
                   let queuedDeliveryCompleted = false;
+                  let assistantReplyAvailable = false;
                   const eventSources = [];
                   class FakeEventSource {
                     static CLOSED = 2;
@@ -157,12 +158,12 @@ class BrowserSmokeTests(unittest.TestCase):
                         author: "user",
                         body: item.text,
                         created_at: "2026-11-30T10:00:00+00:00",
-                      }, {
+                      }, ...(assistantReplyAvailable ? [{
                         id: "20000000-0000-4000-8000-000000000002",
                         author: "assistant",
                         body: "Implemented the requested guard.",
                         created_at: "2026-11-30T10:01:00+00:00",
-                      }, ...threadReplies.map(function (reply, index) {
+                      }] : []), ...threadReplies.map(function (reply, index) {
                         return {
                           id: reply.id,
                           author: "user",
@@ -335,7 +336,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   const queuedOverviewVisible = Array.from(document.querySelectorAll(
                     ".review-thread-overview-item"
                   )).some(function (item) {
-                    return item.textContent.includes("queued");
+                    return item.textContent.includes("Waiting for agent");
                   });
                   const queuedCreationLocked = add.disabled;
                   const queuedStatus = document.querySelector(".review-submit-status").textContent;
@@ -347,14 +348,35 @@ class BrowserSmokeTests(unittest.TestCase):
                     ".review-thread-card.is-current"
                   );
                   const renderedThread = Boolean(currentThreadNode);
-                  const assistantReply = document.querySelector(
-                    ".review-thread-card.is-current .review-thread-message.is-assistant"
+                  const waitingStatus = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-state"
                   ).textContent;
+                  const waitingSpinner = Boolean(document.querySelector(
+                    ".review-thread-card.is-current .review-thread-spinner"
+                  ));
                   const loadsBeforeEvent = threadLoads;
                   queuedDeliveryCompleted = true;
                   eventSources[0].emit("review-threads");
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const eventTriggeredLoad = threadLoads > loadsBeforeEvent;
+                  const processingStatus = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-state"
+                  ).textContent;
+                  const processingSpinner = Boolean(document.querySelector(
+                    ".review-thread-card.is-current .review-thread-spinner"
+                  ));
+                  assistantReplyAvailable = true;
+                  eventSources[0].emit("review-threads");
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const answeredStatus = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-state"
+                  ).textContent;
+                  const answeredSpinner = Boolean(document.querySelector(
+                    ".review-thread-card.is-current .review-thread-spinner"
+                  ));
+                  const assistantReply = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-message.is-assistant"
+                  ).textContent;
                   const reportContentListenerInstalled = eventSources[0].listeners.has(
                     "report-content"
                   );
@@ -483,6 +505,12 @@ class BrowserSmokeTests(unittest.TestCase):
                     queuedCreationLocked,
                     queuedEditorBlocked,
                     queuedStatus,
+                    waitingStatus,
+                    waitingSpinner,
+                    processingStatus,
+                    processingSpinner,
+                    answeredStatus,
+                    answeredSpinner,
                     renderedThread,
                     stableThreadNode,
                     renderedUserReply,
@@ -535,6 +563,12 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertFalse(result.get("queuedCreationLocked"), result)
         self.assertFalse(result.get("queuedEditorBlocked"), result)
         self.assertIn("automatic delivery", result.get("queuedStatus", ""))
+        self.assertEqual("Waiting for agent", result.get("waitingStatus"))
+        self.assertTrue(result.get("waitingSpinner"), result)
+        self.assertEqual("Agent is processing", result.get("processingStatus"))
+        self.assertTrue(result.get("processingSpinner"), result)
+        self.assertEqual("Answered", result.get("answeredStatus"))
+        self.assertFalse(result.get("answeredSpinner"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertFalse(result.get("stableThreadNode"), result)
         self.assertTrue(result.get("renderedUserReply"), result)
@@ -811,7 +845,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   }
                   for (
                     let attempt = 0;
-                    attempt < 50 && !document.querySelector(".review-thread-card.is-current");
+                    attempt < 50 && document.querySelector("[data-review-action='retry-draft']");
                     attempt += 1
                   ) {
                     await new Promise(resolve => setTimeout(resolve, 20));
@@ -1212,7 +1246,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   }
                   for (
                     let attempt = 0;
-                    attempt < 50 && document.querySelector("[data-review-action='retry-draft']");
+                    attempt < 50 && !document.querySelector(".review-thread-card.is-current");
                     attempt += 1
                   ) {
                     await new Promise(resolve => setTimeout(resolve, 20));
@@ -1256,7 +1290,10 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertEqual(3, result.get("overviewCount"), result)
         self.assertIn("Relocated duplicate", result.get("overviewText", ""))
         self.assertIn("Partially stale targets", result.get("overviewText", ""))
-        self.assertIn("resolved · Partially outdated", result.get("overviewText", ""))
+        self.assertIn(
+            "Resolved · Agent is processing · Partially outdated",
+            result.get("overviewText", ""),
+        )
         self.assertIn("Fully stale targets", result.get("overviewText", ""))
         self.assertTrue(result.get("resolvedOverviewGrey"), result)
         self.assertTrue(result.get("focusedPartial"), result)

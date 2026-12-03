@@ -910,6 +910,24 @@ def review_feedback_script() -> str:
     return threadTargets(thread).map(targetLabel).join(" · ");
   }
 
+  function threadProgress(thread) {
+    const messages = thread.messages || [];
+    const latest = messages.length ? messages[messages.length - 1] : null;
+    const queuedReply = latest
+      && latest.author === "user"
+      && latest.delivery_status === "queued";
+    if (thread.delivery_status === "queued" || queuedReply) {
+      return {state: "queued", label: "Waiting for agent", busy: true};
+    }
+    if (latest && latest.author === "user") {
+      return {state: "processing", label: "Agent is processing", busy: true};
+    }
+    if (latest && latest.author === "assistant") {
+      return {state: "answered", label: "Answered", busy: false};
+    }
+    return {state: "open", label: "Open", busy: false};
+  }
+
   function threadCard(thread, positionState) {
     const card = document.createElement("div");
     card.className = `review-thread-card is-${thread.status} is-${positionState}`;
@@ -921,9 +939,21 @@ def review_feedback_script() -> str:
     const location = document.createElement("strong");
     location.textContent = `${threadPositionLabel(positionState)} · ${threadLocationLabel(thread)}`;
     const state = document.createElement("span");
-    state.className = "review-thread-state";
-    const delivery = thread.delivery_status === "queued" ? " · queued" : "";
-    state.textContent = `${thread.status}${delivery}`;
+    const progress = threadProgress(thread);
+    state.className = `review-thread-state is-${progress.state}`;
+    state.setAttribute("role", "status");
+    state.setAttribute("aria-live", "polite");
+    if (progress.busy) {
+      const spinner = document.createElement("span");
+      spinner.className = "review-thread-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      state.append(spinner);
+    }
+    const stateText = document.createElement("span");
+    stateText.textContent = thread.status === "resolved"
+      ? `Resolved · ${progress.label}`
+      : progress.label;
+    state.append(stateText);
     head.append(location, state);
     const messages = document.createElement("div");
     messages.className = "review-thread-messages";
@@ -1001,8 +1031,11 @@ def review_feedback_script() -> str:
       location.textContent = threadLocationLabel(entry.thread);
       const status = document.createElement("span");
       status.className = "review-thread-overview-status";
-      const delivery = entry.thread.delivery_status === "queued" ? " · queued" : "";
-      status.textContent = `${entry.thread.status}${delivery} · ${threadPositionLabel(entry.position.state)}`;
+      const progress = threadProgress(entry.thread);
+      const threadState = entry.thread.status === "resolved"
+        ? `Resolved · ${progress.label}`
+        : progress.label;
+      status.textContent = `${threadState} · ${threadPositionLabel(entry.position.state)}`;
       const messages = entry.thread.messages || [];
       const latest = document.createElement("span");
       latest.className = "review-thread-overview-preview";

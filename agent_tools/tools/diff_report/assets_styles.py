@@ -304,7 +304,10 @@ def stylesheet() -> str:
     .review-thread-overview-preview { grid-column: 1 / -1; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
     .review-thread-overview-empty { margin: 0; color: var(--muted); }
     .review-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; color: var(--link); font-size: 13px; }
-    .review-thread-state { color: var(--muted); font-weight: 750; text-transform: capitalize; }
+    .review-thread-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 750; }
+    .review-thread-state.is-processing { color: var(--link); }
+    .review-thread-spinner { width: 11px; height: 11px; box-sizing: border-box; border: 2px solid color-mix(in srgb, currentColor 28%, transparent); border-top-color: currentColor; border-radius: 50%; animation: review-thread-spin .8s linear infinite; }
+    @keyframes review-thread-spin { to { transform: rotate(360deg); } }
     .review-thread-messages { display: grid; gap: 8px; }
     .review-thread-message { display: grid; grid-template-columns: 36px minmax(0, 1fr); gap: 8px; white-space: pre-wrap; font-size: 14px; line-height: 1.45; }
     .review-thread-message.is-assistant { padding-top: 8px; border-top: 1px solid var(--border); }
@@ -1007,7 +1010,7 @@ def stylesheet() -> str:
     @keyframes story-target-flash { 0% { box-shadow: 0 0 0 0 rgba(9,105,218,.75), inset 0 0 0 3px rgba(9,105,218,.8); filter: saturate(1.28) brightness(1.03); } 55% { box-shadow: 0 0 0 10px rgba(9,105,218,.22), inset 0 0 0 2px rgba(9,105,218,.5); filter: saturate(1.12) brightness(1.01); } 100% { box-shadow: 0 0 0 16px rgba(9,105,218,0), inset 0 0 0 0 rgba(9,105,218,0); filter: saturate(1) brightness(1); } }
     @keyframes code-target-overlay-flash { 0% { opacity: 1; transform: scale(1.004); box-shadow: 0 0 0 0 rgba(9,105,218,.42), 0 0 0 2px rgba(9,105,218,.32); } 70% { opacity: .96; box-shadow: 0 0 0 8px rgba(9,105,218,.18), 0 0 0 2px rgba(9,105,218,.22); } 100% { opacity: 0; transform: scale(1); box-shadow: 0 0 0 12px rgba(9,105,218,0), 0 0 0 0 rgba(9,105,218,0); } }
     @media (prefers-reduced-motion: reduce) {
-      .story-target-flash, .code-target-flash-overlay { animation: none; }
+      .story-target-flash, .code-target-flash-overlay, .review-thread-spinner { animation: none; }
     }
     @media (min-width: 1800px) {
       :root {
