@@ -845,7 +845,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   }
                   for (
                     let attempt = 0;
-                    attempt < 50 && document.querySelector("[data-review-action='retry-draft']");
+                    attempt < 50 && !document.querySelector(".review-thread-card.is-current");
                     attempt += 1
                   ) {
                     await new Promise(resolve => setTimeout(resolve, 20));
@@ -1246,7 +1246,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   }
                   for (
                     let attempt = 0;
-                    attempt < 50 && !document.querySelector(".review-thread-card.is-current");
+                    attempt < 50 && document.querySelector("[data-review-action='retry-draft']");
                     attempt += 1
                   ) {
                     await new Promise(resolve => setTimeout(resolve, 20));
