@@ -451,7 +451,7 @@ class WorkspaceGtkGui:
         self._updating_task_context_checks = False
         self.ai_agent_page: Gtk.Box | None = None
         self.ai_agent_tab_label: Gtk.Label | None = None
-        self.ai_agent_terminal_box: Gtk.Box | None = None
+        self.ai_agent_terminal_box: Gtk.Stack | None = None
         self.ai_agent_placeholder: Gtk.Label | None = None
         self.ai_debug_page: Gtk.Widget | None = None
         self.ai_debug_store: Gtk.ListStore | None = None
@@ -837,10 +837,11 @@ class WorkspaceGtkGui:
             control_row.pack_start(self.run_ai_agent_button, True, True, 0)
             self.reset_ai_agent_button = self._button("reset_ai_agent_session", self.reset_ai_agent_session)
             control_row.pack_start(self.reset_ai_agent_button, False, False, 0)
-            self.ai_agent_terminal_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.ai_agent_terminal_box = Gtk.Stack()
             self.ai_agent_placeholder = Gtk.Label(label="")
             self.ai_agent_placeholder.set_xalign(0)
-            self.ai_agent_terminal_box.pack_start(self.ai_agent_placeholder, True, True, 0)
+            self.ai_agent_terminal_box.add_named(self.ai_agent_placeholder, "placeholder")
+            self.ai_agent_terminal_box.set_visible_child(self.ai_agent_placeholder)
             page.pack_start(self.ai_agent_terminal_box, True, True, 0)
             self.ai_agent_page = page
         if self.console_notebook.page_num(self.ai_agent_page) < 0:
@@ -893,20 +894,41 @@ class WorkspaceGtkGui:
     def _set_ai_agent_terminal_page(self, page: Gtk.Widget) -> None:
         if self.ai_agent_terminal_box is None:
             return
-        for child in list(self.ai_agent_terminal_box.get_children()):
-            self.ai_agent_terminal_box.remove(child)
-        self.ai_agent_terminal_box.pack_start(page, True, True, 0)
+        if page not in self.ai_agent_terminal_box.get_children():
+            self.ai_agent_terminal_box.add_named(page, f"session-{id(page)}")
         self.ai_agent_terminal_box.show_all()
+        self.ai_agent_terminal_box.set_visible_child(page)
+        self._detach_hidden_exited_agent_terminal_pages()
 
     def _clear_ai_agent_terminal_page(self) -> None:
         if self.ai_agent_terminal_box is None:
             return
-        for child in list(self.ai_agent_terminal_box.get_children()):
-            self.ai_agent_terminal_box.remove(child)
-        self.ai_agent_placeholder = Gtk.Label(label="")
-        self.ai_agent_placeholder.set_xalign(0)
-        self.ai_agent_terminal_box.pack_start(self.ai_agent_placeholder, True, True, 0)
+        self.ai_agent_terminal_box.set_visible_child(self.ai_agent_placeholder)
+        self._detach_hidden_exited_agent_terminal_pages()
         self.ai_agent_terminal_box.show_all()
+
+    def _detach_hidden_exited_agent_terminal_pages(self) -> None:
+        stack = getattr(self, "ai_agent_terminal_box", None)
+        if stack is None:
+            return
+        visible = stack.get_visible_child()
+        for session in getattr(self, "terminal_sessions", {}).values():
+            if (
+                session_is_agent(session_kind=session.kind)
+                and session.exited
+                and session.page is not visible
+                and session.page in stack.get_children()
+            ):
+                stack.remove(session.page)
+
+    def _detach_agent_terminal_page(self, session: TerminalSession) -> None:
+        stack = getattr(self, "ai_agent_terminal_box", None)
+        if stack is None or session.page not in stack.get_children():
+            return
+        was_visible = stack.get_visible_child() is session.page
+        stack.remove(session.page)
+        if was_visible:
+            stack.set_visible_child(self.ai_agent_placeholder)
 
     def _add_framed_action_group(self, parent: Gtk.Box, title: str, *, expand: bool) -> Gtk.Box:
         frame = Gtk.Frame(label=title)
@@ -5574,6 +5596,8 @@ class WorkspaceGtkGui:
         session.permission_pending = False
         session.permission_signature = None
         session.ignored_permission_signature = None
+        if session_is_agent(session_kind=session.kind):
+            self._detach_hidden_exited_agent_terminal_pages()
         if session.run_id is not None:
             clear_task_active_agent_run(
                 self._task_for_path(session.task_path),
@@ -5958,14 +5982,8 @@ class WorkspaceGtkGui:
         if page_num >= 0:
             self.console_notebook.remove_page(page_num)
         else:
-            ai_agent_terminal_box = getattr(self, "ai_agent_terminal_box", None)
-            if (
-                session_is_agent(session_kind=session.kind)
-                and ai_agent_terminal_box is not None
-                and session.page in ai_agent_terminal_box.get_children()
-            ):
-                ai_agent_terminal_box.remove(session.page)
-                self._clear_ai_agent_terminal_page()
+            if session_is_agent(session_kind=session.kind):
+                self._detach_agent_terminal_page(session)
         self.terminal_sessions.pop(session.session_id, None)
         if self.last_active_terminal_by_task.get(session.task_path) == session.session_id:
             self.last_active_terminal_by_task.pop(session.task_path, None)
@@ -6560,9 +6578,13 @@ class WorkspaceGtkGui:
             if task is None:
                 return None
             ai_agent_terminal_box = getattr(self, "ai_agent_terminal_box", None)
-            children = ai_agent_terminal_box.get_children() if ai_agent_terminal_box is not None else []
+            visible = (
+                ai_agent_terminal_box.get_visible_child()
+                if ai_agent_terminal_box is not None
+                else None
+            )
             for session in self._current_task_terminal_sessions(task):
-                if session_is_agent(session_kind=session.kind) and session.page in children:
+                if session_is_agent(session_kind=session.kind) and session.page is visible:
                     return session
             return None
         for session in self.terminal_sessions.values():

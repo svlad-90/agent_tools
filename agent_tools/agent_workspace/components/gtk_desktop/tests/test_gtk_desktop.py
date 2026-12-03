@@ -29,6 +29,72 @@ def _drain_gtk_events() -> None:
         Gtk.main_iteration_do(False)
 
 
+def test_gtk_keeps_background_agent_terminal_pages_attached() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.ai_agent_terminal_box = Gtk.Stack()
+    gui.ai_agent_placeholder = Gtk.Label(label="")
+    gui.ai_agent_terminal_box.add_named(gui.ai_agent_placeholder, "placeholder")
+    first = Gtk.Box()
+    second = Gtk.Box()
+    task_path = Path("/tmp/task")
+    first_session = TerminalSession(1, task_path, "codex", object(), first)  # type: ignore[arg-type]
+    second_session = TerminalSession(2, task_path, "claude", object(), second)  # type: ignore[arg-type]
+    gui.terminal_sessions = {1: first_session, 2: second_session}
+
+    gui._set_ai_agent_terminal_page(first)
+    gui._set_ai_agent_terminal_page(second)
+
+    assert first.get_parent() is gui.ai_agent_terminal_box
+    assert second.get_parent() is gui.ai_agent_terminal_box
+    assert gui.ai_agent_terminal_box.get_visible_child() is second
+
+    gui._clear_ai_agent_terminal_page()
+
+    assert first.get_parent() is gui.ai_agent_terminal_box
+    assert second.get_parent() is gui.ai_agent_terminal_box
+    assert gui.ai_agent_terminal_box.get_visible_child() is gui.ai_agent_placeholder
+
+
+def test_gtk_detaches_exited_agent_page_only_after_it_is_hidden() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.ai_agent_terminal_box = Gtk.Stack()
+    gui.ai_agent_placeholder = Gtk.Label(label="")
+    gui.ai_agent_terminal_box.add_named(gui.ai_agent_placeholder, "placeholder")
+    exited_page = Gtk.Box()
+    running_page = Gtk.Box()
+    task_path = Path("/tmp/task")
+    exited = TerminalSession(1, task_path, "codex", object(), exited_page)  # type: ignore[arg-type]
+    exited.exited = True
+    running = TerminalSession(2, task_path, "claude", object(), running_page)  # type: ignore[arg-type]
+    gui.terminal_sessions = {1: exited, 2: running}
+
+    gui._set_ai_agent_terminal_page(exited_page)
+
+    assert exited_page.get_parent() is gui.ai_agent_terminal_box
+
+    gui._set_ai_agent_terminal_page(running_page)
+
+    assert exited_page.get_parent() is None
+    assert running_page.get_parent() is gui.ai_agent_terminal_box
+    assert gui.ai_agent_terminal_box.get_visible_child() is running_page
+
+
+def test_gtk_detaching_visible_agent_page_selects_placeholder() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.ai_agent_terminal_box = Gtk.Stack()
+    gui.ai_agent_placeholder = Gtk.Label(label="")
+    gui.ai_agent_terminal_box.add_named(gui.ai_agent_placeholder, "placeholder")
+    page = Gtk.Box()
+    session = TerminalSession(1, Path("/tmp/task"), "codex", object(), page)  # type: ignore[arg-type]
+    gui.terminal_sessions = {1: session}
+    gui._set_ai_agent_terminal_page(page)
+
+    gui._detach_agent_terminal_page(session)
+
+    assert page.get_parent() is None
+    assert gui.ai_agent_terminal_box.get_visible_child() is gui.ai_agent_placeholder
+
+
 def test_gtk_review_feedback_terminal_input_uses_safe_bracketed_paste() -> None:
     value = _review_feedback_terminal_input("first\r\nsecond\x1b[201~\x00")
 
