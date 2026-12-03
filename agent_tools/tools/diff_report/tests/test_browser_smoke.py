@@ -1197,9 +1197,8 @@ class BrowserSmokeTests(unittest.TestCase):
                   mouse(newNumber(2), "mouseup", {buttons: 0});
                   document.querySelector("[data-review-action='comment-selection']").click();
                   document.querySelector(".review-editor-input").value = "Check hunk context.";
-                  document.querySelector("[data-review-action='save']").click();
                   window.agentWorkspaceDiffFeedbackServer.data.capabilities = ["review_feedback"];
-                  document.querySelector("[data-review-action='send']").click();
+                  document.querySelector("[data-review-action='save']").click();
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const rangeDowngradeBlocked = !submission && document.querySelector(
                     ".review-submit-status"
@@ -1207,13 +1206,13 @@ class BrowserSmokeTests(unittest.TestCase):
                   window.agentWorkspaceDiffFeedbackServer.data.capabilities.push(
                     "review_feedback_multi_target"
                   );
-                  document.querySelector("[data-review-action='send']").click();
+                  document.querySelector("[data-review-action='retry-draft']").click();
                   for (let attempt = 0; attempt < 50 && !submission; attempt += 1) {
                     await new Promise(resolve => setTimeout(resolve, 20));
                   }
                   for (
                     let attempt = 0;
-                    attempt < 50 && document.querySelector("[data-review-action='send']").disabled;
+                    attempt < 50 && document.querySelector("[data-review-action='retry-draft']");
                     attempt += 1
                   ) {
                     await new Promise(resolve => setTimeout(resolve, 20));
