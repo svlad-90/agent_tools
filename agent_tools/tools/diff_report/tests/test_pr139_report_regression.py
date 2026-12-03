@@ -363,7 +363,7 @@ class Pr139ReportRegressionTests(unittest.TestCase):
 	            "requestExtraPaint(modal)",
 	            "requestExtraPaint(document.body)",
 	            "function updateStoryPager(ensureActive, scrollBehavior)",
-            "function initReviewNavActiveComment()",
+            "function initReviewNavActiveComment(signal, scheduleInitialUpdate)",
             'document.querySelectorAll(".review-comment[id][data-comment-file]")',
             ".review-nav-comments a.is-current-comment",
             "data-review-comment-link",
