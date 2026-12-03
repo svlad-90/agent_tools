@@ -275,6 +275,174 @@ def complete_review_feedback_submission(
         raise RuntimeError("feedback delivery state could not be updated")
 
 
+def claim_queued_review_feedback_request(
+    request: ReviewFeedbackRequest,
+) -> ReviewFeedbackDelivery | None:
+    database_path = request.task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    with _open_database(database_path) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+        if isinstance(request, ReviewFeedbackSubmission):
+            updated = connection.execute(
+                """
+                UPDATE submissions
+                SET delivery_status = 'accepted', destination = NULL, error = NULL
+                WHERE id = ? AND delivery_status = 'queued'
+                """,
+                (request.submission_id,),
+            ).rowcount
+            row = connection.execute(
+                "SELECT delivery_status, destination, error FROM submissions WHERE id = ?",
+                (request.submission_id,),
+            ).fetchone()
+        else:
+            updated = connection.execute(
+                """
+                UPDATE review_messages
+                SET delivery_status = 'accepted', destination = NULL, error = NULL
+                WHERE id = ? AND thread_id = ? AND author = 'user'
+                  AND delivery_status = 'queued' AND deleted_at IS NULL
+                """,
+                (request.message_id, request.thread_id),
+            ).rowcount
+            row = connection.execute(
+                """
+                SELECT delivery_status, destination, error FROM review_messages
+                WHERE id = ? AND thread_id = ? AND author = 'user'
+                  AND deleted_at IS NULL
+                """,
+                (request.message_id, request.thread_id),
+            ).fetchone()
+    if updated == 1:
+        return None
+    if row is None:
+        raise RuntimeError("queued review feedback request disappeared")
+    status = "queued" if row["delivery_status"] == "accepted" else str(row["delivery_status"])
+    return ReviewFeedbackDelivery(status, row["destination"], row["error"])
+
+
+def complete_review_feedback_request(
+    request: ReviewFeedbackRequest,
+    delivery: ReviewFeedbackDelivery,
+) -> None:
+    if isinstance(request, ReviewFeedbackSubmission):
+        complete_review_feedback_submission(request, delivery)
+    else:
+        complete_user_review_thread_reply(request, delivery)
+
+
+def queued_review_feedback_requests(
+    workspace: Path,
+    recovery_cutoff: str,
+) -> tuple[ReviewFeedbackRequest, ...]:
+    requests: list[ReviewFeedbackRequest] = []
+    for database_path in workspace.glob(
+        f"tasks/*/report/diff/{REVIEW_FEEDBACK_DATABASE_FILE}"
+    ):
+        try:
+            requests.extend(_queued_requests_from_database(database_path, recovery_cutoff))
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+    return tuple(requests)
+
+
+def _queued_requests_from_database(
+    database_path: Path,
+    recovery_cutoff: str,
+) -> tuple[ReviewFeedbackRequest, ...]:
+    requests: list[ReviewFeedbackRequest] = []
+    task_path = database_path.parents[2]
+    with _open_database(database_path) as connection:
+        connection.row_factory = sqlite3.Row
+        _create_schema(connection)
+        connection.execute(
+            """
+            UPDATE submissions SET delivery_status = 'queued'
+            WHERE delivery_status = 'accepted' AND submitted_at < ?
+            """,
+            (recovery_cutoff,),
+        )
+        connection.execute(
+            """
+            UPDATE review_messages SET delivery_status = 'queued'
+            WHERE delivery_status = 'accepted' AND created_at < ?
+            """,
+            (recovery_cutoff,),
+        )
+        for row in connection.execute(
+            """
+            SELECT id, submitted_at, task, report, items_json, prompt
+            FROM submissions WHERE delivery_status = 'queued'
+            ORDER BY submitted_at, id
+            """
+        ):
+            raw_items = json.loads(row["items_json"])
+            if not isinstance(raw_items, list):
+                raise ValueError("stored feedback items must be a list")
+            report = str(row["report"])
+            requests.append(
+                ReviewFeedbackSubmission(
+                    submission_id=str(row["id"]),
+                    submitted_at=str(row["submitted_at"]),
+                    task=str(row["task"]),
+                    task_path=task_path,
+                    report=report,
+                    report_path=task_path / report,
+                    items=tuple(_stored_feedback_item(item) for item in raw_items),
+                    prompt=str(row["prompt"]),
+                )
+            )
+        reply_rows = connection.execute(
+            """
+            SELECT messages.id, messages.thread_id, messages.body,
+                   threads.report, submissions.task
+            FROM review_messages AS messages
+            JOIN review_threads AS threads ON threads.id = messages.thread_id
+            JOIN submissions ON submissions.id = threads.submission_id
+            WHERE messages.author = 'user'
+              AND messages.delivery_status = 'queued'
+              AND messages.deleted_at IS NULL
+              AND threads.deleted_at IS NULL
+            ORDER BY messages.created_at, messages.id
+            """
+        ).fetchall()
+        for row in reply_rows:
+            messages = connection.execute(
+                """
+                SELECT author, body FROM review_messages
+                WHERE thread_id = ? AND deleted_at IS NULL
+                ORDER BY created_at, id
+                """,
+                (row["thread_id"],),
+            ).fetchall()
+            task = str(row["task"])
+            report = str(row["report"])
+            message_id = str(row["id"])
+            thread_id = str(row["thread_id"])
+            requests.append(
+                ReviewThreadReply(
+                    message_id=message_id,
+                    thread_id=thread_id,
+                    task=task,
+                    task_path=task_path,
+                    report=report,
+                    report_path=task_path / report,
+                    body=str(row["body"]),
+                    prompt=_format_user_review_reply_prompt(
+                        task,
+                        report,
+                        thread_id,
+                        message_id,
+                        (
+                            (str(message["author"]), str(message["body"]))
+                            for message in messages
+                        ),
+                    ),
+                )
+            )
+    return tuple(requests)
+
+
 def _database_path(submission: ReviewFeedbackSubmission) -> Path:
     return submission.task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
 
@@ -753,23 +921,12 @@ def accept_user_review_thread_reply(
         ).fetchall()
         if inserted:
             _bump_review_revision(connection, report)
-    prompt_lines = [
-        f"Follow-up in diff report review thread {thread_id} ({report}):",
-        "",
-        "Conversation:",
-    ]
-    for message in messages:
-        label = "Assistant" if message["author"] == "assistant" else "User"
-        prompt_lines.append(f"{label}: {message['body']}")
-    prompt_lines.extend(
-        [
-            "",
-            "Please address the latest user reply. Record your answer with the Workspace MCP "
-            f"tool diff_report_review_reply using task {task}, Thread ID {thread_id}, and "
-            "Assistant Reply ID "
-            f"{_review_assistant_reply_id(thread_id, f'message:{message_id}')} as reply_id. "
-            "Do not resolve the thread; that decision belongs to the user.",
-        ]
+    prompt = _format_user_review_reply_prompt(
+        task,
+        report,
+        thread_id,
+        message_id,
+        ((str(message["author"]), str(message["body"])) for message in messages),
     )
     reply = ReviewThreadReply(
         message_id=message_id,
@@ -779,12 +936,41 @@ def accept_user_review_thread_reply(
         report=report,
         report_path=report_path,
         body=body,
-        prompt="\n".join(prompt_lines),
+        prompt=prompt,
     )
     if inserted:
         return reply, None
     status = "queued" if row["delivery_status"] == "accepted" else str(row["delivery_status"])
     return reply, ReviewFeedbackDelivery(status, row["destination"], row["error"])
+
+
+def _format_user_review_reply_prompt(
+    task: str,
+    report: str,
+    thread_id: str,
+    message_id: str,
+    messages: Iterable[tuple[str, str]],
+) -> str:
+    prompt_lines = [
+        f"Follow-up in diff report review thread {thread_id} ({report}):",
+        "",
+        "Conversation:",
+    ]
+    for author, message_body in messages:
+        label = "Assistant" if author == "assistant" else "User"
+        prompt_lines.append(f"{label}: {message_body}")
+    prompt_lines.extend(
+        [
+            "",
+            "Please address the latest user reply.",
+            f"Record your answer with the Workspace MCP tool diff_report_review_reply using task "
+            f"{task}, Thread ID {thread_id}, and "
+            "Assistant Reply ID "
+            f"{_review_assistant_reply_id(thread_id, f'message:{message_id}')} as reply_id. "
+            "Do not resolve the thread; that decision belongs to the user.",
+        ]
+    )
+    return "\n".join(prompt_lines)
 
 
 def complete_user_review_thread_reply(

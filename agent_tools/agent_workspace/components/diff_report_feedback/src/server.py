@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from datetime import timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
@@ -25,6 +27,8 @@ from .review_feedback import ReviewFeedbackDelivery
 from .review_feedback import ReviewFeedbackConflictError
 from .review_feedback import ReviewFeedbackSink
 from .review_feedback import ReviewFeedbackSubmission
+from .review_feedback import ReviewFeedbackRequest
+from .review_feedback import ReviewThreadReply
 from .review_feedback import ReviewReportTooLargeError
 from .review_feedback import ReviewThreadNotFoundError
 from .review_feedback import accept_review_feedback_submission
@@ -32,13 +36,16 @@ from .review_feedback import accept_user_review_thread_reply
 from .review_feedback import authorized_review_report
 from .review_feedback import authorized_review_report_content
 from .review_feedback import complete_review_feedback_submission
+from .review_feedback import complete_review_feedback_request
 from .review_feedback import complete_user_review_thread_reply
+from .review_feedback import claim_queued_review_feedback_request
 from .review_feedback import list_review_threads
 from .review_feedback import review_feedback_submission
 from .review_feedback import review_feedback_thread_ids
 from .review_feedback import review_report_version
 from .review_feedback import review_report_revision
 from .review_feedback import update_review_thread
+from .review_feedback import queued_review_feedback_requests
 
 
 DIFF_REPORT_FEEDBACK_CAPABILITIES = (
@@ -71,6 +78,7 @@ class DiffReportFeedbackServerHandle:
         return f"http://{self.host}:{self.port}"
 
     def stop(self) -> None:
+        self.server.review_retries.close()
         self.server.review_events.close()
         self.server.shutdown()
         self.server.server_close()
@@ -91,6 +99,11 @@ class DiffReportFeedbackServer(ThreadingHTTPServer):
         self.capabilities = DIFF_REPORT_FEEDBACK_CAPABILITIES
         self.review_feedback_sink = review_feedback_sink
         self.review_events = ReviewEventHub()
+        self.review_retries = ReviewFeedbackRetryWorker(
+            self.workspace,
+            review_feedback_sink,
+            self.review_events,
+        )
 
 
 class ReviewEventHub:
@@ -147,6 +160,135 @@ class ReviewEventHub:
             )
             return self._versions.get(key, 0), self._closed
 
+
+class ReviewFeedbackRetryWorker:
+    _INTERVAL_SECONDS = 1.0
+
+    def __init__(
+        self,
+        workspace: Path,
+        sink: ReviewFeedbackSink | None,
+        review_events: ReviewEventHub,
+    ) -> None:
+        self._workspace = workspace
+        self._sink = sink
+        self._review_events = review_events
+        self._condition = threading.Condition()
+        self._pending: dict[tuple[str, str], ReviewFeedbackRequest] = {}
+        self._completion_pending: dict[tuple[str, str], ReviewFeedbackDelivery] = {}
+        self._closed = False
+        self._recovery_cutoff = datetime.now(timezone.utc).isoformat()
+        self._thread: threading.Thread | None = None
+        if sink is not None:
+            self._thread = threading.Thread(
+                target=self._run,
+                name="diff-review-retry",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def enqueue(self, request: ReviewFeedbackRequest) -> None:
+        if self._sink is None:
+            return
+        with self._condition:
+            if self._closed:
+                return
+            self._pending[self._request_key(request)] = request
+            self._condition.notify_all()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        if self._thread is not None:
+            self._thread.join()
+
+    def _run(self) -> None:
+        try:
+            recovered = queued_review_feedback_requests(
+                self._workspace,
+                self._recovery_cutoff,
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            recovered = ()
+        with self._condition:
+            for request in recovered:
+                self._pending[self._request_key(request)] = request
+        while True:
+            with self._condition:
+                while not self._closed and not self._pending:
+                    self._condition.wait()
+                if self._closed:
+                    return
+                self._condition.wait(timeout=self._INTERVAL_SECONDS)
+                if self._closed:
+                    return
+                pending = tuple(self._pending.values())
+            for request in pending:
+                self._retry(request)
+
+    def _retry(self, request: ReviewFeedbackRequest) -> None:
+        key = self._request_key(request)
+        with self._condition:
+            completion = self._completion_pending.get(key)
+        if completion is not None:
+            self._complete(request, completion)
+            return
+        try:
+            previous = claim_queued_review_feedback_request(request)
+        except (OSError, RuntimeError, sqlite3.Error):
+            return
+        if previous is not None:
+            if previous.status != "queued":
+                self._remove(request)
+            return
+        sink = self._sink
+        if sink is None:
+            return
+        try:
+            delivery = sink(request)
+        except Exception as error:  # noqa: BLE001 - the durable queue is the fallback boundary.
+            delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
+        if delivery.status not in {"delivered", "queued"}:
+            delivery = ReviewFeedbackDelivery(
+                status="queued",
+                error=f"unsupported delivery status: {delivery.status}",
+            )
+        self._complete(request, delivery)
+
+    def _complete(
+        self,
+        request: ReviewFeedbackRequest,
+        delivery: ReviewFeedbackDelivery,
+    ) -> None:
+        key = self._request_key(request)
+        with self._condition:
+            if self._closed:
+                return
+            try:
+                complete_review_feedback_request(request, delivery)
+            except (OSError, RuntimeError, sqlite3.Error):
+                self._completion_pending[key] = delivery
+                return
+            self._completion_pending.pop(key, None)
+            if delivery.status == "delivered":
+                self._pending.pop(key, None)
+        if delivery.status == "delivered":
+            self._review_events.publish(request.report_path)
+
+    def _remove(self, request: ReviewFeedbackRequest) -> None:
+        with self._condition:
+            key = self._request_key(request)
+            self._pending.pop(key, None)
+            self._completion_pending.pop(key, None)
+
+    @staticmethod
+    def _request_key(request: ReviewFeedbackRequest) -> tuple[str, str]:
+        if isinstance(request, ReviewFeedbackSubmission):
+            return str(request.task_path), f"submission:{request.submission_id}"
+        if isinstance(request, ReviewThreadReply):
+            return str(request.task_path), f"reply:{request.message_id}"
+        raise TypeError(f"unsupported review feedback request: {type(request)!r}")
 
 class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
     server: DiffReportFeedbackServer
@@ -269,6 +411,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
+        if delivery.status == "queued":
+            self.server.review_retries.enqueue(submission)
+
         self.server.review_events.publish(submission.report_path)
         self._send_review_feedback_response(submission, delivery, queue_path)
 
@@ -359,6 +504,8 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             except (OSError, RuntimeError, sqlite3.Error) as error:
                 self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
+            if delivery.status == "queued":
+                self.server.review_retries.enqueue(reply)
         else:
             delivery = previous_delivery
 

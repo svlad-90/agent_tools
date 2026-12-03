@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -17,6 +19,18 @@ from agent_tools.agent_workspace.components.diff_report_feedback.api import Revi
 from agent_tools.agent_workspace.components.diff_report_feedback.src import (
     review_feedback as review_feedback_module,
 )
+from agent_tools.agent_workspace.components.diff_report_feedback.src import (
+    server as server_module,
+)
+
+
+def _wait_until(predicate: Callable[[], bool], timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    assert predicate()
 
 
 @pytest.mark.parametrize("raises", [False, True])
@@ -265,8 +279,31 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
         assert f"Thread ID: {response['thread_ids'][0]}" in row[1]
         assert "diff_report_review_reply" in row[1]
         assert row[2] == "queued"
+
+        other_report = tmp_path / "tasks" / "other" / "report" / "diff" / "review.html"
+        other_report.parent.mkdir(parents=True)
+        other_report.write_text(_report_html("other-secret"), encoding="utf-8")
+        other_response = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                **payload,
+                "report": other_report.as_uri(),
+                "report_token": "other-secret",
+            },
+            expected_status=202,
+        )
+        other_queue = tmp_path / other_response["queue"]
     finally:
         handle.stop()
+
+    for database in (queue, other_queue):
+        with sqlite3.connect(database) as connection:
+            connection.execute(
+                "UPDATE submissions SET delivery_status = 'accepted'"
+            )
+    malformed = tmp_path / "tasks" / "broken" / "report" / "diff" / "review-feedback.sqlite3"
+    malformed.parent.mkdir(parents=True)
+    malformed.write_bytes(b"not a sqlite database")
 
     delivered = []
 
@@ -280,6 +317,7 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
         review_feedback_sink=deliver,
     )
     try:
+        _wait_until(lambda: len(delivered) == 2)
         retried = _json_post(
             f"{retry_handle.base_url}/api/v1/review-feedback",
             payload,
@@ -287,7 +325,7 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
         )
         assert retried["status"] == "delivered"
         assert retried["destination"] == "codex:session-8"
-        assert len(delivered) == 1
+        assert {request.task for request in delivered} == {"tasks/sample", "tasks/other"}
     finally:
         retry_handle.stop()
 
@@ -350,6 +388,128 @@ def test_diff_report_feedback_server_delivers_review_feedback_to_sink(tmp_path: 
         handle.stop()
 
 
+def test_diff_report_feedback_retry_does_not_commit_after_shutdown(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    retry_started = threading.Event()
+    release_retry = threading.Event()
+    calls = 0
+
+    def deliver(_request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ReviewFeedbackDelivery(status="queued", error="agent is busy")
+        retry_started.set()
+        release_retry.wait(timeout=5)
+        return ReviewFeedbackDelivery(status="delivered", destination="codex:session-7")
+
+    handle = start_diff_report_feedback_server(
+        tmp_path,
+        port=0,
+        review_feedback_sink=deliver,
+    )
+    response = _json_post(
+        f"{handle.base_url}/api/v1/review-feedback",
+        {
+            "id": str(uuid.uuid4()),
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [
+                {"file": "src/service.py", "line": 11, "side": "new", "text": "Keep this."}
+            ],
+        },
+        expected_status=202,
+    )
+    assert retry_started.wait(timeout=3)
+    stopped = threading.Event()
+
+    def stop_server() -> None:
+        handle.stop()
+        stopped.set()
+
+    stop_thread = threading.Thread(target=stop_server)
+    stop_thread.start()
+    time.sleep(0.05)
+    release_retry.set()
+    stop_thread.join(timeout=3)
+
+    assert stopped.is_set()
+    with sqlite3.connect(tmp_path / response["queue"]) as connection:
+        status = connection.execute(
+            "SELECT delivery_status FROM submissions WHERE id = ?",
+            (response["id"],),
+        ).fetchone()[0]
+    assert status == "accepted"
+
+
+def test_diff_report_feedback_retry_retries_completion_without_redelivery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    deliveries = 0
+    completion_attempts = 0
+    complete = server_module.complete_review_feedback_request
+
+    def deliver(_request):
+        nonlocal deliveries
+        deliveries += 1
+        if deliveries == 1:
+            return ReviewFeedbackDelivery(status="queued", error="agent is busy")
+        return ReviewFeedbackDelivery(status="delivered", destination="codex:session-7")
+
+    def flaky_complete(request, delivery):
+        nonlocal completion_attempts
+        completion_attempts += 1
+        if completion_attempts == 1:
+            raise sqlite3.OperationalError("database is temporarily busy")
+        complete(request, delivery)
+
+    monkeypatch.setattr(server_module, "complete_review_feedback_request", flaky_complete)
+    handle = start_diff_report_feedback_server(
+        tmp_path,
+        port=0,
+        review_feedback_sink=deliver,
+    )
+    try:
+        response = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {
+                "id": str(uuid.uuid4()),
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "items": [
+                    {
+                        "file": "src/service.py",
+                        "line": 11,
+                        "side": "new",
+                        "text": "Keep this.",
+                    }
+                ],
+            },
+            expected_status=202,
+        )
+        database = tmp_path / response["queue"]
+
+        def delivered() -> bool:
+            with sqlite3.connect(database) as connection:
+                row = connection.execute(
+                    "SELECT delivery_status FROM submissions WHERE id = ?",
+                    (response["id"],),
+                ).fetchone()
+            return row is not None and row[0] == "delivered"
+
+        _wait_until(delivered)
+        assert deliveries == 2
+        assert completion_attempts == 2
+    finally:
+        handle.stop()
+
+
 def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path: Path) -> None:
     report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
     report.parent.mkdir(parents=True)
@@ -396,6 +556,7 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             payload,
             expected_status=202,
         )
+        _wait_until(lambda: len(delivered) == 3)
         repeated = _json_post(
             f"{handle.base_url}/api/v1/review-thread/reply",
             payload,
