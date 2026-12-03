@@ -3832,7 +3832,19 @@ class WorkspaceGtkGui:
                 error=f"AI agent for {submission.task} is not at a safe idle prompt",
             )
         session = max(candidates, key=lambda item: (item.started_at, item.session_id))
-        _feed_terminal(session.terminal, _review_feedback_terminal_input(submission.prompt))
+        has_focus = getattr(session.terminal, "has_focus", None)
+        synthesize_focus = (
+            session.kind == "codex"
+            and callable(has_focus)
+            and not bool(has_focus())
+        )
+        _feed_terminal(
+            session.terminal,
+            _review_feedback_terminal_input(
+                submission.prompt,
+                synthesize_focus=synthesize_focus,
+            ),
+        )
         return ReviewFeedbackDelivery(
             "delivered",
             destination=f"{session.kind}:session-{session.session_id}",
@@ -7744,7 +7756,11 @@ def codex_console_command(
     )
 
 
-def _review_feedback_terminal_input(prompt: str) -> str:
+def _review_feedback_terminal_input(
+    prompt: str,
+    *,
+    synthesize_focus: bool = False,
+) -> str:
     sanitized = []
     for character in prompt:
         if character == "\r":
@@ -7754,7 +7770,13 @@ def _review_feedback_terminal_input(prompt: str) -> str:
         else:
             sanitized.append("\ufffd")
     # The leading Escape dismisses a stale TUI menu before the paste and final Enter.
-    return "\x1b\x1b[200~" + "".join(sanitized) + "\x1b[201~\r"
+    terminal_input = "\x1b\x1b[200~" + "".join(sanitized) + "\x1b[201~\r"
+    if not synthesize_focus:
+        return terminal_input
+    # Codex enables xterm focus reporting and may defer synthetic input while its
+    # VTE widget is unfocused. Bracket the automated input with the same reports
+    # VTE sends on a real focus transition without changing the visible GTK tab.
+    return "\x1b[I" + terminal_input + "\x1b[O"
 
 
 def _set_combo_text_choices(combo: Gtk.ComboBoxText, choices: tuple[str, ...], current: str) -> None:

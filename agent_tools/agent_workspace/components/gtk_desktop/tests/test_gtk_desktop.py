@@ -104,17 +104,28 @@ def test_gtk_review_feedback_terminal_input_uses_safe_bracketed_paste() -> None:
     assert value.count("\x1b") == 3
 
 
+def test_gtk_review_feedback_terminal_input_can_bracket_unfocused_codex() -> None:
+    value = _review_feedback_terminal_input("review", synthesize_focus=True)
+
+    assert value == "\x1b[I\x1b\x1b[200~review\x1b[201~\r\x1b[O"
+
+
 def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     task_path = tmp_path / "tasks" / "sample"
     other_task_path = tmp_path / "tasks" / "other"
+
+    class UnfocusedTerminal:
+        def has_focus(self) -> bool:
+            return False
+
     older_terminal = object()
-    newest_terminal = object()
-    older = TerminalSession(1, task_path, "codex", older_terminal, object())  # type: ignore[arg-type]
+    newest_terminal = UnfocusedTerminal()
+    older = TerminalSession(1, task_path, "claude", older_terminal, object())  # type: ignore[arg-type]
     older.started_at = 10
-    newest = TerminalSession(2, task_path, "claude", newest_terminal, object())  # type: ignore[arg-type]
+    newest = TerminalSession(2, task_path, "codex", newest_terminal, object())  # type: ignore[arg-type]
     newest.started_at = 20
     newest.child_pid = 123
     newest.run_id = "run-2"
@@ -126,8 +137,8 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
         task_path: HarnessDebugEvent(
             21_000_000_000,
             task_path,
-            AgentType.CLAUDE,
-            "claude-real-session-id",
+            AgentType.CODEX,
+            "codex-real-session-id",
             "Stop",
             HarnessStatusEvent.STOP_ALLOWED,
             "○",
@@ -158,8 +169,13 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
     delivery = gui._deliver_diff_review_feedback_on_main_thread(submission)
 
     assert delivery.status == "delivered"
-    assert delivery.destination == "claude:session-2"
-    assert fed == [(newest_terminal, "\x1b\x1b[200~Review feedback prompt\x1b[201~\r")]
+    assert delivery.destination == "codex:session-2"
+    assert fed == [
+        (
+            newest_terminal,
+            "\x1b[I\x1b\x1b[200~Review feedback prompt\x1b[201~\r\x1b[O",
+        )
+    ]
 
 
 def test_gtk_queues_diff_review_feedback_with_stale_stop_hook(tmp_path: Path) -> None:
