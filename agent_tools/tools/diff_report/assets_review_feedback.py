@@ -52,6 +52,12 @@ def review_feedback_script() -> str:
       : null;
   }
 
+  function automaticFeedbackDelivery(server) {
+    return Boolean(
+      server && server.data.review_feedback && server.data.review_feedback.delivery === "agent"
+    );
+  }
+
   function unresolvedSubmissionPending() {
     return Boolean(submissionId && drafts.size);
   }
@@ -717,6 +723,7 @@ def review_feedback_script() -> str:
     }
     clearStatus();
     renderDrafts();
+    updateReviewControls();
     maybeReloadUpdatedReport();
   }
 
@@ -1666,6 +1673,7 @@ def review_feedback_script() -> str:
       return;
     }
     const tray = ensureTray();
+    const automaticDelivery = automaticFeedbackDelivery(server);
     sendInFlight = true;
     updateReviewControls();
     setStatus("Sending comment...", false);
@@ -1698,8 +1706,17 @@ def review_feedback_script() -> str:
         renderThreads();
         setStatus("Comment sent to the agent", false);
       } else {
-        submissionQueued = true;
-        setStatus("Agent is busy. Comment queued; Retry remains available.", false);
+        if (automaticDelivery) {
+          drafts.clear();
+          codeSuggestionDrafts.clear();
+          submissionId = null;
+          submissionQueued = false;
+          removeRenderedDrafts();
+          setStatus("Comment queued for automatic delivery", false);
+        } else {
+          submissionQueued = true;
+          setStatus("Agent is busy. Comment queued; Retry remains available.", false);
+        }
       }
       await loadThreads(true);
     } catch (error) {

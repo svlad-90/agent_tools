@@ -90,11 +90,15 @@ class BrowserSmokeTests(unittest.TestCase):
                       ok: true,
                       workspace: workspacePath,
                       capabilities: ["review_feedback", "review_feedback_events"],
+                      review_feedback: {delivery: "agent"},
                     },
                   };
                   window.agentWorkspaceDiffFeedbackServer = {
                     port: 8765,
-                    data: {capabilities: ["review_feedback", "review_feedback_events"]},
+                    data: {
+                      capabilities: ["review_feedback", "review_feedback_events"],
+                      review_feedback: {delivery: "agent"},
+                    },
                   };
                   const submissions = [];
                   const mutations = [];
@@ -103,6 +107,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   let resolveThreadReply = null;
                   let resolveFirstThreadLoad = null;
                   let threadLoads = 0;
+                  let queuedDeliveryCompleted = false;
                   const eventSources = [];
                   class FakeEventSource {
                     static CLOSED = 2;
@@ -181,7 +186,7 @@ class BrowserSmokeTests(unittest.TestCase):
                             context_before: item.context_before,
                             context_after: item.context_after,
                             status: "open",
-                            delivery_status: submissions.length > 1 ? "delivered" : "queued",
+                            delivery_status: queuedDeliveryCompleted ? "delivered" : "queued",
                             messages,
                           }, {
                             id: "10000000-0000-4000-8000-000000000002",
@@ -272,15 +277,6 @@ class BrowserSmokeTests(unittest.TestCase):
                       throw new Error("unexpected fetch: " + url);
                     }
                     submissions.push(JSON.parse(options.body));
-                    if (submissions.length > 1) {
-                      return {
-                        ok: true,
-                        status: 200,
-                        json: async function () {
-                          return {status: "delivered", destination: "codex:session-1"};
-                        },
-                      };
-                    }
                     return new Promise(function (resolve) {
                       resolveSubmit = function () {
                         resolve({
@@ -345,8 +341,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   const queuedStatus = document.querySelector(".review-submit-status").textContent;
                   add.click();
                   const queuedEditorBlocked = !document.querySelector(".review-editor-row");
-                  document.querySelector("[data-review-action='retry-draft']").click();
-                  await new Promise(resolve => setTimeout(resolve, 50));
+                  document.querySelector("[data-review-action='cancel']").click();
                   const submitted = submissions[0];
                   const currentThreadNode = document.querySelector(
                     ".review-thread-card.is-current"
@@ -356,6 +351,7 @@ class BrowserSmokeTests(unittest.TestCase):
                     ".review-thread-card.is-current .review-thread-message.is-assistant"
                   ).textContent;
                   const loadsBeforeEvent = threadLoads;
+                  queuedDeliveryCompleted = true;
                   eventSources[0].emit("review-threads");
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const eventTriggeredLoad = threadLoads > loadsBeforeEvent;
@@ -418,8 +414,53 @@ class BrowserSmokeTests(unittest.TestCase):
                     ".review-thread-card.is-current [data-review-action='delete-thread']"
                   ).click();
                   await new Promise(resolve => setTimeout(resolve, 0));
+                  const deletedThread = !document.querySelector(".review-thread-card.is-current");
+                  const threadReplyStatus = document.querySelector(
+                    ".review-submit-status"
+                  ).textContent;
+                  const outdatedThread = Boolean(document.querySelector(".review-outdated-panel"));
+                  const relocatedThread = Boolean(
+                    document.querySelector(".review-thread-card.is-relocated")
+                  );
+                  const outdatedCount = document.querySelectorAll(
+                    ".review-outdated-panel .review-thread-card"
+                  ).length;
+
+                  delete window.agentWorkspaceDiffFeedbackServer.data.review_feedback;
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+                    detail: window.agentWorkspaceDiffFeedbackServer,
+                  }));
+                  add.click();
+                  const legacyInput = document.querySelector(".review-editor-input");
+                  if (!legacyInput) return {pass: false, reason: "legacy editor did not open"};
+                  legacyInput.value = "Legacy backend comment";
+                  document.querySelector("[data-review-action='save']").click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  resolveSubmit();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const missingMetadataKeepsDraft = Boolean(
+                    document.querySelector(".review-draft-card [data-review-action='retry-draft']")
+                  );
+                  const legacyRemove = document.querySelector(
+                    ".review-draft-card [data-review-action='remove']"
+                  );
+                  if (!legacyRemove) return {pass: false, reason: "legacy draft missing"};
+                  legacyRemove.click();
+
+                  window.agentWorkspaceDiffFeedbackServer.data.review_feedback = {delivery: "queue"};
+                  add.click();
+                  const queueInput = document.querySelector(".review-editor-input");
+                  if (!queueInput) return {pass: false, reason: "queue editor did not open"};
+                  queueInput.value = "Queue-only comment";
+                  document.querySelector("[data-review-action='save']").click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  resolveSubmit();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const queueOnlyKeepsDraft = Boolean(
+                    document.querySelector(".review-draft-card [data-review-action='retry-draft']")
+                  );
                   return {
-                    pass: submissions.length === 2,
+                    pass: submissions.length === 3,
                     pendingText: pending && pending.textContent,
                     file: submitted && submitted.items[0].file,
                     line: submitted && submitted.items[0].line,
@@ -442,7 +483,6 @@ class BrowserSmokeTests(unittest.TestCase):
                     queuedCreationLocked,
                     queuedEditorBlocked,
                     queuedStatus,
-                    sameSubmissionId: submissions[0].id === submissions[1].id,
                     renderedThread,
                     stableThreadNode,
                     renderedUserReply,
@@ -458,15 +498,15 @@ class BrowserSmokeTests(unittest.TestCase):
                     eventSourceUrl: eventSources[0] && eventSources[0].url,
                     assistantReply,
                     resolvedThread,
-                    deletedThread: !document.querySelector(".review-thread-card.is-current"),
+                    missingMetadataKeepsDraft,
+                    queueOnlyKeepsDraft,
+                    deletedThread,
                     mutationActions: mutations.map(item => item.action),
                     threadLoads,
-                    outdatedThread: Boolean(document.querySelector(".review-outdated-panel")),
-                    relocatedThread: Boolean(document.querySelector(".review-thread-card.is-relocated")),
-                    outdatedCount: document.querySelectorAll(
-                      ".review-outdated-panel .review-thread-card"
-                    ).length,
-                    status: document.querySelector(".review-submit-status").textContent,
+                    outdatedThread,
+                    relocatedThread,
+                    outdatedCount,
+                    status: threadReplyStatus,
                   };
                 })()""",
                 await_promise=True,
@@ -488,16 +528,15 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("editorScrollsAfterTenLines"), result)
         self.assertTrue(result.get("lockedDuringSend"), result)
         self.assertFalse(result.get("editorOpenedDuringSend"), result)
-        self.assertTrue(result.get("queuedLockedBeforeThreadLoad"), result)
-        self.assertFalse(result.get("queuedDraftHidden"), result)
+        self.assertFalse(result.get("queuedLockedBeforeThreadLoad"), result)
+        self.assertTrue(result.get("queuedDraftHidden"), result)
         self.assertTrue(result.get("queuedThreadVisible"), result)
         self.assertTrue(result.get("queuedOverviewVisible"), result)
-        self.assertTrue(result.get("queuedCreationLocked"), result)
-        self.assertTrue(result.get("queuedEditorBlocked"), result)
-        self.assertIn("Retry remains available", result.get("queuedStatus", ""))
-        self.assertTrue(result.get("sameSubmissionId"), result)
+        self.assertFalse(result.get("queuedCreationLocked"), result)
+        self.assertFalse(result.get("queuedEditorBlocked"), result)
+        self.assertIn("automatic delivery", result.get("queuedStatus", ""))
         self.assertTrue(result.get("renderedThread"), result)
-        self.assertTrue(result.get("stableThreadNode"), result)
+        self.assertFalse(result.get("stableThreadNode"), result)
         self.assertTrue(result.get("renderedUserReply"), result)
         self.assertTrue(result.get("threadReplyLockedDuringSend"), result)
         self.assertTrue(result.get("reloadDeferredForDraft"), result)
@@ -515,6 +554,8 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertIn("Implemented the requested guard.", result.get("assistantReply", ""))
         self.assertTrue(result.get("resolvedThread"), result)
         self.assertTrue(result.get("deletedThread"), result)
+        self.assertTrue(result.get("missingMetadataKeepsDraft"), result)
+        self.assertTrue(result.get("queueOnlyKeepsDraft"), result)
         self.assertEqual(["resolve", "delete"], result.get("mutationActions"))
         self.assertGreaterEqual(result.get("threadLoads", 0), 4)
         self.assertTrue(result.get("outdatedThread"), result)
