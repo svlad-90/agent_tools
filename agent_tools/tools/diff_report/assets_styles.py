@@ -288,6 +288,8 @@ def stylesheet() -> str:
     .review-draft-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--link); }
     .review-draft-text { white-space: pre-wrap; font-size: 14px; line-height: 1.45; }
     .review-thread-card.is-resolved { border-color: var(--border); background: color-mix(in srgb, var(--muted) 7%, var(--panel)); color: var(--muted); opacity: .88; }
+    .review-thread-card.is-resolved .review-thread-head { margin-bottom: 0; }
+    .review-thread-card.is-resolved .review-thread-actions { margin-top: 2px; }
     .review-thread-card.is-outdated { border-color: var(--comment-border); }
     .review-thread-card.is-partial { border-color: var(--comment-border); }
     .review-thread-card:focus { outline: 3px solid color-mix(in srgb, var(--link) 35%, transparent); outline-offset: 3px; }
@@ -298,8 +300,9 @@ def stylesheet() -> str:
     .review-thread-overview-list { display: grid; gap: 6px; }
     .review-thread-overview-item { display: grid; grid-template-columns: minmax(180px, 1fr) auto; gap: 4px 12px; width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); cursor: pointer; font: 13px/1.35 var(--font-stack); text-align: left; }
     .review-thread-overview-item:hover, .review-thread-overview-item:focus-visible { border-color: var(--link); background: var(--button-hover-bg); outline: none; }
-    .review-thread-overview-item.is-resolved { border-color: color-mix(in srgb, var(--muted) 35%, var(--border)); background: color-mix(in srgb, var(--muted) 8%, var(--panel)); color: var(--muted); }
+    .review-thread-overview-item.is-resolved { border-color: color-mix(in srgb, var(--muted) 35%, var(--border)); background: color-mix(in srgb, var(--muted) 8%, var(--panel)); color: var(--muted); opacity: .78; }
     .review-thread-overview-item.is-resolved:focus-visible { border-color: var(--link); box-shadow: 0 0 0 2px color-mix(in srgb, var(--link) 28%, transparent); }
+    .review-thread-overview-item.is-resolved strong, .review-thread-overview-item.is-resolved .review-thread-overview-preview { color: inherit; }
     .review-thread-overview-item strong { min-width: 0; overflow-wrap: anywhere; color: var(--link); }
     .review-thread-overview-preview { grid-column: 1 / -1; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
     .review-thread-overview-empty { margin: 0; color: var(--muted); }

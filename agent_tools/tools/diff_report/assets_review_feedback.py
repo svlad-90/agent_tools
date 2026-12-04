@@ -997,9 +997,14 @@ def review_feedback_script() -> str:
       "aria-label",
       `Delete review thread at ${thread.file}:${thread.line}`
     );
-    actions.append(reply, stateButton, remove);
-    card.append(head, messages, actions);
-    if (threadReplyDrafts.has(thread.id)) {
+    if (thread.status === "resolved") {
+      actions.append(stateButton, remove);
+      card.append(head, actions);
+    } else {
+      actions.append(reply, stateButton, remove);
+      card.append(head, messages, actions);
+    }
+    if (thread.status !== "resolved" && threadReplyDrafts.has(thread.id)) {
       appendThreadReplyEditor(card, thread.id);
     }
     return card;
@@ -1044,8 +1049,11 @@ def review_feedback_script() -> str:
       list.append(button);
     }
     panel.append(head, list);
+    const summary = document.getElementById("summary-section");
     const firstFile = document.querySelector(".file");
-    if (firstFile) {
+    if (summary) {
+      summary.after(panel);
+    } else if (firstFile) {
       firstFile.before(panel);
     } else {
       const main = document.querySelector("main") || document.body;
@@ -1494,6 +1502,9 @@ def review_feedback_script() -> str:
           thread.status = result.thread.status;
         }
       }
+      if (action === "resolve" || action === "delete") {
+        threadReplyDrafts.delete(threadId);
+      }
       renderThreads();
     } catch (error) {
       setStatus(`Thread update failed: ${error.message || error}`, true);
@@ -1786,6 +1797,53 @@ def review_feedback_script() -> str:
     const draft = card && threadReplyDrafts.get(card.dataset.reviewThreadId);
     if (draft) {
       draft.body = event.target.value;
+    }
+  });
+
+  function insertTextareaLineBreak(textarea) {
+    textarea.setRangeText(
+      "\n",
+      textarea.selectionStart,
+      textarea.selectionEnd,
+      "end"
+    );
+    textarea.dispatchEvent(new Event("input", {bubbles: true}));
+  }
+
+  document.addEventListener("keydown", function (event) {
+    const textarea = event.target;
+    if (!(textarea instanceof HTMLTextAreaElement)) {
+      return;
+    }
+    const isEditor = textarea.classList.contains("review-editor-input");
+    const isReply = textarea.classList.contains("review-thread-reply-input");
+    if ((!isEditor && !isReply) || event.isComposing) {
+      return;
+    }
+    const shiftEnter = event.key === "Enter" && event.shiftKey;
+    const ctrlJ = event.ctrlKey
+      && !event.shiftKey
+      && !event.altKey
+      && !event.metaKey
+      && event.key.toLowerCase() === "j";
+    if (shiftEnter || ctrlJ) {
+      event.preventDefault();
+      insertTextareaLineBreak(textarea);
+      return;
+    }
+    if (event.key !== "Enter" || event.ctrlKey || event.altKey || event.metaKey) {
+      return;
+    }
+    event.preventDefault();
+    if (isEditor) {
+      saveEditor();
+      return;
+    }
+    const card = textarea.closest(".review-thread-card");
+    const threadId = card && card.dataset.reviewThreadId;
+    const draft = threadId && threadReplyDrafts.get(threadId);
+    if (draft) {
+      sendThreadReply(threadId, draft.id, textarea.value);
     }
   });
 

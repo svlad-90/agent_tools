@@ -52,6 +52,7 @@ class BrowserSmokeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             diff_path = root / "change.patch"
+            comments_path = root / "comments.json"
             output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
             diff_path.write_text(
                 "\n".join(
@@ -73,10 +74,15 @@ class BrowserSmokeTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            comments_path.write_text(
+                json.dumps({"summary": "Review the requested behavior."}),
+                encoding="utf-8",
+            )
             generate_report(
                 output_path=output,
                 title="Review feedback browser smoke",
                 diff_file=diff_path,
+                comments_file=comments_path,
             )
 
             result = _evaluate_in_browser(
@@ -316,8 +322,23 @@ class BrowserSmokeTests(unittest.TestCase):
                   input.dispatchEvent(new Event("input", {bubbles: true}));
                   const maximumEditorHeight = input.getBoundingClientRect().height;
                   const editorScrollsAfterTenLines = getComputedStyle(input).overflowY === "auto";
+                  input.value = "First line";
+                  input.setSelectionRange(input.value.length, input.value.length);
+                  const ctrlJPrevented = !input.dispatchEvent(new KeyboardEvent("keydown", {
+                    key: "j", ctrlKey: true, bubbles: true, cancelable: true,
+                  }));
+                  const ctrlJInsertedLineBreak = input.value === "First line\n";
+                  const shiftEnterPrevented = !input.dispatchEvent(new KeyboardEvent("keydown", {
+                    key: "Enter", shiftKey: true, bubbles: true, cancelable: true,
+                  }));
+                  const shiftEnterInsertedLineBreak = input.value === "First line\n\n";
+                  const ctrlEnterAllowed = input.dispatchEvent(new KeyboardEvent("keydown", {
+                    key: "Enter", ctrlKey: true, bubbles: true, cancelable: true,
+                  }));
                   input.value = "Please keep the old behavior.";
-                  document.querySelector("[data-review-action='save']").click();
+                  const enterSubmitted = !input.dispatchEvent(new KeyboardEvent("keydown", {
+                    key: "Enter", bubbles: true, cancelable: true,
+                  }));
                   const pending = document.querySelector(".review-draft-card");
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const lockedDuringSend = add.disabled
@@ -338,6 +359,8 @@ class BrowserSmokeTests(unittest.TestCase):
                   )).some(function (item) {
                     return item.textContent.includes("Waiting for agent");
                   });
+                  const overviewAfterSummary = document.querySelector("#summary-section")
+                    .nextElementSibling.classList.contains("review-thread-overview");
                   const queuedCreationLocked = add.disabled;
                   const queuedStatus = document.querySelector(".review-submit-status").textContent;
                   add.click();
@@ -414,10 +437,26 @@ class BrowserSmokeTests(unittest.TestCase):
                     ".review-thread-card.is-current [data-review-action='open-thread-reply']"
                   ).click();
                   const threadReplyInput = document.querySelector(".review-thread-reply-input");
+                  threadReplyInput.value = "Reply line";
+                  threadReplyInput.setSelectionRange(
+                    threadReplyInput.value.length, threadReplyInput.value.length
+                  );
+                  const replyCtrlJPrevented = !threadReplyInput.dispatchEvent(new KeyboardEvent(
+                    "keydown",
+                    {key: "j", ctrlKey: true, bubbles: true, cancelable: true}
+                  ));
+                  const replyCtrlJInsertedLineBreak = threadReplyInput.value === "Reply line\n";
+                  const replyShiftEnterPrevented = !threadReplyInput.dispatchEvent(
+                    new KeyboardEvent("keydown", {
+                      key: "Enter", shiftKey: true, bubbles: true, cancelable: true,
+                    })
+                  );
+                  const replyShiftEnterInsertedLineBreak = threadReplyInput.value
+                    === "Reply line\n\n";
                   threadReplyInput.value = "Please add a regression test too.";
-                  document.querySelector(
-                    ".review-thread-card.is-current [data-review-action='send-thread-reply']"
-                  ).click();
+                  const replyEnterSubmitted = !threadReplyInput.dispatchEvent(new KeyboardEvent(
+                    "keydown", {key: "Enter", bubbles: true, cancelable: true}
+                  ));
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const threadReplyLockedDuringSend = threadReplyInput.disabled;
                   resolveThreadReply();
@@ -432,6 +471,18 @@ class BrowserSmokeTests(unittest.TestCase):
                   const resolvedThread = Boolean(
                     document.querySelector(".review-thread-card.is-current.is-resolved")
                   );
+                  const resolvedCard = document.querySelector(
+                    ".review-thread-card.is-current.is-resolved"
+                  );
+                  const resolvedMessagesHidden = !resolvedCard.querySelector(
+                    ".review-thread-messages"
+                  );
+                  const resolvedActions = Array.from(resolvedCard.querySelectorAll(
+                    "[data-review-action]"
+                  )).map(function (item) { return item.textContent; });
+                  const resolvedOverviewMuted = document.querySelector(
+                    ".review-thread-overview-item.is-resolved"
+                  ) !== null;
                   document.querySelector(
                     ".review-thread-card.is-current [data-review-action='delete-thread']"
                   ).click();
@@ -496,12 +547,19 @@ class BrowserSmokeTests(unittest.TestCase):
                     minimumEditorHeight,
                     maximumEditorHeight,
                     editorScrollsAfterTenLines,
+                    ctrlJPrevented,
+                    ctrlJInsertedLineBreak,
+                    shiftEnterPrevented,
+                    shiftEnterInsertedLineBreak,
+                    ctrlEnterAllowed,
+                    enterSubmitted,
                     lockedDuringSend,
                     editorOpenedDuringSend,
                     queuedLockedBeforeThreadLoad,
                     queuedDraftHidden,
                     queuedThreadVisible,
                     queuedOverviewVisible,
+                    overviewAfterSummary,
                     queuedCreationLocked,
                     queuedEditorBlocked,
                     queuedStatus,
@@ -514,6 +572,11 @@ class BrowserSmokeTests(unittest.TestCase):
                     renderedThread,
                     stableThreadNode,
                     renderedUserReply,
+                    replyCtrlJPrevented,
+                    replyCtrlJInsertedLineBreak,
+                    replyShiftEnterPrevented,
+                    replyShiftEnterInsertedLineBreak,
+                    replyEnterSubmitted,
                     threadReplyLockedDuringSend,
                     reloadDeferredForDraft,
                     reloadReleasedAfterCancel,
@@ -526,6 +589,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     eventSourceUrl: eventSources[0] && eventSources[0].url,
                     assistantReply,
                     resolvedThread,
+                    resolvedMessagesHidden,
+                    resolvedActions,
+                    resolvedOverviewMuted,
                     missingMetadataKeepsDraft,
                     queueOnlyKeepsDraft,
                     deletedThread,
@@ -554,12 +620,19 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertGreaterEqual(result.get("minimumEditorHeight", 0), 100)
         self.assertLessEqual(result.get("maximumEditorHeight", 999), 260)
         self.assertTrue(result.get("editorScrollsAfterTenLines"), result)
+        self.assertTrue(result.get("ctrlJPrevented"), result)
+        self.assertTrue(result.get("ctrlJInsertedLineBreak"), result)
+        self.assertTrue(result.get("shiftEnterPrevented"), result)
+        self.assertTrue(result.get("shiftEnterInsertedLineBreak"), result)
+        self.assertTrue(result.get("ctrlEnterAllowed"), result)
+        self.assertTrue(result.get("enterSubmitted"), result)
         self.assertTrue(result.get("lockedDuringSend"), result)
         self.assertFalse(result.get("editorOpenedDuringSend"), result)
         self.assertFalse(result.get("queuedLockedBeforeThreadLoad"), result)
         self.assertTrue(result.get("queuedDraftHidden"), result)
         self.assertTrue(result.get("queuedThreadVisible"), result)
         self.assertTrue(result.get("queuedOverviewVisible"), result)
+        self.assertTrue(result.get("overviewAfterSummary"), result)
         self.assertFalse(result.get("queuedCreationLocked"), result)
         self.assertFalse(result.get("queuedEditorBlocked"), result)
         self.assertIn("automatic delivery", result.get("queuedStatus", ""))
@@ -572,6 +645,11 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("renderedThread"), result)
         self.assertFalse(result.get("stableThreadNode"), result)
         self.assertTrue(result.get("renderedUserReply"), result)
+        self.assertTrue(result.get("replyCtrlJPrevented"), result)
+        self.assertTrue(result.get("replyCtrlJInsertedLineBreak"), result)
+        self.assertTrue(result.get("replyShiftEnterPrevented"), result)
+        self.assertTrue(result.get("replyShiftEnterInsertedLineBreak"), result)
+        self.assertTrue(result.get("replyEnterSubmitted"), result)
         self.assertTrue(result.get("threadReplyLockedDuringSend"), result)
         self.assertTrue(result.get("reloadDeferredForDraft"), result)
         self.assertTrue(result.get("reloadReleasedAfterCancel"), result)
@@ -587,6 +665,9 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertIn("/api/v1/review-events?", result.get("eventSourceUrl", ""))
         self.assertIn("Implemented the requested guard.", result.get("assistantReply", ""))
         self.assertTrue(result.get("resolvedThread"), result)
+        self.assertTrue(result.get("resolvedMessagesHidden"), result)
+        self.assertEqual(["Reopen", "Delete"], result.get("resolvedActions"), result)
+        self.assertTrue(result.get("resolvedOverviewMuted"), result)
         self.assertTrue(result.get("deletedThread"), result)
         self.assertTrue(result.get("missingMetadataKeepsDraft"), result)
         self.assertTrue(result.get("queueOnlyKeepsDraft"), result)
