@@ -141,6 +141,7 @@ def build_ai_agent_console_command(
     workspace_mcp_enabled: bool = True,
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
+    codex_remote_url: str | None = None,
 ) -> list[str]:
     agent = normalize_agent(agent)
     if agent == "claude":
@@ -165,6 +166,8 @@ def build_ai_agent_console_command(
         return command
 
     command = [codex_executable]
+    if codex_remote_url:
+        command.extend(["--remote", codex_remote_url])
     if not (resume and resume_session_id):
         append_ai_agent_model_options(command, agent, model=model, reasoning_effort=reasoning_effort)
     append_ai_agent_hook_options(
@@ -263,6 +266,7 @@ def prepare_ai_agent_launch_command(
     claude_animations_enabled: bool = False,
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
+    codex_remote_url: str | None = None,
 ) -> AgentLaunchCommand:
     agent = normalize_agent(agent)
     model_settings = ai_agent_model_settings(
@@ -309,6 +313,7 @@ def prepare_ai_agent_launch_command(
             claude_animations_enabled=claude_animations_enabled,
             workspace_mcp_enabled_groups=workspace_mcp_enabled_groups,
             workspace_mcp_trusted=workspace_mcp_trusted,
+            codex_remote_url=codex_remote_url,
         ),
         session_state=session_state,
         model_settings=model_settings,

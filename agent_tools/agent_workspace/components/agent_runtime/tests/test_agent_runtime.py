@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import threading
+import time
 
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
+from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessageDelivery
+from agent_tools.agent_workspace.components.agent_runtime.api import CodexAppServerTransport
+from agent_tools.agent_workspace.components.agent_runtime.src import message_transport
 
 
 def _joined_pairs(command: list[str]) -> list[str]:
@@ -38,6 +44,216 @@ def test_codex_command_registers_workspace_mcp_server(tmp_path: Path) -> None:
     assert "-c mcp_servers.agent_tools_workspace.tool_timeout_sec=60" in joined_pairs
     assert "agent_tools.agent_workspace.components.workspace_mcp" in " ".join(command)
     assert str(tmp_path.resolve()) in " ".join(command)
+
+
+def test_codex_command_connects_to_requested_app_server(tmp_path: Path) -> None:
+    command = build_ai_agent_console_command(
+        tmp_path,
+        "task prompt",
+        "codex",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_remote_url="unix:///tmp/agent-workspace.sock",
+    )
+
+    assert command[:3] == [
+        "codex-bin",
+        "--remote",
+        "unix:///tmp/agent-workspace.sock",
+    ]
+
+
+def test_codex_app_server_transport_delivers_through_remote_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            self.socket_path = socket_path
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        commands.append(command)
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport.subprocess, "run", fake_run)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    transport = CodexAppServerTransport("codex-bin")
+
+    assert transport.start(), transport.last_error
+    remote_url = transport.remote_url
+    assert remote_url is not None
+    delivery = transport.deliver("thread-123", "Review feedback")
+    transport.close()
+
+    assert delivery.accepted
+    assert delivery.destination == "codex:thread-123"
+    assert commands[0] == ["codex-bin", "app-server", "--listen", remote_url]
+    assert commands[1] == [
+        "codex-bin",
+        "queue",
+        "--remote",
+        remote_url,
+        "--thread",
+        "thread-123",
+        "--message",
+        "Review feedback",
+        "--resume",
+    ]
+
+
+def test_codex_app_server_transport_does_not_lock_status_during_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delivery_started = threading.Event()
+    release_delivery = threading.Event()
+    server_terminated = threading.Event()
+
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            server_terminated.set()
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    def fake_run(
+        command: list[str],
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        delivery_started.set()
+        assert release_delivery.wait(timeout=2)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport.subprocess, "run", fake_run)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    transport = CodexAppServerTransport("codex-bin")
+    assert transport.start(), transport.last_error
+
+    deliveries: list[AgentMessageDelivery] = []
+    delivery_thread = threading.Thread(
+        target=lambda: deliveries.append(
+            transport.deliver("thread-123", "Review feedback")
+        ),
+    )
+    delivery_thread.start()
+    assert delivery_started.wait(timeout=1)
+
+    before = time.monotonic()
+    assert transport.remote_url is not None
+    transport.close()
+    elapsed = time.monotonic() - before
+
+    assert not server_terminated.is_set()
+    release_delivery.set()
+    delivery_thread.join(timeout=2)
+    assert not delivery_thread.is_alive()
+    assert server_terminated.wait(timeout=2)
+    assert elapsed < 0.5
+    assert deliveries == [AgentMessageDelivery(True, destination="codex:thread-123")]
+
+
+def test_codex_app_server_transport_does_not_retry_accepted_queue_warning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    def fake_run(
+        command: list[str],
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="Queued message message-id for thread thread-123.",
+            stderr="Warning: message was queued, but could not resume thread thread-123",
+        )
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport.subprocess, "run", fake_run)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    transport = CodexAppServerTransport("codex-bin")
+    assert transport.start(), transport.last_error
+
+    delivery = transport.deliver("thread-123", "Review feedback")
+    transport.close()
+
+    assert delivery.accepted
+    assert delivery.destination == "codex:thread-123"
+
+
+def test_codex_app_server_transport_reports_runtime_directory_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_temporary_directory(*_args: object, **_kwargs: object) -> None:
+        raise OSError("temporary storage unavailable")
+
+    monkeypatch.setattr(
+        message_transport.tempfile,
+        "TemporaryDirectory",
+        fail_temporary_directory,
+    )
+    transport = CodexAppServerTransport("codex-bin")
+
+    assert not transport.start()
+    assert transport.last_error == "temporary storage unavailable"
 
 
 def test_codex_command_registers_limited_trusted_workspace_mcp_server(tmp_path: Path) -> None:

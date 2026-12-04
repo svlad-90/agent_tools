@@ -16,11 +16,15 @@ from ..src.runtime import append_ai_agent_permission_options
 from ..src.runtime import build_ai_agent_console_command
 from ..src.runtime import prepare_ai_agent_launch_command
 from ..src.runtime import task_check_prompt_suffix
+from ..src.message_transport import AgentMessageDelivery
+from ..src.message_transport import CodexAppServerTransport
 
 __all__ = [
     "AgentLaunchCommand",
     "AgentLaunchState",
+    "AgentMessageDelivery",
     "AgentSwitchDecision",
+    "CodexAppServerTransport",
     "active_task_context_prompt",
     "ai_agent_environment",
     "ai_agent_launch_state",
