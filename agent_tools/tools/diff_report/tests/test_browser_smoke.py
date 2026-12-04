@@ -374,6 +374,12 @@ class BrowserSmokeTests(unittest.TestCase):
                   const waitingStatus = document.querySelector(
                     ".review-thread-card.is-current .review-thread-state"
                   ).textContent;
+                  const waitingStateAtConversationEnd = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-messages"
+                  ).nextElementSibling.classList.contains("review-thread-state");
+                  const waitingStateOutsideHeader = !document.querySelector(
+                    ".review-thread-card.is-current .review-thread-head .review-thread-state"
+                  );
                   const waitingSpinner = Boolean(document.querySelector(
                     ".review-thread-card.is-current .review-thread-spinner"
                   ));
@@ -385,6 +391,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   const processingStatus = document.querySelector(
                     ".review-thread-card.is-current .review-thread-state"
                   ).textContent;
+                  const processingStateAtConversationEnd = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-messages"
+                  ).nextElementSibling.classList.contains("review-thread-state");
                   const processingSpinner = Boolean(document.querySelector(
                     ".review-thread-card.is-current .review-thread-spinner"
                   ));
@@ -394,6 +403,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   const answeredStatus = document.querySelector(
                     ".review-thread-card.is-current .review-thread-state"
                   ).textContent;
+                  const answeredStateAtConversationEnd = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-messages"
+                  ).nextElementSibling.classList.contains("review-thread-state");
                   const answeredSpinner = Boolean(document.querySelector(
                     ".review-thread-card.is-current .review-thread-spinner"
                   ));
@@ -477,6 +489,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   const resolvedMessagesHidden = !resolvedCard.querySelector(
                     ".review-thread-messages"
                   );
+                  const resolvedStateInHeader = Boolean(resolvedCard.querySelector(
+                    ".review-thread-head .review-thread-state"
+                  ));
                   const resolvedActions = Array.from(resolvedCard.querySelectorAll(
                     "[data-review-action]"
                   )).map(function (item) { return item.textContent; });
@@ -564,10 +579,14 @@ class BrowserSmokeTests(unittest.TestCase):
                     queuedEditorBlocked,
                     queuedStatus,
                     waitingStatus,
+                    waitingStateAtConversationEnd,
+                    waitingStateOutsideHeader,
                     waitingSpinner,
                     processingStatus,
+                    processingStateAtConversationEnd,
                     processingSpinner,
                     answeredStatus,
+                    answeredStateAtConversationEnd,
                     answeredSpinner,
                     renderedThread,
                     stableThreadNode,
@@ -590,6 +609,7 @@ class BrowserSmokeTests(unittest.TestCase):
                     assistantReply,
                     resolvedThread,
                     resolvedMessagesHidden,
+                    resolvedStateInHeader,
                     resolvedActions,
                     resolvedOverviewMuted,
                     missingMetadataKeepsDraft,
@@ -637,10 +657,14 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertFalse(result.get("queuedEditorBlocked"), result)
         self.assertIn("automatic delivery", result.get("queuedStatus", ""))
         self.assertEqual("Waiting for agent", result.get("waitingStatus"))
+        self.assertTrue(result.get("waitingStateAtConversationEnd"), result)
+        self.assertTrue(result.get("waitingStateOutsideHeader"), result)
         self.assertTrue(result.get("waitingSpinner"), result)
         self.assertEqual("Agent is processing", result.get("processingStatus"))
+        self.assertTrue(result.get("processingStateAtConversationEnd"), result)
         self.assertTrue(result.get("processingSpinner"), result)
         self.assertEqual("Answered", result.get("answeredStatus"))
+        self.assertTrue(result.get("answeredStateAtConversationEnd"), result)
         self.assertFalse(result.get("answeredSpinner"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertFalse(result.get("stableThreadNode"), result)
@@ -666,6 +690,7 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertIn("Implemented the requested guard.", result.get("assistantReply", ""))
         self.assertTrue(result.get("resolvedThread"), result)
         self.assertTrue(result.get("resolvedMessagesHidden"), result)
+        self.assertTrue(result.get("resolvedStateInHeader"), result)
         self.assertEqual(["Reopen", "Delete"], result.get("resolvedActions"), result)
         self.assertTrue(result.get("resolvedOverviewMuted"), result)
         self.assertTrue(result.get("deletedThread"), result)

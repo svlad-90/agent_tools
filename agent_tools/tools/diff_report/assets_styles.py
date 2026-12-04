@@ -308,6 +308,7 @@ def stylesheet() -> str:
     .review-thread-overview-empty { margin: 0; color: var(--muted); }
     .review-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; color: var(--link); font-size: 13px; }
     .review-thread-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 750; }
+    .review-thread-state.is-thread-footer { display: flex; justify-content: flex-end; margin-top: 8px; }
     .review-thread-state.is-processing { color: var(--link); }
     .review-thread-spinner { width: 11px; height: 11px; box-sizing: border-box; border: 2px solid color-mix(in srgb, currentColor 28%, transparent); border-top-color: currentColor; border-radius: 50%; animation: review-thread-spin .8s linear infinite; }
     @keyframes review-thread-spin { to { transform: rotate(360deg); } }

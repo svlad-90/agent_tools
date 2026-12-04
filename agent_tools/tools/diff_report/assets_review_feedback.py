@@ -954,7 +954,7 @@ def review_feedback_script() -> str:
       ? `Resolved · ${progress.label}`
       : progress.label;
     state.append(stateText);
-    head.append(location, state);
+    head.append(location);
     const messages = document.createElement("div");
     messages.className = "review-thread-messages";
     for (const message of thread.messages || []) {
@@ -998,11 +998,13 @@ def review_feedback_script() -> str:
       `Delete review thread at ${thread.file}:${thread.line}`
     );
     if (thread.status === "resolved") {
+      head.append(state);
       actions.append(stateButton, remove);
       card.append(head, actions);
     } else {
+      state.classList.add("is-thread-footer");
       actions.append(reply, stateButton, remove);
-      card.append(head, messages, actions);
+      card.append(head, messages, state, actions);
     }
     if (thread.status !== "resolved" && threadReplyDrafts.has(thread.id)) {
       appendThreadReplyEditor(card, thread.id);
