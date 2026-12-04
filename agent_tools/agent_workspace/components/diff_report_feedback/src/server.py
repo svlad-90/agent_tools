@@ -77,9 +77,19 @@ class DiffReportFeedbackServerHandle:
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def stop(self) -> None:
-        self.server.review_retries.close()
-        self.server.review_events.close()
+    def stop(self, *, wait: bool = True) -> None:
+        self.server.review_retries.close(wait=wait)
+        self.server.review_events.close(wait=wait)
+        if not wait:
+            threading.Thread(
+                target=self._finish_stop,
+                name="diff-report-feedback-stop",
+                daemon=True,
+            ).start()
+            return
+        self._finish_stop()
+
+    def _finish_stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
@@ -126,7 +136,7 @@ class ReviewEventHub:
             self._versions[key] = self._versions.get(key, 0) + 1
             self._condition.notify_all()
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = True) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
@@ -135,7 +145,8 @@ class ReviewEventHub:
                     connection.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-            self._condition.wait_for(lambda: self._active_streams == 0, timeout=1.0)
+            if wait:
+                self._condition.wait_for(lambda: self._active_streams == 0, timeout=1.0)
 
     def open_stream(self, connection: socket.socket) -> bool:
         with self._condition:
@@ -196,11 +207,11 @@ class ReviewFeedbackRetryWorker:
             self._pending[self._request_key(request)] = request
             self._condition.notify_all()
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = True) -> None:
         with self._condition:
             self._closed = True
             self._condition.notify_all()
-        if self._thread is not None:
+        if wait and self._thread is not None:
             self._thread.join()
 
     def _run(self) -> None:
