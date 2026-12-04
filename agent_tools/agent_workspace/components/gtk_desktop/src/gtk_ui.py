@@ -3881,14 +3881,19 @@ class WorkspaceGtkGui:
     def _review_feedback_session_is_ready(self, session: TerminalSession) -> bool:
         if session.child_pid is None or session.run_id is None:
             return False
+        if session.kind == "codex":
+            remote_url = self.codex_message_transport.remote_url
+            return (
+                session.agent_session_id is not None
+                and remote_url is not None
+                and session.agent_transport_url == remote_url
+            )
         event = self._latest_harness_debug_event_by_task().get(session.task_path)
         if (
             event is None
             or event.agent_type.value != session.kind
             or event.status_event is not HarnessStatusEvent.STOP_ALLOWED
         ):
-            return False
-        if session.kind == "codex" and event.session_id != session.agent_session_id:
             return False
         return event.event_id >= int(session.started_at * 1_000_000_000)
 

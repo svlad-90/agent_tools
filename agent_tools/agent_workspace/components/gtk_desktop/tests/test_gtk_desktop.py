@@ -171,33 +171,53 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
     assert delivery.destination == "codex:codex-real-session-id"
 
 
-def test_gtk_queues_diff_review_feedback_with_stale_stop_hook(tmp_path: Path) -> None:
+def test_gtk_selects_remote_codex_without_idle_hook(tmp_path: Path) -> None:
     task_path = tmp_path / "tasks" / "sample"
     session = TerminalSession(1, task_path, "codex", object(), object())  # type: ignore[arg-type]
     session.child_pid = 123
     session.run_id = "run-1"
     session.started_at = 2_000_000_000
+    session.agent_session_id = "codex-real-session-id"
+    session.agent_transport_url = "unix:///tmp/agent-workspace.sock"
     gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
     gui.terminal_sessions = {1: session}
-    gui._latest_harness_debug_event_by_task = lambda: {  # type: ignore[method-assign]
-        task_path: HarnessDebugEvent(
-            1,
-            task_path,
-            AgentType.CODEX,
-            "previous-real-session-id",
-            "Stop",
-            HarnessStatusEvent.STOP_ALLOWED,
-            "○",
-            "Stop allowed.",
-            "",
-            "",
-            "allowed",
-            "2026-11-29T00:00:00+00:00",
-        )
-    }
+    gui.codex_message_transport = type(
+        "FakeTransport",
+        (),
+        {"remote_url": "unix:///tmp/agent-workspace.sock"},
+    )()
+    gui._latest_harness_debug_event_by_task = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        AssertionError("remote Codex readiness must not depend on an idle hook")
+    )
     item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
     submission = ReviewFeedbackSubmission(
         "00000000-0000-4000-8000-000000000003",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    target = gui._deliver_diff_review_feedback_on_main_thread(submission)
+
+    assert target is session
+
+
+def test_gtk_keeps_idle_hook_gate_for_terminal_agent(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    session = TerminalSession(1, task_path, "claude", object(), object())  # type: ignore[arg-type]
+    session.child_pid = 123
+    session.run_id = "run-1"
+    session.started_at = 2_000_000_000
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {1: session}
+    gui._latest_harness_debug_event_by_task = lambda: {}  # type: ignore[method-assign]
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000004",
         "2026-11-29T00:00:00+00:00",
         "tasks/sample",
         task_path,
