@@ -10,6 +10,9 @@ from agent_tools.agent_workspace.components.test_support.src.helpers import *
 from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessageDelivery
 from agent_tools.agent_workspace.components.agent_runtime.api import CodexAppServerTransport
 from agent_tools.agent_workspace.components.agent_runtime.src import message_transport
+from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_definition_config_options
+from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_config_options
+from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_server_config_options
 
 
 def _joined_pairs(command: list[str]) -> list[str]:
@@ -61,6 +64,44 @@ def test_codex_command_connects_to_requested_app_server(tmp_path: Path) -> None:
         "--remote",
         "unix:///tmp/agent-workspace.sock",
     ]
+    assert "--dangerously-bypass-hook-trust" in command
+    assert "-c features.hooks=true" not in _joined_pairs(command)
+    assert "-c bypass_hook_trust=true" in _joined_pairs(command)
+    assert not any("hooks.SessionStart=" in item for item in command)
+
+
+def test_codex_harness_hook_config_covers_every_supported_lifecycle_event() -> None:
+    hook_command = "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex"
+    expected_events = (
+        "SessionStart",
+        "SessionEnd",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PreCompact",
+        "PostCompact",
+        "SubagentStart",
+        "SubagentStop",
+        "Stop",
+    )
+
+    definitions = tuple(
+        f'hooks.{event}=[{{hooks=[{{type="command",command="{hook_command}"}}]}}]'
+        for event in expected_events
+    )
+    assert codex_harness_hook_definition_config_options() == definitions
+    assert codex_harness_hook_server_config_options() == (
+        "features.hooks=true",
+        *definitions,
+    )
+    assert codex_harness_hook_config_options() == (
+        "features.hooks=true",
+        "bypass_hook_trust=true",
+        *definitions,
+    )
+    assert codex_harness_hook_config_options(remote=True) == (
+        "bypass_hook_trust=true",
+    )
 
 
 def test_codex_app_server_transport_delivers_through_remote_queue(
@@ -99,7 +140,8 @@ def test_codex_app_server_transport_delivers_through_remote_queue(
     monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(message_transport.subprocess, "run", fake_run)
     monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
-    transport = CodexAppServerTransport("codex-bin")
+    config_options = codex_harness_hook_server_config_options()
+    transport = CodexAppServerTransport("codex-bin", config_options=config_options)
 
     assert transport.start(), transport.last_error
     remote_url = transport.remote_url
@@ -109,7 +151,11 @@ def test_codex_app_server_transport_delivers_through_remote_queue(
 
     assert delivery.accepted
     assert delivery.destination == "codex:thread-123"
-    assert commands[0] == ["codex-bin", "app-server", "--listen", remote_url]
+    expected_server_command = ["codex-bin", "app-server"]
+    for option in config_options:
+        expected_server_command.extend(["-c", option])
+    expected_server_command.extend(["--listen", remote_url])
+    assert commands[0] == expected_server_command
     assert commands[1] == [
         "codex-bin",
         "queue",
@@ -120,6 +166,97 @@ def test_codex_app_server_transport_delivers_through_remote_queue(
         "--message",
         "Review feedback",
         "--resume",
+    ]
+
+
+def test_codex_app_server_transport_creates_thread_before_tui_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[list[str]] = []
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        commands.append(command)
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    class FakeConnection:
+        def __init__(self, _socket_path: Path, timeout: float) -> None:
+            assert timeout == 5.0
+
+        def __enter__(self) -> "FakeConnection":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def call(self, method: str, params: dict[str, object]) -> dict[str, object]:
+            calls.append((method, params))
+            if method == "thread/start":
+                return {"result": {"thread": {"id": "thread-new"}}}
+            return {"result": {}}
+
+        def notify(self, method: str) -> None:
+            calls.append((method, {}))
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport, "_UnixWebSocketConnection", FakeConnection)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    transport = CodexAppServerTransport(
+        "codex-bin",
+        config_options=codex_harness_hook_server_config_options(),
+    )
+
+    assert transport.start(), transport.last_error
+    creation = transport.create_thread(
+        tmp_path / "tasks" / "sample",
+        model="gpt-test",
+        reasoning_effort="high",
+    )
+    transport.close()
+
+    assert creation == message_transport.CodexThreadCreation(True, thread_id="thread-new")
+    assert calls == [
+        (
+            "initialize",
+            {
+                "clientInfo": {
+                    "name": "agent-workspace",
+                    "version": "1",
+                }
+            },
+        ),
+        ("initialized", {}),
+        (
+            "thread/start",
+            {
+            "cwd": str((tmp_path / "tasks" / "sample").resolve()),
+            "config": {
+                "bypass_hook_trust": True,
+                "model_reasoning_effort": "high",
+            },
+            "model": "gpt-test",
+            },
+        ),
     ]
 
 
@@ -676,6 +813,31 @@ def test_codex_resume_command_does_not_override_recorded_session_model(tmp_path:
     assert "--model" not in command
     assert 'model_reasoning_effort="medium"' not in command
     assert command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+
+
+def test_codex_precreated_thread_resumes_with_initial_prompt(tmp_path: Path) -> None:
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+
+    command = build_ai_agent_console_command(
+        tmp_path,
+        "initial task prompt",
+        "codex",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        resume=True,
+        resume_session_id=session_id,
+        codex_remote_url="unix:///tmp/agent-workspace.sock",
+        resume_with_prompt=True,
+    )
+
+    assert command[-6:] == [
+        "resume",
+        "--cd",
+        str(tmp_path),
+        "--no-alt-screen",
+        session_id,
+        "initial task prompt",
+    ]
 
 
 def test_prepare_ai_agent_launch_command_builds_command_from_session_and_model_settings(

@@ -58,8 +58,11 @@ from ...agent_runtime.api import ai_agent_environment
 from ...agent_runtime.api import ai_agent_launch_state_for_selection
 from ...agent_runtime.api import ai_agent_switch_decision
 from ...agent_runtime.api import ai_agent_task_context_prompt
+from ...agent_runtime.api import AgentLaunchCommand
 from ...agent_runtime.api import build_ai_agent_console_command
 from ...agent_runtime.api import CodexAppServerTransport
+from ...agent_runtime.api import CodexThreadCreation
+from ...agent_runtime.api import codex_harness_hook_server_config_options
 from ...agent_runtime.api import prepare_ai_agent_launch_command
 from ...commands.api import task_action_shell_command
 from ...commands.api import task_check_shell_command
@@ -374,9 +377,16 @@ class WorkspaceGtkGui:
         self.harness_debug_latest_by_task: dict[Path, HarnessDebugEvent] = {}
         self.workspace_ipc_server: WorkspaceIpcServer | None = None
         self.diff_report_feedback_server: DiffReportFeedbackServerHandle | None = None
-        self.codex_message_transport = CodexAppServerTransport(_codex_executable())
+        self.codex_message_transport = CodexAppServerTransport(
+            _codex_executable(),
+            config_options=codex_harness_hook_server_config_options(),
+        )
         self.codex_transport_start_pending = False
         self.pending_codex_switches: list[tuple[TaskSummary, bool, bool, bool]] = []
+        self.pending_codex_thread_switches: dict[
+            Path,
+            tuple[TaskSummary, bool, bool, bool],
+        ] = {}
         self.active_main_page: Gtk.Widget | None = None
         raw_settings = load_agent_workspace_settings()
         settings = agent_workspace_runtime_settings(raw_settings, default_font_size=13)
@@ -5228,6 +5238,43 @@ class WorkspaceGtkGui:
             claude_effort=self.default_claude_effort,
         )
 
+    def _prepare_agent_launch(
+        self,
+        task: TaskSummary,
+        agent: str,
+        *,
+        resume_with_prompt: bool = False,
+    ) -> AgentLaunchCommand:
+        return prepare_ai_agent_launch_command(
+            task,
+            self.workspace,
+            agent,
+            codex_model=self.default_codex_model,
+            codex_reasoning=self.default_codex_reasoning,
+            claude_model=self.default_claude_model,
+            claude_effort=self.default_claude_effort,
+            codex_executable=_codex_executable(),
+            claude_executable=_claude_executable(),
+            prompt_suffix=CODEX_LANGUAGE_INSTRUCTIONS.get(
+                self.language,
+                CODEX_LANGUAGE_INSTRUCTIONS["en"],
+            ),
+            inject_task_context=self.inject_task_context_prompt,
+            system_prompt=self.system_prompt,
+            model_system_prompts=self.model_system_prompts,
+            codex_animations_enabled=self.codex_animations_enabled,
+            claude_animations_enabled=self.claude_animations_enabled,
+            workspace_mcp_enabled_groups=workspace_mcp_enabled_groups_for_runtime(
+                self.mcp_enabled_groups
+            ),
+            workspace_mcp_trusted=self.mcp_trusted,
+            include_task_check=True,
+            codex_remote_url=(
+                self.codex_message_transport.remote_url if agent == "codex" else None
+            ),
+            resume_with_prompt=resume_with_prompt,
+        )
+
     def _switch_task_agent(
         self,
         task: TaskSummary,
@@ -5236,6 +5283,8 @@ class WorkspaceGtkGui:
         start_if_changed: bool,
         activate: bool = True,
         _transport_checked: bool = False,
+        _thread_checked: bool = False,
+        _resume_with_prompt: bool = False,
         _switch_confirmed: bool = False,
     ) -> None:
         agent = normalize_agent(agent)
@@ -5281,33 +5330,31 @@ class WorkspaceGtkGui:
                 switch_confirmed=decision.action == "confirm_switch" or _switch_confirmed,
             )
             return
-        if current is not None:
-            save_task_agent_session(task, current.kind)
-            self._invalidate_task_session_marker_cache(task)
-            self._close_console_session(current, confirm=False, ensure_default=False)
-        launch = prepare_ai_agent_launch_command(
+        launch = self._prepare_agent_launch(
             task,
-            self.workspace,
             agent,
-            codex_model=self.default_codex_model,
-            codex_reasoning=self.default_codex_reasoning,
-            claude_model=self.default_claude_model,
-            claude_effort=self.default_claude_effort,
-            codex_executable=_codex_executable(),
-            claude_executable=_claude_executable(),
-            prompt_suffix=CODEX_LANGUAGE_INSTRUCTIONS.get(self.language, CODEX_LANGUAGE_INSTRUCTIONS["en"]),
-            inject_task_context=self.inject_task_context_prompt,
-            system_prompt=self.system_prompt,
-            model_system_prompts=self.model_system_prompts,
-            codex_animations_enabled=self.codex_animations_enabled,
-            claude_animations_enabled=self.claude_animations_enabled,
-            workspace_mcp_enabled_groups=workspace_mcp_enabled_groups_for_runtime(self.mcp_enabled_groups),
-            workspace_mcp_trusted=self.mcp_trusted,
-            include_task_check=True,
-            codex_remote_url=(
-                self.codex_message_transport.remote_url if agent == "codex" else None
-            ),
+            resume_with_prompt=_resume_with_prompt,
         )
+        if (
+            agent == "codex"
+            and self.codex_message_transport.remote_url is not None
+            and launch.session_state.session_id is None
+            and not _thread_checked
+        ):
+            self._start_codex_thread_then_switch(
+                task,
+                start_if_changed=start_if_changed,
+                activate=activate,
+                switch_confirmed=decision.action == "confirm_switch" or _switch_confirmed,
+                model=launch.model_settings.model,
+                reasoning_effort=launch.model_settings.reasoning_effort,
+            )
+            return
+        if current is not None:
+            if not (agent == "codex" and _resume_with_prompt):
+                save_task_agent_session(task, current.kind)
+                self._invalidate_task_session_marker_cache(task)
+            self._close_console_session(current, confirm=False, ensure_default=False)
         run_id = new_agent_session_id()
         env = ai_agent_environment(
             os.environ.copy(),
@@ -5342,6 +5389,71 @@ class WorkspaceGtkGui:
             ),
         )
         self._update_codex_button_state()
+
+    def _start_codex_thread_then_switch(
+        self,
+        task: TaskSummary,
+        *,
+        start_if_changed: bool,
+        activate: bool,
+        switch_confirmed: bool,
+        model: str,
+        reasoning_effort: str,
+    ) -> None:
+        pending = getattr(self, "pending_codex_thread_switches", None)
+        if pending is None:
+            pending = {}
+            self.pending_codex_thread_switches = pending
+        already_pending = task.path in pending
+        pending[task.path] = (task, start_if_changed, activate, switch_confirmed)
+        if already_pending:
+            return
+
+        def create_thread() -> None:
+            creation = self.codex_message_transport.create_thread(
+                task.path,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
+            GLib.idle_add(finish_create, creation)
+
+        def finish_create(creation: CodexThreadCreation) -> bool:
+            pending_switch = self.pending_codex_thread_switches.pop(task.path, None)
+            if pending_switch is None or self._closing:
+                return False
+            pending_task, pending_start, pending_activate, pending_confirmed = pending_switch
+            if pending_task not in self.tasks:
+                return False
+            if creation.created:
+                save_task_agent_session(
+                    pending_task,
+                    "codex",
+                    session_id=creation.thread_id,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                )
+            else:
+                self._set_status_message(
+                    "Codex thread pre-creation failed; starting without the initial "
+                    f"SessionStart hook: {creation.error}"
+                )
+            self._switch_task_agent(
+                pending_task,
+                "codex",
+                start_if_changed=pending_start,
+                activate=pending_activate,
+                _transport_checked=True,
+                _thread_checked=True,
+                _resume_with_prompt=creation.created,
+                _switch_confirmed=pending_confirmed,
+            )
+            return False
+
+        threading.Thread(
+            target=create_thread,
+            name="codex-thread-creator",
+            daemon=True,
+        ).start()
 
     def _start_codex_transport_then_switch(
         self,

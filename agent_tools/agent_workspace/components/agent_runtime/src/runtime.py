@@ -76,6 +76,35 @@ def append_ai_agent_permission_options(command: list[str], agent: str) -> None:
         command.extend(["--permission-mode", AGENT_WORKSPACE_DEFAULT_CLAUDE_PERMISSION_MODE])
 
 
+def codex_harness_hook_definition_config_options() -> tuple[str, ...]:
+    command = "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex"
+    return tuple(
+        f'hooks.{event.value}=[{{hooks=[{{type="command",command="{command}"}}]}}]'
+        for event in CodexHarnessEvent
+        if event is not CodexHarnessEvent.ALL
+    )
+
+
+def codex_harness_hook_server_config_options() -> tuple[str, ...]:
+    return (
+        "features.hooks=true",
+        *codex_harness_hook_definition_config_options(),
+    )
+
+
+def codex_harness_hook_config_options(
+    *,
+    remote: bool = False,
+) -> tuple[str, ...]:
+    if remote:
+        return ("bypass_hook_trust=true",)
+    return (
+        "features.hooks=true",
+        "bypass_hook_trust=true",
+        *codex_harness_hook_definition_config_options(),
+    )
+
+
 def append_ai_agent_hook_options(
     command: list[str],
     agent: str,
@@ -85,6 +114,7 @@ def append_ai_agent_hook_options(
     workspace_mcp_enabled: bool = True,
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
+    codex_remote: bool = False,
 ) -> None:
     agent = normalize_agent(agent)
     if agent == "claude":
@@ -100,16 +130,10 @@ def append_ai_agent_hook_options(
         command.extend(["--settings", json.dumps(settings, ensure_ascii=False)])
         return
     command.append("--dangerously-bypass-hook-trust")
-    hook_command = "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex"
-    for event in CodexHarnessEvent:
-        if event is CodexHarnessEvent.ALL:
-            continue
-        command.extend(
-            [
-                "-c",
-                f'hooks.{event.value}=[{{hooks=[{{type="command",command="{hook_command}"}}]}}]',
-            ]
-        )
+    for option in codex_harness_hook_config_options(
+        remote=codex_remote,
+    ):
+        command.extend(["-c", option])
     if workspace_mcp_enabled and workspace is not None:
         for option in codex_workspace_mcp_config_options(
             workspace,
@@ -142,6 +166,7 @@ def build_ai_agent_console_command(
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
     codex_remote_url: str | None = None,
+    resume_with_prompt: bool = False,
 ) -> list[str]:
     agent = normalize_agent(agent)
     if agent == "claude":
@@ -177,11 +202,14 @@ def build_ai_agent_console_command(
         workspace_mcp_enabled=workspace_mcp_enabled,
         workspace_mcp_enabled_groups=workspace_mcp_enabled_groups,
         workspace_mcp_trusted=workspace_mcp_trusted,
+        codex_remote=codex_remote_url is not None,
     )
     append_codex_low_redraw_tui_options(command, animations_enabled=codex_animations_enabled)
     if resume and resume_session_id:
         command.extend(["resume", "--cd", str(workspace), "--no-alt-screen"])
         command.append(resume_session_id)
+        if resume_with_prompt:
+            command.append(prompt)
         return command
     command.extend(["--cd", str(workspace), "--no-alt-screen", prompt])
     return command
@@ -267,6 +295,7 @@ def prepare_ai_agent_launch_command(
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
     codex_remote_url: str | None = None,
+    resume_with_prompt: bool = False,
 ) -> AgentLaunchCommand:
     agent = normalize_agent(agent)
     model_settings = ai_agent_model_settings(
@@ -314,6 +343,7 @@ def prepare_ai_agent_launch_command(
             workspace_mcp_enabled_groups=workspace_mcp_enabled_groups,
             workspace_mcp_trusted=workspace_mcp_trusted,
             codex_remote_url=codex_remote_url,
+            resume_with_prompt=resume_with_prompt,
         ),
         session_state=session_state,
         model_settings=model_settings,

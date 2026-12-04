@@ -18,6 +18,7 @@ from agent_tools.agent_workspace.components.agent_status.api import AGENT_TOOL_M
 from agent_tools.agent_workspace.components.settings.api import TASK_CONTEXT_PROMPT_INJECTION_DEFAULT
 from agent_tools.agent_workspace.components.settings.api import load_agent_workspace_settings
 from agent_tools.agent_workspace.components.settings.api import system_prompt_for_model
+from agent_tools.agent_workspace.components.task_sessions.api import task_path_for_agent_session
 from agent_tools.tools.task_context import DICTIONARY_AUTO_DISCOVERY_DEFAULT
 from agent_tools.paf_workspace.task_check import check_task
 from agent_tools.paf_workspace.task_check import render_text
@@ -548,12 +549,20 @@ def _resolve_task_dir(request: _HookRequest) -> Path | None:
         request.payload.get("taskDirectory"),
         request.payload.get("taskDir"),
         request.task_dir,
-        request.workspace,
     ):
         path = _path_or_none(value)
         resolved = _task_dir_from_path(path) if path is not None else None
         if resolved is not None:
             return resolved
+    workspace = _path_or_none(request.workspace)
+    if workspace is not None and request.session_id is not None:
+        resolved = task_path_for_agent_session(workspace, request.session_id)
+        if resolved is not None:
+            return resolved
+        resolved = _task_dir_from_path(workspace)
+        return resolved if resolved is not None and resolved.parent.name == "tasks" else None
+    if workspace is not None:
+        return _task_dir_from_path(workspace)
     return None
 
 

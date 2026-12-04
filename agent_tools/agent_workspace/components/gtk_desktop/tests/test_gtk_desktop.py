@@ -14,6 +14,8 @@ from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _harne
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _ai_debug_restore_event_id
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _review_feedback_terminal_input
 from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessageDelivery
+from agent_tools.agent_workspace.components.agent_runtime.api import CodexThreadCreation
+from agent_tools.agent_workspace.components.settings.api import AgentModelSettings
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import Vte
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _apply_mcp_trusted_check_toggle
 from agent_tools.agent_workspace.components.gtk_desktop.src.codex_terminal_mouse import CodexTerminalMouseStateMachine
@@ -3109,6 +3111,109 @@ def test_gtk_switch_task_agent_restarts_exited_background_agent(
 
     assert started == ["codex"]
     assert activated == []
+
+
+def test_gtk_precreates_fresh_remote_codex_thread_before_tui_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample-task"
+    task_path.mkdir(parents=True)
+    summary = discover_tasks_with_context(task_path, tmp_path)
+    claude_session_id = "019feba2-e25e-76e1-9468-aa3997582690"
+    codex_session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    save_task_agent_session(summary, "claude", session_id=claude_session_id)
+    current = TerminalSession(
+        7,
+        summary.path,
+        "claude",
+        object(),
+        object(),
+        agent_session_id=claude_session_id,
+    )
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.workspace = tmp_path
+    gui.tasks = [summary]
+    gui._closing = False
+    gui.terminal_sessions = {current.session_id: current}
+    gui.pending_codex_thread_switches = {}
+    gui.limited_bash_output_tokens = 1
+    gui.limited_bash_head_tokens = 1
+    gui.limited_bash_tail_tokens = 1
+    gui.limited_bash_heartbeat_seconds = 1
+    gui.limited_bash_heartbeat_tokens = 1
+    gui.codex_message_transport = type(
+        "FakeTransport",
+        (),
+        {
+            "remote_url": "unix:///tmp/agent-workspace.sock",
+            "create_thread": lambda _self, *_args, **_kwargs: CodexThreadCreation(
+                True,
+                thread_id=codex_session_id,
+            ),
+        },
+    )()
+    gui._ensure_agent_installed = lambda _agent: True  # type: ignore[method-assign]
+    gui._update_codex_button_state = lambda: None  # type: ignore[method-assign]
+    gui._set_status_message = lambda _message: None  # type: ignore[method-assign]
+    gui._confirm_agent_switch = lambda _current, _next: True  # type: ignore[method-assign]
+    closed: list[int] = []
+    gui._close_console_session = (  # type: ignore[method-assign]
+        lambda session, **_kwargs: closed.append(session.session_id)
+    )
+    gui._invalidate_task_session_marker_cache = lambda _task: None  # type: ignore[method-assign]
+    prepare_calls: list[bool] = []
+
+    def prepare(_task: TaskSummary, _agent: str, *, resume_with_prompt: bool = False) -> object:
+        prepare_calls.append(resume_with_prompt)
+        if not resume_with_prompt:
+            save_task_agent_session(summary, "codex")
+        session_id = codex_session_id if resume_with_prompt else None
+        return type(
+            "Launch",
+            (),
+            {
+                "command": ["codex", "resume"] if resume_with_prompt else ["codex"],
+                "session_state": AgentSessionState(
+                    agent="codex",
+                    resume=resume_with_prompt,
+                    session_id=session_id,
+                ),
+                "model_settings": AgentModelSettings(
+                    model="gpt-test",
+                    reasoning_effort="high",
+                ),
+            },
+        )()
+
+    gui._prepare_agent_launch = prepare  # type: ignore[method-assign]
+    monkeypatch.setattr(gtk_ui_module, "ai_agent_environment", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(gtk_ui_module, "new_agent_session_id", lambda: "run-1")
+    monkeypatch.setattr(
+        gtk_ui_module.GLib,
+        "idle_add",
+        lambda callback, *args: callback(*args),
+    )
+
+    class ImmediateThread:
+        def __init__(self, *, target: object, **_kwargs: object) -> None:
+            self.target = target
+
+        def start(self) -> None:
+            self.target()  # type: ignore[operator]
+
+    monkeypatch.setattr(gtk_ui_module.threading, "Thread", ImmediateThread)
+    started: list[dict[str, object]] = []
+    gui._start_terminal = lambda **kwargs: started.append(kwargs) or 1  # type: ignore[method-assign]
+
+    gui._switch_task_agent(summary, "codex", start_if_changed=True, activate=False)
+
+    assert prepare_calls == [False, True]
+    assert closed == [current.session_id]
+    assert load_task_agent_session(summary, "codex").session_id == codex_session_id
+    assert load_task_agent_session(summary, "claude").session_id is None
+    assert started[0]["agent_session_id"] == codex_session_id
+    assert started[0]["command"] == ["codex", "resume"]
 
 
 def test_gtk_codex_transport_failure_releases_all_pending_switches(

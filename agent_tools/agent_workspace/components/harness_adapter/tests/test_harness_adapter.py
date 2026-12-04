@@ -46,6 +46,8 @@ from agent_tools.agent_workspace.components.harness_adapter.src.commands import 
 from agent_tools.agent_workspace.components.harness_adapter.src.commands import handle_codex_adapter_hook
 from agent_tools.agent_workspace.components.harness_adapter.src.codex_policy import register_codex_adapter
 from agent_tools.agent_workspace.components.settings.api import save_agent_workspace_settings
+from agent_tools.agent_workspace.components.task_catalog.api import discover_tasks
+from agent_tools.agent_workspace.components.task_sessions.api import save_task_agent_session
 from agent_tools.tools.task_context import database_path
 from agent_tools.tools.task_context import ensure_database
 from agent_tools.tools.task_context import set_slot
@@ -138,6 +140,56 @@ def test_harness_adapter_emits_status_updates_for_codex_prompt(tmp_path: Path) -
     assert result.exit_code == 0
     assert HarnessStatusEvent.USER_PROMPT_RECEIVED in seen
     assert result.stdout == ""
+
+
+def test_harness_adapter_resolves_task_from_codex_session_id(tmp_path: Path) -> None:
+    task_dir = _task(tmp_path)
+    ensure_database(tmp_path)
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    task = discover_tasks(tmp_path)[0]
+    save_task_agent_session(task, "codex", session_id=session_id)
+    registry = CodexHookRegistry()
+    register_codex_adapter(registry)
+
+    result = handle_codex_hook(
+        json.dumps(
+            {
+                "hook_event_name": CodexHookEvent.PRE_TOOL_USE.value,
+                "cwd": str(tmp_path),
+                "session_id": session_id,
+                "tool_name": "exec_command",
+            }
+        ),
+        registry=registry,
+    )
+    events = load_harness_debug_events(task_dir, session_id=session_id)
+
+    assert result.exit_code == 0
+    assert events[-1].task_dir == task_dir
+    assert events[-1].status_event is HarnessStatusEvent.TOOL_STARTED
+    assert events[-1].tool_name == "exec_command"
+
+
+def test_harness_adapter_does_not_treat_workspace_context_as_session_task(tmp_path: Path) -> None:
+    _task(tmp_path)
+    ensure_database(tmp_path)
+    registry = CodexHookRegistry()
+    register_codex_adapter(registry)
+
+    result = handle_codex_hook(
+        json.dumps(
+            {
+                "hook_event_name": CodexHookEvent.PRE_TOOL_USE.value,
+                "cwd": str(tmp_path),
+                "session_id": "019feba2-e25e-76e1-9468-aa399758268f",
+                "tool_name": "exec_command",
+            }
+        ),
+        registry=registry,
+    )
+
+    assert result.exit_code == 0
+    assert not (tmp_path / ".agent-workspace-harness-debug.jsonl").exists()
 
 
 def test_harness_adapter_blocks_codex_stop_after_work_without_task_context_update(tmp_path: Path) -> None:
