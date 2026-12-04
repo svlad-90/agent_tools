@@ -35,7 +35,7 @@ class AssetContractTests(unittest.TestCase):
         self.assertTrue(callable(review_feedback_script))
 
     def test_header_exposes_layout_theme_and_settings_contracts(self) -> None:
-        header = html_header("A <report>")
+        header = html_header("A <report>", "review-token")
 
         expected_fragments = [
             "<title>A &lt;report&gt;</title>",
@@ -43,6 +43,8 @@ class AssetContractTests(unittest.TestCase):
             "</style>",
             "report-brand-logo",
             "<span class=\"report-brand-title\">Report</span>",
+            "data-feedback-connection-state=\"probing\"",
+            "aria-label=\"Checking feedback backend\"",
             "data-settings-modal",
             "data-theme-value=\"light\"",
             "data-text-scale-reset",
@@ -54,6 +56,9 @@ class AssetContractTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, header)
         self.assertNotIn(">AI</span>", header)
+
+        static_header = html_header("Static report")
+        self.assertNotIn("data-feedback-connection-state", static_header)
 
     def test_header_embeds_report_bound_review_feedback_token(self) -> None:
         header = html_header("Report", 'token<&"')
@@ -123,6 +128,13 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn('reportPath.startsWith(`${workspacePath}/tasks/`)', feedback)
         self.assertIn("generalResult = generalResult || result", feedback)
         self.assertIn("window.agentWorkspaceDiffFeedbackServer = reviewResult", feedback)
+        self.assertIn("setFeedbackConnectionState", feedback)
+        self.assertIn('indicator.dataset.feedbackConnectionState === state', feedback)
+        self.assertIn('"Feedback backend connected"', feedback)
+        self.assertNotIn("Feedback backend connected on port", feedback)
+        self.assertIn('"mismatch"', feedback)
+        self.assertIn('"connected"', feedback)
+        self.assertIn('"offline"', feedback)
 
         styles = stylesheet()
         self.assertIn('tr[data-file] > .num:hover .review-line-actions', styles)
@@ -177,6 +189,10 @@ class AssetContractTests(unittest.TestCase):
             ".settings-dialog",
             ".settings-launcher",
             ".feedback-status { min-height: 34px;",
+            ".feedback-connection-indicator.is-connected",
+            ".feedback-connection-label",
+            "body:has(.story):not(.has-pinned-story):not(.has-diagram-open) .file-header",
+            "body.has-pinned-story .file-header, body.has-diagram-open .file-header",
             "body.has-diagram-open .report-brand { z-index: 9; }",
             ".review-nav h2 { min-width: 0;",
             "overscroll-behavior: contain;",

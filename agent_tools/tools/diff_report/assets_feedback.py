@@ -17,6 +17,27 @@ def feedback_script() -> str:
   const editButton = document.getElementById("diagram-edit");
   const editStatus = document.getElementById("diagram-edit-status");
 
+  function setFeedbackConnectionState(state, label) {
+    const indicator = document.querySelector("[data-feedback-connection-state]");
+    if (!indicator) {
+      return;
+    }
+    if (
+      indicator.dataset.feedbackConnectionState === state
+      && indicator.getAttribute("aria-label") === label
+    ) {
+      return;
+    }
+    indicator.dataset.feedbackConnectionState = state;
+    indicator.className = `feedback-connection-indicator is-${state}`;
+    indicator.setAttribute("aria-label", label);
+    indicator.title = label;
+    const accessibleLabel = indicator.querySelector(".feedback-connection-label");
+    if (accessibleLabel) {
+      accessibleLabel.textContent = label;
+    }
+  }
+
   function withTimeout(promise, timeoutMs) {
     const timeout = new Promise((_, reject) => {
       window.setTimeout(() => reject(new Error("timeout")), timeoutMs);
@@ -1751,6 +1772,19 @@ def feedback_script() -> str:
       } else {
         hideFeedbackStatus();
       }
+      if (reviewReport && generalResult && !reviewResult) {
+        setFeedbackConnectionState(
+          "mismatch",
+          "Feedback backend is available but does not serve this report"
+        );
+      } else if (reviewResult || (!reviewReport && generalResult)) {
+        setFeedbackConnectionState(
+          "connected",
+          "Feedback backend connected"
+        );
+      } else {
+        setFeedbackConnectionState("offline", "Feedback backend unavailable");
+      }
       updateEditButton();
     } finally {
       feedbackProbeInFlight = false;
@@ -1767,6 +1801,15 @@ def feedback_script() -> str:
       }
     });
   }
+
+  document.addEventListener("agent-workspace-feedback-server", function (event) {
+    if (event.detail && event.detail.port) {
+      setFeedbackConnectionState(
+        "connected",
+        "Feedback backend connected"
+      );
+    }
+  });
 
   document.addEventListener("codex-review-diagram-opened", function (event) {
     activeDiagram = event.detail || null;

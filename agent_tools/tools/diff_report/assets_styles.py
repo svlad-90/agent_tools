@@ -234,7 +234,14 @@ def stylesheet() -> str:
     .report-brand-mark { display: flex; align-items: center; justify-content: center; width: var(--brand-mark-size); height: var(--brand-mark-size); border-radius: 28px; overflow: visible; color: #22d3ee; filter: drop-shadow(0 10px 20px rgba(0,0,0,.34)); }
     .report-brand-logo { display: block; width: 100%; height: 100%; overflow: visible; }
     .report-brand-text { display: grid; gap: 2px; min-width: 0; line-height: 1.05; }
+    .report-brand-title-row { display: inline-flex; align-items: center; gap: 12px; min-width: 0; }
     .report-brand-title { color: var(--brand-text); font-size: calc(var(--brand-title-size) * .62); font-weight: 850; white-space: nowrap; text-shadow: 0 2px 10px var(--shadow); }
+    .feedback-connection-indicator { display: inline-block; flex: 0 0 auto; width: 13px; height: 13px; border: 2px solid color-mix(in srgb, var(--muted) 55%, var(--panel)); border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 12%, transparent); pointer-events: auto; }
+    .feedback-connection-indicator.is-probing { border-color: color-mix(in srgb, var(--link) 55%, var(--panel)); background: var(--link); box-shadow: 0 0 0 3px color-mix(in srgb, var(--link) 14%, transparent); }
+    .feedback-connection-indicator.is-connected { border-color: color-mix(in srgb, var(--stat-add) 58%, var(--panel)); background: var(--stat-add); box-shadow: 0 0 0 3px color-mix(in srgb, var(--stat-add) 16%, transparent); }
+    .feedback-connection-indicator.is-mismatch { border-color: color-mix(in srgb, var(--comment-border) 58%, var(--panel)); background: var(--comment-border); box-shadow: 0 0 0 3px color-mix(in srgb, var(--comment-border) 16%, transparent); }
+    .feedback-connection-indicator.is-offline { border-color: color-mix(in srgb, var(--muted) 55%, var(--panel)); background: var(--muted); box-shadow: 0 0 0 3px color-mix(in srgb, var(--muted) 12%, transparent); }
+    .feedback-connection-label { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     .report-brand-subtitle { color: var(--muted); font-size: var(--brand-subtitle-size); white-space: nowrap; }
     body.has-diagram-open .report-brand { z-index: 9; }
     .settings-launcher { position: fixed; right: max(8px, calc(var(--floating-content-gutter) - var(--floating-control-size) - var(--floating-control-gap))); bottom: calc(var(--story-nav-height) + var(--floating-bottom-gap)); z-index: 32; width: auto; opacity: 1; visibility: visible; pointer-events: auto; transform: translateY(0) scale(1); transition: opacity .18s ease, transform .18s ease, visibility 0s linear .18s, border-color .12s ease, box-shadow .12s ease; }
@@ -846,7 +853,9 @@ def stylesheet() -> str:
     .story-target-flash { animation: story-target-flash .4s ease-out; }
     .code-target-flash-overlay { position: absolute; z-index: 5; pointer-events: none; border: 3px solid rgba(9,105,218,.92); border-radius: 6px; box-shadow: 0 0 0 2px rgba(9,105,218,.22); animation: code-target-overlay-flash .46s ease-out; }
     .file, .file-comment, .review-comment, tr[id] { scroll-margin-top: calc(var(--story-offset) + 72px); }
-    .file-header { margin: -1px -1px 0; padding: 10px 13px; border-bottom: 1px solid var(--border); background: var(--header-bg); font-weight: 700; position: sticky; top: calc(var(--story-offset) - 2px); z-index: 6; box-shadow: 0 1px 0 var(--border); }
+    .file-header { margin: -1px -1px 0; padding: 10px 13px; border-bottom: 1px solid var(--border); background: var(--header-bg); font-weight: 700; position: sticky; top: 0; z-index: 6; box-shadow: 0 1px 0 var(--border); }
+    body:has(.story):not(.has-pinned-story):not(.has-diagram-open) .file-header { position: static; }
+    body.has-pinned-story .file-header, body.has-diagram-open .file-header { position: sticky; top: calc(var(--story-offset) - 2px); }
     .file-header-detail { margin-left: 8px; color: var(--muted); font: 500 12px/1.3 var(--code-font-stack); overflow-wrap: anywhere; }
     .file-comment { min-width: 0; max-width: calc(100% - 24px); margin: 6px 12px 6px; padding: 8px 12px; border-left: 4px solid var(--comment-border); background: var(--comment-bg); border-radius: 6px; overflow-wrap: anywhere; }
     table.diff { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--code-font-stack); font-size: var(--scaled-code-font); line-height: 1.5; }

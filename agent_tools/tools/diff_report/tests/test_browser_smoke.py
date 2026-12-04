@@ -136,6 +136,19 @@ class BrowserSmokeTests(unittest.TestCase):
                     }
                   }
                   window.EventSource = FakeEventSource;
+                  const backendIndicator = document.querySelector(
+                    "[data-feedback-connection-state]"
+                  );
+                  let backendIndicatorMutations = 0;
+                  const backendIndicatorObserver = new MutationObserver(function (records) {
+                    backendIndicatorMutations += records.length;
+                  });
+                  backendIndicatorObserver.observe(backendIndicator, {
+                    attributes: true,
+                    characterData: true,
+                    childList: true,
+                    subtree: true,
+                  });
                   window.fetch = async function (url, options) {
                     if (String(url).endsWith("/api/v1/handshake")) {
                       return {
@@ -299,6 +312,14 @@ class BrowserSmokeTests(unittest.TestCase):
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
                     detail: window.agentWorkspaceDiffFeedbackServer,
                   }));
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const backendIndicatorMutationsAfterConnect = backendIndicatorMutations;
+                  const backendIndicatorConnected = document.querySelector(
+                    "[data-feedback-connection-state]"
+                  ).dataset.feedbackConnectionState === "connected";
+                  const fileHeaderWithoutStorySticky = getComputedStyle(
+                    document.querySelector(".file-header")
+                  ).position === "sticky";
                   const row = document.querySelector("tr[data-file='src/demo.py'][data-new-line='1']");
                   const add = row && row.querySelector(".review-add-button");
                   if (!add) {
@@ -310,6 +331,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
                     detail: window.agentWorkspaceDiffFeedbackServer,
                   }));
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const backendIndicatorUpdateIsIdempotent = backendIndicatorMutations
+                    === backendIndicatorMutationsAfterConnect;
                   const focusedAfterServerRefresh = document.activeElement === input;
                   const enabledAfterServerRefresh = !input.disabled;
                   const editor = input.closest(".review-editor");
@@ -558,6 +582,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     focusedBeforeServerRefresh,
                     focusedAfterServerRefresh,
                     enabledAfterServerRefresh,
+                    backendIndicatorConnected,
+                    backendIndicatorUpdateIsIdempotent,
+                    fileHeaderWithoutStorySticky,
                     editorUsesAvailableWidth,
                     minimumEditorHeight,
                     maximumEditorHeight,
@@ -636,6 +663,9 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("focusedBeforeServerRefresh"), result)
         self.assertTrue(result.get("focusedAfterServerRefresh"), result)
         self.assertTrue(result.get("enabledAfterServerRefresh"), result)
+        self.assertTrue(result.get("backendIndicatorConnected"), result)
+        self.assertTrue(result.get("backendIndicatorUpdateIsIdempotent"), result)
+        self.assertTrue(result.get("fileHeaderWithoutStorySticky"), result)
         self.assertTrue(result.get("editorUsesAvailableWidth"), result)
         self.assertGreaterEqual(result.get("minimumEditorHeight", 0), 100)
         self.assertLessEqual(result.get("maximumEditorHeight", 999), 260)
@@ -2055,6 +2085,8 @@ class BrowserSmokeTests(unittest.TestCase):
             result = _evaluate_in_browser(
                 output,
                 r"""(async () => {
+                  const fileHeader = document.querySelector(".file-header");
+                  const initialFileHeaderPosition = getComputedStyle(fileHeader).position;
                   window.scrollTo(0, 1400);
                   window.dispatchEvent(new WheelEvent("wheel", {deltaY: 1400, bubbles: true}));
                   await new Promise(resolve => setTimeout(resolve, 180));
@@ -2062,12 +2094,15 @@ class BrowserSmokeTests(unittest.TestCase):
                   const sentinel = document.querySelector(".story-sentinel");
                   const sentinelHeight = sentinel ? sentinel.getBoundingClientRect().height : 0;
                   const pinned = document.body.classList.contains("has-pinned-story");
+                  const pinnedFileHeaderPosition = getComputedStyle(fileHeader).position;
                   window.scrollTo(0, 900);
                   await new Promise(resolve => setTimeout(resolve, 80));
                   return {
                     afterWait,
                     afterManual: window.scrollY,
                     pinned,
+                    initialFileHeaderPosition,
+                    pinnedFileHeaderPosition,
                     sentinelHeight
                   };
                 })()""",
@@ -2078,6 +2113,8 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertGreaterEqual(result.get("afterWait", 0), 1000, result)
         self.assertGreaterEqual(result.get("afterManual", 0), 850, result)
         self.assertTrue(result.get("pinned"), result)
+        self.assertEqual("static", result.get("initialFileHeaderPosition"), result)
+        self.assertEqual("sticky", result.get("pinnedFileHeaderPosition"), result)
         self.assertGreater(result.get("sentinelHeight", 0), 0, result)
 
     def test_story_navigation_can_be_hidden_and_restored(self) -> None:
