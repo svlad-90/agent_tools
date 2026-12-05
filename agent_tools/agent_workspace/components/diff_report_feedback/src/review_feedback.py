@@ -635,7 +635,8 @@ def list_review_threads(
                    review_threads.context_before_json, review_threads.context_after_json,
                    review_threads.targets_json,
                    review_threads.status, review_threads.created_at,
-                   review_threads.updated_at, submissions.delivery_status
+                   review_threads.updated_at, submissions.delivery_status,
+                   submissions.destination AS delivery_destination
             FROM review_threads
             JOIN submissions ON submissions.id = review_threads.submission_id
             WHERE review_threads.report = ? AND review_threads.deleted_at IS NULL
@@ -684,6 +685,7 @@ def list_review_threads(
                     "targets": targets,
                     "status": row["status"],
                     "delivery_status": row["delivery_status"],
+                    "destination": row["delivery_destination"],
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
                     "messages": [dict(message) for message in messages],

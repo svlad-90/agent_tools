@@ -3882,10 +3882,16 @@ class WorkspaceGtkGui:
             if result.accepted:
                 return ReviewFeedbackDelivery("delivered", destination=result.destination)
             return ReviewFeedbackDelivery("queued", error=result.error)
+        agent_session_id = session.agent_session_id
+        if not agent_session_id:
+            return ReviewFeedbackDelivery(
+                "queued",
+                error=f"{session.kind.title()} session ID is unavailable",
+            )
         _feed_terminal(session.terminal, _review_feedback_terminal_input(submission.prompt))
         return ReviewFeedbackDelivery(
             "delivered",
-            destination=f"{session.kind}:session-{session.session_id}",
+            destination=f"{session.kind}:{agent_session_id}",
         )
 
     def _review_feedback_session_is_ready(self, session: TerminalSession) -> bool:
@@ -6024,7 +6030,11 @@ class WorkspaceGtkGui:
         return True
 
     def _on_workspace_ipc_event(self, event: WorkspaceIpcEvent) -> None:
-        _ = event
+        if event.event_type != "harness_status":
+            return
+        server = getattr(self, "diff_report_feedback_server", None)
+        if server is not None:
+            server.publish_agent_progress(event.payload)
 
     def _refresh_ai_debug(self) -> None:
         task = self.selected_task

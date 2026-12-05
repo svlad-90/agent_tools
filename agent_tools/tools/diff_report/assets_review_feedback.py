@@ -17,6 +17,8 @@ def review_feedback_script() -> str:
   const drafts = new Map();
   const codeSuggestionDrafts = new Set();
   const threads = new Map();
+  const agentProgress = new Map();
+  const activeUserMessageByDestination = new Map();
   const threadReplyDrafts = new Map();
   const selectedBlocks = [];
   let pendingRangeStart = null;
@@ -920,12 +922,135 @@ def review_feedback_script() -> str:
       return {state: "queued", label: "Waiting for agent", busy: true};
     }
     if (latest && latest.author === "user") {
+      const destination = latest.destination || thread.destination || "";
+      const activeMessageId = activeUserMessageByDestination.get(destination);
+      const live = destination && activeMessageId === latest.id
+        ? agentProgress.get(destination)
+        : null;
+      if (live) {
+        const tool = live.tool_name || "tool";
+        if (live.status_event === "tool_started") {
+          return {state: "processing", label: `Running ${tool}`, busy: true};
+        }
+        if (live.status_event === "tool_finished") {
+          return {state: "processing", label: `Finished ${tool}`, busy: true};
+        }
+        if (live.status_event === "compact_checkpoint") {
+          return {state: "processing", label: "Compacting context", busy: true};
+        }
+        if (live.status_event === "stop_blocked") {
+          return {state: "processing", label: "Checking task state", busy: true};
+        }
+      }
       return {state: "processing", label: "Agent is processing", busy: true};
     }
     if (latest && latest.author === "assistant") {
       return {state: "answered", label: "Answered", busy: false};
     }
     return {state: "open", label: "Open", busy: false};
+  }
+
+  function threadOverviewStatus(thread, positionState) {
+    const progress = threadProgress(thread);
+    const lifecycle = thread.status === "resolved" ? "Resolved" : "Open";
+    return `${lifecycle} · ${progress.label} · ${threadPositionLabel(positionState)}`;
+  }
+
+  function populateThreadState(state, thread) {
+    const progress = threadProgress(thread);
+    state.classList.remove("is-queued", "is-processing", "is-answered", "is-open");
+    state.classList.add(`is-${progress.state}`);
+    state.replaceChildren();
+    if (progress.busy) {
+      const spinner = document.createElement("span");
+      spinner.className = "review-thread-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      state.append(spinner);
+    }
+    const stateText = document.createElement("span");
+    stateText.textContent = thread.status === "resolved"
+      ? `Resolved · ${progress.label}`
+      : progress.label;
+    state.append(stateText);
+  }
+
+  function refreshThreadProgress(destination) {
+    for (const thread of threads.values()) {
+      const messages = thread.messages || [];
+      const latest = messages.length ? messages[messages.length - 1] : null;
+      const threadDestination = latest && latest.author === "user"
+        ? latest.destination || thread.destination || ""
+        : "";
+      if (threadDestination !== destination) {
+        continue;
+      }
+      const card = document.querySelector(
+        `.review-thread-card[data-review-thread-id="${cssEscape(thread.id)}"]`
+      );
+      const state = card && card.querySelector(".review-thread-state");
+      if (state) {
+        populateThreadState(state, thread);
+      }
+      const overview = document.querySelector(
+        `.review-thread-overview-item[data-review-thread-id="${cssEscape(thread.id)}"]`
+      );
+      const overviewStatus = overview && overview.querySelector(
+        ".review-thread-overview-status"
+      );
+      if (overviewStatus) {
+        const position = locateThread(thread);
+        overviewStatus.textContent = threadOverviewStatus(thread, position.state);
+      }
+    }
+  }
+
+  function synchronizeActiveUserMessages(nextThreads) {
+    const nextActive = new Map();
+    for (const thread of nextThreads) {
+      const messages = thread.messages || [];
+      const latest = messages.length ? messages[messages.length - 1] : null;
+      if (!latest || latest.author !== "user") {
+        continue;
+      }
+      const destination = latest.destination || thread.destination || "";
+      if (!destination) {
+        continue;
+      }
+      const previous = nextActive.get(destination);
+      if (!previous || String(previous.created_at || "") <= String(latest.created_at || "")) {
+        nextActive.set(destination, latest);
+      }
+    }
+    for (const [destination, message] of nextActive) {
+      const previousId = activeUserMessageByDestination.get(destination);
+      if (previousId && previousId !== message.id) {
+        agentProgress.delete(destination);
+      }
+      activeUserMessageByDestination.set(destination, message.id);
+    }
+    for (const destination of Array.from(activeUserMessageByDestination.keys())) {
+      if (!nextActive.has(destination)) {
+        activeUserMessageByDestination.delete(destination);
+        agentProgress.delete(destination);
+      }
+    }
+  }
+
+  function compareThreadOverviewEntries(left, right) {
+    const leftAnchored = Boolean(left.position.row);
+    const rightAnchored = Boolean(right.position.row);
+    if (leftAnchored !== rightAnchored) {
+      return leftAnchored ? -1 : 1;
+    }
+    const leftRow = left.position.rows[0];
+    const rightRow = right.position.rows[0];
+    if (leftAnchored && rightAnchored && leftRow !== rightRow) {
+      return leftRow.compareDocumentPosition(rightRow)
+        & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    }
+    return threadLocationLabel(left.thread).localeCompare(
+      threadLocationLabel(right.thread), undefined, {numeric: true}
+    );
   }
 
   function threadCard(thread, positionState) {
@@ -939,21 +1064,10 @@ def review_feedback_script() -> str:
     const location = document.createElement("strong");
     location.textContent = `${threadPositionLabel(positionState)} · ${threadLocationLabel(thread)}`;
     const state = document.createElement("span");
-    const progress = threadProgress(thread);
-    state.className = `review-thread-state is-${progress.state}`;
+    state.className = "review-thread-state";
     state.setAttribute("role", "status");
     state.setAttribute("aria-live", "polite");
-    if (progress.busy) {
-      const spinner = document.createElement("span");
-      spinner.className = "review-thread-spinner";
-      spinner.setAttribute("aria-hidden", "true");
-      state.append(spinner);
-    }
-    const stateText = document.createElement("span");
-    stateText.textContent = thread.status === "resolved"
-      ? `Resolved · ${progress.label}`
-      : progress.label;
-    state.append(stateText);
+    populateThreadState(state, thread);
     head.append(location);
     const messages = document.createElement("div");
     messages.className = "review-thread-messages";
@@ -1039,11 +1153,7 @@ def review_feedback_script() -> str:
       location.textContent = threadLocationLabel(entry.thread);
       const status = document.createElement("span");
       status.className = "review-thread-overview-status";
-      const progress = threadProgress(entry.thread);
-      const threadState = entry.thread.status === "resolved"
-        ? `Resolved · ${progress.label}`
-        : progress.label;
-      status.textContent = `${threadState} · ${threadPositionLabel(entry.position.state)}`;
+      status.textContent = threadOverviewStatus(entry.thread, entry.position.state);
       const messages = entry.thread.messages || [];
       const latest = document.createElement("span");
       latest.className = "review-thread-overview-preview";
@@ -1125,6 +1235,7 @@ def review_feedback_script() -> str:
       }
       (document.querySelector("main") || document.body).append(panel);
     }
+    overviewEntries.sort(compareThreadOverviewEntries);
     renderThreadOverview(overviewEntries);
     renderDrafts();
     if (focusedReply) {
@@ -1171,6 +1282,7 @@ def review_feedback_script() -> str:
         return;
       }
       threadsPayloadSignature = nextSignature;
+      synchronizeActiveUserMessages(result.threads || []);
       threads.clear();
       for (const thread of result.threads || []) {
         threads.set(thread.id, thread);
@@ -1223,6 +1335,29 @@ def review_feedback_script() -> str:
     });
     reviewEventSource.addEventListener("review-threads", function () {
       loadThreads(true);
+    });
+    reviewEventSource.addEventListener("agent-progress", function (event) {
+      let payload = null;
+      try {
+        payload = JSON.parse(event.data || "{}");
+      } catch (_error) {
+        return;
+      }
+      if (!payload || !payload.agent_type || !payload.session_id) {
+        return;
+      }
+      const destination = `${payload.agent_type}:${payload.session_id}`;
+      agentProgress.set(destination, payload);
+      refreshThreadProgress(destination);
+      if (payload.status_event === "tool_finished") {
+        window.setTimeout(function () {
+          if (agentProgress.get(destination) !== payload) {
+            return;
+          }
+          agentProgress.delete(destination);
+          refreshThreadProgress(destination);
+        }, 4000);
+      }
     });
     reviewEventSource.addEventListener("report-content", function () {
       reviewEventSource.close();

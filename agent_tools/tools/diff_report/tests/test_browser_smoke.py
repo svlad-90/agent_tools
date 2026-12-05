@@ -130,9 +130,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     close() {
                       this.readyState = FakeEventSource.CLOSED;
                     }
-                    emit(name) {
+                    emit(name, data) {
                       const callback = this.listeners.get(name);
-                      if (callback) callback(new Event(name));
+                      if (callback) callback({type: name, data: data || ""});
                     }
                   }
                   window.EventSource = FakeEventSource;
@@ -177,6 +177,7 @@ class BrowserSmokeTests(unittest.TestCase):
                         author: "user",
                         body: item.text,
                         created_at: "2026-11-30T10:00:00+00:00",
+                        destination: queuedDeliveryCompleted ? "codex:session-1" : null,
                       }, ...(assistantReplyAvailable ? [{
                         id: "20000000-0000-4000-8000-000000000002",
                         author: "assistant",
@@ -422,6 +423,21 @@ class BrowserSmokeTests(unittest.TestCase):
                   const processingSpinner = Boolean(document.querySelector(
                     ".review-thread-card.is-current .review-thread-spinner"
                   ));
+                  const processingThreadNode = document.querySelector(
+                    ".review-thread-card.is-current"
+                  );
+                  eventSources[0].emit("agent-progress", JSON.stringify({
+                    agent_type: "codex",
+                    session_id: "session-1",
+                    status_event: "tool_started",
+                    tool_name: "Bash",
+                  }));
+                  const liveToolStatus = document.querySelector(
+                    ".review-thread-card.is-current .review-thread-state"
+                  ).textContent;
+                  const liveProgressKeptThreadNode = processingThreadNode === document.querySelector(
+                    ".review-thread-card.is-current"
+                  );
                   assistantReplyAvailable = true;
                   eventSources[0].emit("review-threads");
                   await new Promise(resolve => setTimeout(resolve, 0));
@@ -613,6 +629,8 @@ class BrowserSmokeTests(unittest.TestCase):
                     processingStatus,
                     processingStateAtConversationEnd,
                     processingSpinner,
+                    liveToolStatus,
+                    liveProgressKeptThreadNode,
                     answeredStatus,
                     answeredStateAtConversationEnd,
                     answeredSpinner,
@@ -694,6 +712,8 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertEqual("Agent is processing", result.get("processingStatus"))
         self.assertTrue(result.get("processingStateAtConversationEnd"), result)
         self.assertTrue(result.get("processingSpinner"), result)
+        self.assertEqual("Running Bash", result.get("liveToolStatus"), result)
+        self.assertTrue(result.get("liveProgressKeptThreadNode"), result)
         self.assertEqual("Answered", result.get("answeredStatus"))
         self.assertTrue(result.get("answeredStateAtConversationEnd"), result)
         self.assertFalse(result.get("answeredSpinner"), result)
@@ -1411,6 +1431,9 @@ class BrowserSmokeTests(unittest.TestCase):
                     overviewText: overviewItems.map(function (item) {
                       return item.textContent;
                     }).join("\n"),
+                    overviewOrder: overviewItems.map(function (item) {
+                      return item.dataset.reviewThreadId;
+                    }),
                     resolvedOverviewGrey: partialOverview.classList.contains("is-resolved"),
                     focusedPartial: document.activeElement.classList.contains("is-partial"),
                   };
@@ -1425,6 +1448,12 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("rangeDowngradeBlocked"), result)
         self.assertEqual([], result.get("contextAfter"), result)
         self.assertEqual(3, result.get("overviewCount"), result)
+        self.assertEqual(
+            ["partial", "relocated", "outdated"],
+            result.get("overviewOrder"),
+            result,
+        )
+        self.assertIn("Open · Agent is processing · Moved", result.get("overviewText", ""))
         self.assertIn("Relocated duplicate", result.get("overviewText", ""))
         self.assertIn("Partially stale targets", result.get("overviewText", ""))
         self.assertIn(

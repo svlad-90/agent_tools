@@ -917,6 +917,12 @@ def _record_harness_debug_event(update: HarnessStatusUpdate) -> None:
             stream.write(json.dumps(data, ensure_ascii=False, sort_keys=True))
             stream.write("\n")
     except OSError:
+        pass
+    try:
+        from .ipc import notify_workspace_ipc
+
+        notify_workspace_ipc(_workspace_for_task(task_dir), "harness_status", data)
+    except (ImportError, OSError):
         return
 
 

@@ -141,6 +141,7 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
             "review_feedback_multi_target",
             "review_feedback_events",
             "review_report_content",
+                "agent_progress_events",
         ]
         assert handshake["artifact_roots"] == ["tasks/*/report/drawio"]
         assert handshake["review_feedback"]["delivery"] == "queue"
@@ -1055,6 +1056,95 @@ def test_diff_report_feedback_server_streams_review_events(tmp_path: Path) -> No
         assert stream.readline() == b"\n"
     finally:
         stream.close()
+        handle.stop()
+
+
+def test_diff_report_feedback_server_streams_transient_agent_progress(tmp_path: Path) -> None:
+    task = tmp_path / "tasks" / "sample"
+    report = task / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    query = urllib.parse.urlencode(
+        {"report": report.as_uri(), "report_token": "report-secret"}
+    )
+    stream = urllib.request.urlopen(
+        f"{handle.base_url}/api/v1/review-events?{query}",
+        timeout=5,
+    )
+    try:
+        assert stream.readline() == b"event: ready\n"
+        assert stream.readline() == b"data: {}\n"
+        assert stream.readline() == b"\n"
+
+        assert handle.publish_agent_progress(
+            {
+                "task_dir": str(task.resolve()),
+                "agent_type": "codex",
+                "session_id": "thread-1",
+                "status_event": "tool_started",
+                "tool_name": "Bash",
+                "tool_detail": "secret command must not cross the report boundary",
+                "outcome": "started",
+                "updated_at": "2026-12-05T12:00:00+02:00",
+            }
+        )
+
+        event_id = stream.readline()
+        assert event_id.startswith(b"id: ")
+        assert stream.readline() == b"event: agent-progress\n"
+        payload = json.loads(stream.readline().removeprefix(b"data: "))
+        assert payload == {
+            "agent_type": "codex",
+            "session_id": "thread-1",
+            "status_event": "tool_started",
+            "tool_name": "Bash",
+            "outcome": "started",
+            "updated_at": "2026-12-05T12:00:00+02:00",
+            "id": int(event_id.removeprefix(b"id: ").strip()),
+        }
+        assert stream.readline() == b"\n"
+    finally:
+        stream.close()
+        handle.stop()
+
+
+def test_diff_report_feedback_server_replays_progress_after_sse_reconnect(tmp_path: Path) -> None:
+    task = tmp_path / "tasks" / "sample"
+    report = task / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    handle = start_diff_report_feedback_server(tmp_path, port=0)
+    query = urllib.parse.urlencode(
+        {"report": report.as_uri(), "report_token": "report-secret"}
+    )
+    try:
+        assert handle.publish_agent_progress(
+            {
+                "task_dir": str(task.resolve()),
+                "agent_type": "codex",
+                "session_id": "thread-1",
+                "status_event": "tool_started",
+                "tool_name": "Bash",
+            }
+        )
+        request = urllib.request.Request(
+            f"{handle.base_url}/api/v1/review-events?{query}",
+            headers={"Last-Event-ID": "0"},
+        )
+        stream = urllib.request.urlopen(request, timeout=5)
+        try:
+            assert stream.readline() == b"event: ready\n"
+            assert stream.readline() == b"data: {}\n"
+            assert stream.readline() == b"\n"
+            assert stream.readline().startswith(b"id: ")
+            assert stream.readline() == b"event: agent-progress\n"
+            payload = json.loads(stream.readline().removeprefix(b"data: "))
+            assert payload["session_id"] == "thread-1"
+            assert stream.readline() == b"\n"
+        finally:
+            stream.close()
+    finally:
         handle.stop()
 
 

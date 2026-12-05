@@ -22,6 +22,7 @@ from agent_tools.agent_workspace.components.gtk_desktop.src.codex_terminal_mouse
 from agent_tools.agent_workspace.components.harness_adapter.api import AgentType
 from agent_tools.agent_workspace.components.harness_adapter.api import HarnessDebugEvent
 from agent_tools.agent_workspace.components.harness_adapter.api import HarnessStatusEvent
+from agent_tools.agent_workspace.components.harness_adapter.api import WorkspaceIpcEvent
 from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackItem
 from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackSubmission
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
@@ -173,6 +174,36 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
     assert delivery.destination == "codex:codex-real-session-id"
 
 
+def test_gtk_uses_claude_harness_session_id_for_review_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    terminal = object()
+    session = TerminalSession(1, task_path, "claude", terminal, object())  # type: ignore[arg-type]
+    session.agent_session_id = "claude-real-session-id"
+    fed: list[tuple[object, str]] = []
+    monkeypatch.setattr(gtk_ui_module, "_feed_terminal", lambda target, text: fed.append((target, text)))
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000001",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+
+    delivery = gui._deliver_diff_review_feedback_to_session(session, submission)
+
+    assert delivery.status == "delivered"
+    assert delivery.destination == "claude:claude-real-session-id"
+    assert fed == [(terminal, _review_feedback_terminal_input(submission.prompt))]
+
+
 def test_gtk_selects_remote_codex_without_idle_hook(tmp_path: Path) -> None:
     task_path = tmp_path / "tasks" / "sample"
     session = TerminalSession(1, task_path, "codex", object(), object())  # type: ignore[arg-type]
@@ -286,6 +317,28 @@ def test_gtk_feedback_server_receives_live_agent_delivery_sink(
     assert captured["workspace"] == tmp_path
     assert getattr(sink, "__self__", None) is gui
     assert gui.diff_report_feedback_server is handle
+
+
+def test_gtk_forwards_transient_harness_progress_to_diff_reports() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    published: list[dict[str, object]] = []
+
+    class Server:
+        def publish_agent_progress(self, payload: dict[str, object]) -> bool:
+            published.append(payload)
+            return True
+
+    gui.diff_report_feedback_server = Server()
+    payload: dict[str, object] = {
+        "task_dir": "/workspace/tasks/sample",
+        "session_id": "thread-1",
+        "status_event": "tool_started",
+    }
+
+    gui._on_workspace_ipc_event(WorkspaceIpcEvent("unrelated", payload))
+    gui._on_workspace_ipc_event(WorkspaceIpcEvent("harness_status", payload))
+
+    assert published == [payload]
 
 
 class FakeCheckButton:

@@ -504,6 +504,41 @@ def test_harness_adapter_workspace_ipc_delivers_event(tmp_path: Path) -> None:
     assert seen[0].payload["session_id"] == "s1"
 
 
+def test_harness_status_is_forwarded_to_workspace_ipc(tmp_path: Path) -> None:
+    task_dir = _task(tmp_path)
+    seen = []
+    delivered_event = threading.Event()
+
+    def on_event(event) -> None:
+        seen.append(event)
+        delivered_event.set()
+
+    server = start_workspace_ipc_server(tmp_path, on_event)
+    if server is None:
+        pytest.skip("workspace IPC server is unavailable in this environment")
+    try:
+        record_harness_status(
+            task_dir,
+            agent_type=AgentType.CODEX,
+            session_id="thread-1",
+            event=HarnessStatusEvent.TOOL_STARTED,
+            icon="tool",
+            message="Tool use started.",
+            tool_name="Bash",
+            tool_detail="private command detail",
+            outcome="started",
+        )
+        assert delivered_event.wait(1.0)
+    finally:
+        server.close()
+
+    assert len(seen) == 1
+    assert seen[0].event_type == "harness_status"
+    assert seen[0].payload["task_dir"] == str(task_dir.resolve())
+    assert seen[0].payload["session_id"] == "thread-1"
+    assert seen[0].payload["tool_name"] == "Bash"
+
+
 def test_harness_adapter_precompact_logs_pending_codex_checkpoint_when_journal_is_stale(tmp_path: Path) -> None:
     task_dir = _task(tmp_path)
     clear_harness_debug_events(tmp_path)

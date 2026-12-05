@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
@@ -57,6 +58,7 @@ DIFF_REPORT_FEEDBACK_CAPABILITIES = (
     "review_feedback_multi_target",
     "review_feedback_events",
     "review_report_content",
+    "agent_progress_events",
 )
 DIFF_REPORT_FEEDBACK_PORTS = tuple(range(8765, 8770))
 _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
@@ -88,6 +90,9 @@ class DiffReportFeedbackServerHandle:
             ).start()
             return
         self._finish_stop()
+
+    def publish_agent_progress(self, payload: dict[str, object]) -> bool:
+        return self.server.review_events.publish_agent_progress(payload)
 
     def _finish_stop(self) -> None:
         self.server.shutdown()
@@ -123,6 +128,8 @@ class ReviewEventHub:
         self._closed = False
         self._active_streams = 0
         self._connections: set[socket.socket] = set()
+        self._agent_event_id = 0
+        self._agent_events: dict[str, deque[tuple[int, dict[str, object]]]] = {}
 
     def current(self, report_path: Path) -> int:
         with self._condition:
@@ -135,6 +142,48 @@ class ReviewEventHub:
                 return
             self._versions[key] = self._versions.get(key, 0) + 1
             self._condition.notify_all()
+
+    def publish_agent_progress(self, payload: dict[str, object]) -> bool:
+        task_dir = payload.get("task_dir")
+        if not isinstance(task_dir, str) or not task_dir:
+            return False
+        event = {
+            key: payload[key]
+            for key in (
+                "agent_type",
+                "session_id",
+                "status_event",
+                "tool_name",
+                "outcome",
+                "updated_at",
+            )
+            if isinstance(payload.get(key), str)
+        }
+        if not event.get("session_id") or not event.get("status_event"):
+            return False
+        with self._condition:
+            if self._closed:
+                return False
+            self._agent_event_id += 1
+            event["id"] = self._agent_event_id
+            events = self._agent_events.setdefault(task_dir, deque(maxlen=100))
+            events.append((self._agent_event_id, event))
+            self._condition.notify_all()
+        return True
+
+    def current_agent_event(self, task_path: Path) -> int:
+        with self._condition:
+            events = self._agent_events.get(str(task_path.resolve()))
+            return events[-1][0] if events else 0
+
+    def agent_events_since(
+        self,
+        task_path: Path,
+        event_id: int,
+    ) -> list[tuple[int, dict[str, object]]]:
+        with self._condition:
+            events = self._agent_events.get(str(task_path.resolve()), ())
+            return [(item_id, dict(payload)) for item_id, payload in events if item_id > event_id]
 
     def close(self, *, wait: bool = True) -> None:
         with self._condition:
@@ -162,14 +211,30 @@ class ReviewEventHub:
             self._connections.discard(connection)
             self._condition.notify_all()
 
-    def wait(self, report_path: Path, version: int, timeout: float) -> tuple[int, bool]:
+    def wait(
+        self,
+        report_path: Path,
+        version: int,
+        agent_event_id: int,
+        timeout: float,
+    ) -> tuple[int, int, bool]:
         key = str(report_path)
+        task_key = str(report_path.parents[2].resolve())
         with self._condition:
             self._condition.wait_for(
-                lambda: self._closed or self._versions.get(key, 0) != version,
+                lambda: (
+                    self._closed
+                    or self._versions.get(key, 0) != version
+                    or (
+                        self._agent_events.get(task_key)
+                        and self._agent_events[task_key][-1][0] != agent_event_id
+                    )
+                ),
                 timeout=timeout,
             )
-            return self._versions.get(key, 0), self._closed
+            events = self._agent_events.get(task_key)
+            next_agent_event_id = events[-1][0] if events else 0
+            return self._versions.get(key, 0), next_agent_event_id, self._closed
 
 
 class ReviewFeedbackRetryWorker:
@@ -614,12 +679,26 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
             version = self.server.review_events.current(report_path)
+            current_agent_event_id = self.server.review_events.current_agent_event(task_path)
+            try:
+                requested_agent_event_id = int(self.headers.get("Last-Event-ID", ""))
+            except ValueError:
+                requested_agent_event_id = current_agent_event_id
+            agent_event_id = min(
+                max(0, requested_agent_event_id),
+                current_agent_event_id,
+            )
             revision = review_report_revision(task_path, report)
             last_keepalive = time.monotonic()
             self.wfile.write(b"event: ready\ndata: {}\n\n")
             self.wfile.flush()
             while True:
-                next_version, closed = self.server.review_events.wait(report_path, version, 2.0)
+                next_version, next_agent_event_id, closed = self.server.review_events.wait(
+                    report_path,
+                    version,
+                    agent_event_id,
+                    2.0,
+                )
                 if closed:
                     return
                 next_report_signature = _report_file_signature(report_path)
@@ -638,11 +717,25 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                 changed = next_version != version or next_revision != revision
                 version = next_version
                 revision = next_revision
+                sent = False
                 if changed:
                     self.wfile.write(b"event: review-threads\ndata: {}\n\n")
                     self.wfile.flush()
                     last_keepalive = time.monotonic()
-                elif time.monotonic() - last_keepalive >= 15.0:
+                    sent = True
+                for event_id, payload in self.server.review_events.agent_events_since(
+                    task_path,
+                    agent_event_id,
+                ):
+                    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    self.wfile.write(
+                        f"id: {event_id}\nevent: agent-progress\ndata: {data}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+                    sent = True
+                agent_event_id = next_agent_event_id
+                if not sent and time.monotonic() - last_keepalive >= 15.0:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_keepalive = time.monotonic()
