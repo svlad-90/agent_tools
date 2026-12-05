@@ -1013,12 +1013,13 @@ def review_feedback_script() -> str:
   }
 
   function renderThreadOverview(entries) {
+    const host = document.querySelector("[data-review-thread-overview-host]");
     const panel = document.createElement("section");
     panel.className = "review-thread-overview";
     const head = document.createElement("div");
     head.className = "review-thread-overview-head";
     const heading = document.createElement("h2");
-    heading.textContent = "Review comments";
+    heading.textContent = host ? "Threads" : "Review comments";
     const count = document.createElement("span");
     count.textContent = `${entries.length} ${entries.length === 1 ? "thread" : "threads"}`;
     head.append(heading, count);
@@ -1051,6 +1052,10 @@ def review_feedback_script() -> str:
       list.append(button);
     }
     panel.append(head, list);
+    if (host) {
+      host.replaceChildren(panel);
+      return;
+    }
     const summary = document.getElementById("summary-section");
     const firstFile = document.querySelector(".file");
     if (summary) {

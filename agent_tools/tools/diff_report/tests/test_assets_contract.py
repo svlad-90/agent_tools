@@ -146,6 +146,8 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn(".num.is-review-range", styles)
         self.assertIn(".code.has-review-thread-target", styles)
         self.assertIn(".review-thread-overview-list", styles)
+        self.assertIn(".review-nav-tree .review-thread-overview-item", styles)
+        self.assertIn(".review-thread-overview-host:empty", styles)
         self.assertIn(".review-thread-overview-item.is-resolved", styles)
         self.assertIn(".review-thread-overview-item.is-resolved:focus-visible", styles)
         self.assertIn(".review-edit-button:disabled", styles)

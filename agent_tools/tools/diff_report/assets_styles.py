@@ -313,6 +313,16 @@ def stylesheet() -> str:
     .review-thread-overview-item strong { min-width: 0; overflow-wrap: anywhere; color: var(--link); }
     .review-thread-overview-preview { grid-column: 1 / -1; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
     .review-thread-overview-empty { margin: 0; color: var(--muted); }
+    .review-thread-overview-host:empty { display: none; }
+    .review-nav-tree .review-thread-overview-host { margin: 12px 10px 4px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .review-nav-tree .review-thread-overview { gap: 7px; }
+    .review-nav-tree .review-thread-overview-head { align-items: center; }
+    .review-nav-tree .review-thread-overview-head h2 { font-size: 13px; }
+    .review-nav-tree .review-thread-overview-head span { font-size: 11px; }
+    .review-nav-tree .review-thread-overview-list { gap: 5px; }
+    .review-nav-tree .review-thread-overview-item { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 7px 8px; font-size: 12px; }
+    .review-nav-tree .review-thread-overview-status { font-size: 11px; }
+    .review-nav-tree .review-thread-overview-preview { display: -webkit-box; overflow: hidden; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
     .review-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; color: var(--link); font-size: 13px; }
     .review-thread-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 750; }
     .review-thread-state.is-thread-footer { display: flex; justify-content: flex-end; margin-top: 8px; }

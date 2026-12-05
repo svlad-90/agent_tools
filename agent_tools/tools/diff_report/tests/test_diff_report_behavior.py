@@ -83,6 +83,7 @@ class DiffReportBehaviorTests(unittest.TestCase):
         self.assertIn("<strong>1</strong>", html)
         self.assertIn("print(&#x27;new&#x27;)", html)
         self.assertIn('<section class="review-nav" id="review-comments">', html)
+        self.assertIn("data-review-thread-overview-host", html)
         self.assertIn("<h2>Files Changed</h2>", html)
         self.assertIn('href="#app.py">app.py</a>', html)
 

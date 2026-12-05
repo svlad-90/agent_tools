@@ -288,6 +288,7 @@ def _render_comments_index(
 
     parts.append('    <nav class="review-nav-tree" aria-label="Review comments navigation">\n')
     render_tree(tree, 0)
+    parts.append('      <div class="review-thread-overview-host" data-review-thread-overview-host></div>\n')
     parts.append("    </nav>\n")
     parts.append('    <div class="review-nav-resizer" aria-hidden="true"></div>\n')
     parts.append("  </section>\n")

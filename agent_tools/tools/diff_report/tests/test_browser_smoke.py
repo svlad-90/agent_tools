@@ -383,8 +383,9 @@ class BrowserSmokeTests(unittest.TestCase):
                   )).some(function (item) {
                     return item.textContent.includes("Waiting for agent");
                   });
-                  const overviewAfterSummary = document.querySelector("#summary-section")
-                    .nextElementSibling.classList.contains("review-thread-overview");
+                  const overviewInReviewNav = Boolean(document.querySelector(
+                    "#review-comments [data-review-thread-overview-host] > .review-thread-overview"
+                  ));
                   const queuedCreationLocked = add.disabled;
                   const queuedStatus = document.querySelector(".review-submit-status").textContent;
                   add.click();
@@ -601,7 +602,7 @@ class BrowserSmokeTests(unittest.TestCase):
                     queuedDraftHidden,
                     queuedThreadVisible,
                     queuedOverviewVisible,
-                    overviewAfterSummary,
+                    overviewInReviewNav,
                     queuedCreationLocked,
                     queuedEditorBlocked,
                     queuedStatus,
@@ -682,7 +683,7 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("queuedDraftHidden"), result)
         self.assertTrue(result.get("queuedThreadVisible"), result)
         self.assertTrue(result.get("queuedOverviewVisible"), result)
-        self.assertTrue(result.get("overviewAfterSummary"), result)
+        self.assertTrue(result.get("overviewInReviewNav"), result)
         self.assertFalse(result.get("queuedCreationLocked"), result)
         self.assertFalse(result.get("queuedEditorBlocked"), result)
         self.assertIn("automatic delivery", result.get("queuedStatus", ""))
@@ -1675,6 +1676,25 @@ class BrowserSmokeTests(unittest.TestCase):
                   }
                   freshHtml = freshDocument.documentElement.outerHTML;
                   let resolveReportContent = null;
+                  const liveThread = {
+                    id: "10000000-0000-4000-8000-000000000099",
+                    submission_id: "30000000-0000-4000-8000-000000000099",
+                    file: "src/demo.py",
+                    line: 1,
+                    side: "new",
+                    code: "current_value()",
+                    anchor_format: "source-v1",
+                    context_before: [],
+                    context_after: [],
+                    status: "open",
+                    delivery_status: "delivered",
+                    messages: [{
+                      id: "20000000-0000-4000-8000-000000000099",
+                      author: "user",
+                      body: "Keep this thread in the replaced navigation.",
+                      created_at: "2026-12-05T08:00:00+00:00",
+                    }],
+                  };
                   window.agentWorkspaceDiffFeedbackServer = {
                     port: 8765,
                     data: {
@@ -1690,7 +1710,7 @@ class BrowserSmokeTests(unittest.TestCase):
                       return {
                         ok: true,
                         status: 200,
-                        json: async function () { return {threads: []}; },
+                        json: async function () { return {threads: [liveThread]}; },
                       };
                     }
                     if (String(url).includes("/api/v1/review-report-content?")) {
@@ -1720,6 +1740,16 @@ class BrowserSmokeTests(unittest.TestCase):
                     await new Promise(resolve => setTimeout(resolve, 20));
                   }
                   const currentNav = document.querySelector("#review-comments");
+                  for (
+                    let attempt = 0;
+                    attempt < 50 && !currentNav.querySelector(".review-thread-overview-item");
+                    attempt += 1
+                  ) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  const originalOverviewHost = currentNav.querySelector(
+                    "[data-review-thread-overview-host]"
+                  );
                   currentNav.style.height = "32px";
                   currentNav.style.overflow = "auto";
                   currentNav.querySelector(".review-nav-file").classList.add("is-open");
@@ -1756,6 +1786,13 @@ class BrowserSmokeTests(unittest.TestCase):
                   const navStatePreserved = !navFile.classList.contains("is-open");
                   const navScrollPreserved = document.querySelector("#review-comments").scrollTop
                     === expectedNavScrollTop;
+                  const replacedOverviewHost = document.querySelector(
+                    "#review-comments [data-review-thread-overview-host]"
+                  );
+                  const overviewRestoredInReplacedNav = replacedOverviewHost
+                    !== originalOverviewHost
+                    && replacedOverviewHost.querySelector(".review-thread-overview-item")
+                      .textContent.includes("Keep this thread in the replaced navigation.");
                   navFile.classList.remove("is-open");
                   navFile.querySelector(":scope > .review-nav-row").dispatchEvent(
                     new MouseEvent("click", {bubbles: true, cancelable: true})
@@ -1778,6 +1815,7 @@ class BrowserSmokeTests(unittest.TestCase):
                     focusPreserved,
                     navScrollPreserved,
                     navStatePreserved,
+                    overviewRestoredInReplacedNav,
                     navLifecycleRebound: navFile.classList.contains("is-open"),
                     firstStreamClosed: sources[0].readyState === FakeEventSource.CLOSED,
                     reconnected: sources.length === 2
@@ -1800,6 +1838,7 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result.get("focusPreserved"), result)
         self.assertTrue(result.get("navScrollPreserved"), result)
         self.assertTrue(result.get("navStatePreserved"), result)
+        self.assertTrue(result.get("overviewRestoredInReplacedNav"), result)
         self.assertTrue(result.get("navLifecycleRebound"), result)
         self.assertTrue(result.get("firstStreamClosed"), result)
         self.assertTrue(result.get("reconnected"), result)
