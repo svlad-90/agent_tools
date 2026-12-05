@@ -977,6 +977,23 @@ def review_feedback_script() -> str:
     return `${lifecycle} · ${progress.label} · ${threadPositionLabel(positionState)}`;
   }
 
+  function populateThreadOverviewStatus(status, thread, positionState) {
+    const progress = threadProgress(thread);
+    const chips = [
+      [thread.status === "resolved" ? "Resolved" : "Open", `is-${thread.status}`],
+      [progress.label, `is-${progress.state}`],
+      [threadPositionLabel(positionState), `is-${positionState}`],
+    ];
+    status.replaceChildren();
+    status.setAttribute("aria-label", threadOverviewStatus(thread, positionState));
+    for (const [label, className] of chips) {
+      const chip = document.createElement("span");
+      chip.className = `review-thread-overview-chip ${className}`;
+      chip.textContent = label;
+      status.append(chip);
+    }
+  }
+
   function populateThreadState(state, thread) {
     const progress = threadProgress(thread);
     state.classList.remove("is-queued", "is-processing", "is-answered", "is-open");
@@ -1020,7 +1037,7 @@ def review_feedback_script() -> str:
       );
       if (overviewStatus) {
         const position = locateThread(thread);
-        overviewStatus.textContent = threadOverviewStatus(thread, position.state);
+        populateThreadOverviewStatus(overviewStatus, thread, position.state);
       }
     }
   }
@@ -1174,7 +1191,7 @@ def review_feedback_script() -> str:
       location.textContent = threadLocationLabel(entry.thread);
       const status = document.createElement("span");
       status.className = "review-thread-overview-status";
-      status.textContent = threadOverviewStatus(entry.thread, entry.position.state);
+      populateThreadOverviewStatus(status, entry.thread, entry.position.state);
       const messages = entry.thread.messages || [];
       const latest = document.createElement("span");
       latest.className = "review-thread-overview-preview";

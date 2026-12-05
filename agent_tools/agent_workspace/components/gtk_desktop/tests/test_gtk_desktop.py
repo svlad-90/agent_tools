@@ -123,10 +123,8 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
     older.started_at = 10
     newest = TerminalSession(2, task_path, "codex", newest_terminal, object())  # type: ignore[arg-type]
     newest.started_at = 20
-    newest.child_pid = 123
-    newest.run_id = "run-2"
     newest.agent_session_id = "codex-real-session-id"
-    newest.agent_transport_url = "unix:///tmp/agent-workspace.sock"
+    newest.agent_transport_url = "unix:///tmp/previous-agent-workspace.sock"
     shell = TerminalSession(3, task_path, "shell", object(), object())  # type: ignore[arg-type]
     other = TerminalSession(4, other_task_path, "codex", object(), object())  # type: ignore[arg-type]
     gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
@@ -141,22 +139,9 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
             return AgentMessageDelivery(True, destination=f"codex:{thread_id}")
 
     gui.codex_message_transport = FakeTransport()  # type: ignore[assignment]
-    gui._latest_harness_debug_event_by_task = lambda: {  # type: ignore[method-assign]
-        task_path: HarnessDebugEvent(
-            21_000_000_000,
-            task_path,
-            AgentType.CODEX,
-            "codex-real-session-id",
-            "Stop",
-            HarnessStatusEvent.STOP_ALLOWED,
-            "○",
-            "Stop allowed.",
-            "",
-            "",
-            "allowed",
-            "2026-11-29T00:00:00+00:00",
-        )
-    }
+    gui._latest_harness_debug_event_by_task = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        AssertionError("remote Codex delivery must not depend on an idle hook")
+    )
     item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
     submission = ReviewFeedbackSubmission(
         "00000000-0000-4000-8000-000000000001",
@@ -210,11 +195,9 @@ def test_gtk_uses_claude_harness_session_id_for_review_progress(
 def test_gtk_selects_remote_codex_without_idle_hook(tmp_path: Path) -> None:
     task_path = tmp_path / "tasks" / "sample"
     session = TerminalSession(1, task_path, "codex", object(), object())  # type: ignore[arg-type]
-    session.child_pid = 123
-    session.run_id = "run-1"
     session.started_at = 2_000_000_000
     session.agent_session_id = "codex-real-session-id"
-    session.agent_transport_url = "unix:///tmp/agent-workspace.sock"
+    session.agent_transport_url = "unix:///tmp/previous-agent-workspace.sock"
     gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
     gui.terminal_sessions = {1: session}
     gui.codex_message_transport = type(

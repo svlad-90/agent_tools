@@ -303,7 +303,12 @@ def stylesheet() -> str:
     .review-thread-overview { display: grid; gap: 10px; }
     .review-thread-overview-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
     .review-thread-overview-head h2 { margin: 0; }
-    .review-thread-overview-head span, .review-thread-overview-status { color: var(--muted); font-size: 13px; font-weight: 750; text-transform: capitalize; }
+    .review-thread-overview-head span { color: var(--muted); font-size: 13px; font-weight: 750; text-transform: capitalize; }
+    .review-thread-overview-status { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
+    .review-thread-overview-chip { display: inline-flex; align-items: center; min-height: 18px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 999px; background: var(--panel); color: var(--muted); font-size: 10px; font-weight: 800; line-height: 1.2; text-transform: none; white-space: nowrap; }
+    .review-thread-overview-chip.is-open, .review-thread-overview-chip.is-current, .review-thread-overview-chip.is-processing { border-color: color-mix(in srgb, var(--link) 48%, var(--border)); color: var(--link); }
+    .review-thread-overview-chip.is-resolved, .review-thread-overview-chip.is-answered { border-color: color-mix(in srgb, var(--stat-add) 48%, var(--border)); color: var(--stat-add); }
+    .review-thread-overview-chip.is-queued, .review-thread-overview-chip.is-outdated { border-color: var(--comment-border); color: var(--comment-border); }
     .review-thread-overview-list { display: grid; gap: 6px; }
     .review-thread-overview-item { display: grid; grid-template-columns: minmax(180px, 1fr) auto; gap: 4px 12px; width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); cursor: pointer; font: 13px/1.35 var(--font-stack); text-align: left; }
     .review-thread-overview-item:hover, .review-thread-overview-item:focus-visible { border-color: var(--link); background: var(--button-hover-bg); outline: none; }
@@ -321,7 +326,7 @@ def stylesheet() -> str:
     .review-nav-tree .review-thread-overview-head span { font-size: 11px; }
     .review-nav-tree .review-thread-overview-list { gap: 5px; }
     .review-nav-tree .review-thread-overview-item { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 7px 8px; font-size: 12px; }
-    .review-nav-tree .review-thread-overview-status { font-size: 11px; }
+    .review-nav-tree .review-thread-overview-status { justify-content: flex-start; }
     .review-nav-tree .review-thread-overview-preview { display: -webkit-box; overflow: hidden; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
     .review-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; color: var(--link); font-size: 13px; }
     .review-thread-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 750; }

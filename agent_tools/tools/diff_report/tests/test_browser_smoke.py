@@ -1635,6 +1635,11 @@ window.fetch = async function (url) {
                     overviewText: overviewItems.map(function (item) {
                       return item.textContent;
                     }).join("\n"),
+                    overviewChips: overviewItems.map(function (item) {
+                      return Array.from(item.querySelectorAll(
+                        ".review-thread-overview-chip"
+                      )).map(function (chip) { return chip.textContent; });
+                    }),
                     overviewOrder: overviewItems.map(function (item) {
                       return item.dataset.reviewThreadId;
                     }),
@@ -1657,13 +1662,17 @@ window.fetch = async function (url) {
             result.get("overviewOrder"),
             result,
         )
-        self.assertIn("Open · Agent is processing · Moved", result.get("overviewText", ""))
+        self.assertEqual(
+            [
+                ["Resolved", "Agent is processing", "Partially outdated"],
+                ["Open", "Agent is processing", "Moved"],
+                ["Open", "Agent is processing", "Outdated"],
+            ],
+            result.get("overviewChips"),
+            result,
+        )
         self.assertIn("Relocated duplicate", result.get("overviewText", ""))
         self.assertIn("Partially stale targets", result.get("overviewText", ""))
-        self.assertIn(
-            "Resolved · Agent is processing · Partially outdated",
-            result.get("overviewText", ""),
-        )
         self.assertIn("Fully stale targets", result.get("overviewText", ""))
         self.assertTrue(result.get("resolvedOverviewGrey"), result)
         self.assertTrue(result.get("focusedPartial"), result)

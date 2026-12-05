@@ -3915,10 +3915,10 @@ class WorkspaceGtkGui:
     ) -> ReviewFeedbackDelivery:
         if session.kind == "codex":
             remote_url = self.codex_message_transport.remote_url
-            if remote_url is None or session.agent_transport_url != remote_url:
+            if remote_url is None:
                 return ReviewFeedbackDelivery(
                     "queued",
-                    error="Codex session is not connected to the Agent Workspace app-server",
+                    error="Agent Workspace Codex app-server is unavailable",
                 )
             if session.agent_session_id is None:
                 return ReviewFeedbackDelivery("queued", error="Codex thread ID is unavailable")
@@ -3942,15 +3942,14 @@ class WorkspaceGtkGui:
         )
 
     def _review_feedback_session_is_ready(self, session: TerminalSession) -> bool:
-        if session.child_pid is None or session.run_id is None:
-            return False
         if session.kind == "codex":
             remote_url = self.codex_message_transport.remote_url
             return (
                 session.agent_session_id is not None
                 and remote_url is not None
-                and session.agent_transport_url == remote_url
             )
+        if session.child_pid is None or session.run_id is None:
+            return False
         event = self._latest_harness_debug_event_by_task().get(session.task_path)
         if (
             event is None
