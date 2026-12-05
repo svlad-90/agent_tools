@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import secrets
 from dataclasses import replace
 from pathlib import Path
 
@@ -68,10 +71,41 @@ def generate_report(
             base_dir=comments_output_path.parent,
             comments_file=comments_output_path,
         )
-    output_path.write_text(
-        render_html_report(title, source, rendered_comments, enable_drawio_editing=enable_drawio_editing),
-        encoding="utf-8",
+    review_feedback_token = (
+        _existing_review_feedback_token(output_path) if enable_drawio_editing else None
     )
+    rendered_html = render_html_report(
+        title,
+        source,
+        rendered_comments,
+        enable_drawio_editing=enable_drawio_editing,
+        review_feedback_token=review_feedback_token,
+    )
+    _atomic_write_text(output_path, rendered_html)
+
+
+def _existing_review_feedback_token(output_path: Path) -> str | None:
+    if not output_path.is_file():
+        return None
+    match = re.search(
+        r'<meta name="agent-workspace-review-feedback-token" content="([A-Za-z0-9_-]+)">',
+        output_path.read_text(encoding="utf-8"),
+    )
+    return match.group(1) if match is not None else None
+
+
+def _atomic_write_text(output_path: Path, content: str) -> None:
+    temporary_path = output_path.with_name(
+        f".{output_path.name}.{secrets.token_hex(8)}.tmp"
+    )
+    try:
+        with temporary_path.open("x", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, output_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def generate_report_json(

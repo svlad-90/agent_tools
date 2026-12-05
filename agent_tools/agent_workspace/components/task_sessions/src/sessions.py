@@ -166,6 +166,30 @@ def load_task_agent_run_session_id(task: TaskSummary, run_id: str) -> str | None
     return None
 
 
+def task_path_for_agent_session(workspace: Path, session_id: str) -> Path | None:
+    """Return the unique task whose persisted state owns ``session_id``."""
+    if not session_id:
+        return None
+    tasks_root = workspace.resolve() / "tasks"
+    try:
+        candidates = tuple(tasks_root.iterdir())
+    except OSError:
+        return None
+    matches: list[Path] = []
+    for candidate in candidates:
+        state_path = candidate / AGENT_WORKSPACE_TASK_STATE_FILE
+        try:
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not _task_state_has_agent_session(data, session_id):
+            continue
+        matches.append(candidate)
+        if len(matches) > 1:
+            return None
+    return matches[0] if matches else None
+
+
 def save_task_agent_run_session_id(task: TaskSummary, run_id: str, session_id: str) -> bool:
     if not run_id or not CODEX_SESSION_ID_RE.fullmatch(session_id):
         return False
@@ -177,6 +201,16 @@ def save_task_agent_run_session_id(task: TaskSummary, run_id: str, session_id: s
     data["agent_run_sessions"] = links
     save_task_state(task, data)
     return True
+
+
+def _task_state_has_agent_session(data: dict[str, Any], session_id: str) -> bool:
+    sessions = data.get("agent_sessions")
+    if isinstance(sessions, dict):
+        for value in sessions.values():
+            if isinstance(value, dict) and value.get("session_id") == session_id:
+                return True
+    run_sessions = data.get("agent_run_sessions")
+    return isinstance(run_sessions, dict) and session_id in run_sessions.values()
 
 
 def reconcile_task_agent_run_session(
@@ -602,13 +636,20 @@ def load_task_state(task: TaskSummary) -> dict[str, Any]:
 
 def save_task_state(task: TaskSummary, data: dict[str, Any]) -> None:
     state_path = task_state_path(task)
+    temporary_path = state_path.with_name(
+        f".{state_path.name}.{uuid.uuid4().hex}.tmp"
+    )
     try:
-        state_path.write_text(
+        temporary_path.write_text(
             json.dumps(data, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
+        os.replace(temporary_path, state_path)
     except OSError:
-        return
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def load_task_agent(task: TaskSummary, default_agent: str = AGENT_WORKSPACE_DEFAULT_AGENT) -> str:

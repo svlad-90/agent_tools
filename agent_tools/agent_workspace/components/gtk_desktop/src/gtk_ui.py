@@ -58,11 +58,17 @@ from ...agent_runtime.api import ai_agent_environment
 from ...agent_runtime.api import ai_agent_launch_state_for_selection
 from ...agent_runtime.api import ai_agent_switch_decision
 from ...agent_runtime.api import ai_agent_task_context_prompt
+from ...agent_runtime.api import AgentLaunchCommand
 from ...agent_runtime.api import build_ai_agent_console_command
+from ...agent_runtime.api import CodexAppServerTransport
+from ...agent_runtime.api import CodexThreadCreation
+from ...agent_runtime.api import codex_harness_hook_server_config_options
 from ...agent_runtime.api import prepare_ai_agent_launch_command
 from ...commands.api import task_action_shell_command
 from ...commands.api import task_check_shell_command
 from ...diff_report_feedback.api import DiffReportFeedbackServerHandle
+from ...diff_report_feedback.api import ReviewFeedbackDelivery
+from ...diff_report_feedback.api import ReviewFeedbackRequest
 from ...diff_report_feedback.api import start_diff_report_feedback_server
 from ...harness_adapter.api import AgentType
 from ...harness_adapter.api import HarnessDebugEvent
@@ -149,6 +155,7 @@ from ...process_runtime.api import install_agent_workspace_exception_logger
 from ...task_sessions.api import clear_task_agent_session
 from ...task_sessions.api import clear_task_active_agent_run
 from ...settings.api import claude_model_choices_info
+from ...settings.api import AgentModelChoices
 from ...settings.api import codex_model_choices_info
 from ...task_catalog.api import discover_tasks
 from ...task_sessions.api import load_task_agent
@@ -300,6 +307,8 @@ class TerminalSession:
     exited: bool = False
     busy: bool = False
     run_id: str | None = None
+    agent_session_id: str | None = None
+    agent_transport_url: str | None = None
     permission_signature: str | None = None
     ignored_permission_signature: str | None = None
     task_command_send_pending: bool = False
@@ -369,6 +378,16 @@ class WorkspaceGtkGui:
         self.harness_debug_latest_by_task: dict[Path, HarnessDebugEvent] = {}
         self.workspace_ipc_server: WorkspaceIpcServer | None = None
         self.diff_report_feedback_server: DiffReportFeedbackServerHandle | None = None
+        self.codex_message_transport = CodexAppServerTransport(
+            _codex_executable(),
+            config_options=codex_harness_hook_server_config_options(),
+        )
+        self.codex_transport_start_pending = False
+        self.pending_codex_switches: list[tuple[TaskSummary, bool, bool, bool]] = []
+        self.pending_codex_thread_switches: dict[
+            Path,
+            tuple[TaskSummary, bool, bool, bool],
+        ] = {}
         self.active_main_page: Gtk.Widget | None = None
         raw_settings = load_agent_workspace_settings()
         settings = agent_workspace_runtime_settings(raw_settings, default_font_size=13)
@@ -379,7 +398,9 @@ class WorkspaceGtkGui:
         self.default_agent = settings.default_agent
         self.default_codex_model = settings.default_codex_model
         self.codex_models = codex_model_choices_info(use_cli=False)
+        self._codex_models_lock = threading.Lock()
         self.codex_models_refresh_done = threading.Event()
+        self._pending_codex_model_launches: dict[Path, tuple[object, int]] = {}
         threading.Thread(target=self._refresh_codex_models, daemon=True).start()
         self.default_codex_reasoning = settings.default_codex_reasoning
         self.default_claude_model = settings.default_claude_model
@@ -452,7 +473,7 @@ class WorkspaceGtkGui:
         self._updating_task_context_checks = False
         self.ai_agent_page: Gtk.Box | None = None
         self.ai_agent_tab_label: Gtk.Label | None = None
-        self.ai_agent_terminal_box: Gtk.Box | None = None
+        self.ai_agent_terminal_box: Gtk.Stack | None = None
         self.ai_agent_placeholder: Gtk.Label | None = None
         self.ai_debug_page: Gtk.Widget | None = None
         self.ai_debug_store: Gtk.ListStore | None = None
@@ -838,10 +859,11 @@ class WorkspaceGtkGui:
             control_row.pack_start(self.run_ai_agent_button, True, True, 0)
             self.reset_ai_agent_button = self._button("reset_ai_agent_session", self.reset_ai_agent_session)
             control_row.pack_start(self.reset_ai_agent_button, False, False, 0)
-            self.ai_agent_terminal_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            self.ai_agent_terminal_box = Gtk.Stack()
             self.ai_agent_placeholder = Gtk.Label(label="")
             self.ai_agent_placeholder.set_xalign(0)
-            self.ai_agent_terminal_box.pack_start(self.ai_agent_placeholder, True, True, 0)
+            self.ai_agent_terminal_box.add_named(self.ai_agent_placeholder, "placeholder")
+            self.ai_agent_terminal_box.set_visible_child(self.ai_agent_placeholder)
             page.pack_start(self.ai_agent_terminal_box, True, True, 0)
             self.ai_agent_page = page
         if self.console_notebook.page_num(self.ai_agent_page) < 0:
@@ -894,20 +916,41 @@ class WorkspaceGtkGui:
     def _set_ai_agent_terminal_page(self, page: Gtk.Widget) -> None:
         if self.ai_agent_terminal_box is None:
             return
-        for child in list(self.ai_agent_terminal_box.get_children()):
-            self.ai_agent_terminal_box.remove(child)
-        self.ai_agent_terminal_box.pack_start(page, True, True, 0)
+        if page not in self.ai_agent_terminal_box.get_children():
+            self.ai_agent_terminal_box.add_named(page, f"session-{id(page)}")
         self.ai_agent_terminal_box.show_all()
+        self.ai_agent_terminal_box.set_visible_child(page)
+        self._detach_hidden_exited_agent_terminal_pages()
 
     def _clear_ai_agent_terminal_page(self) -> None:
         if self.ai_agent_terminal_box is None:
             return
-        for child in list(self.ai_agent_terminal_box.get_children()):
-            self.ai_agent_terminal_box.remove(child)
-        self.ai_agent_placeholder = Gtk.Label(label="")
-        self.ai_agent_placeholder.set_xalign(0)
-        self.ai_agent_terminal_box.pack_start(self.ai_agent_placeholder, True, True, 0)
+        self.ai_agent_terminal_box.set_visible_child(self.ai_agent_placeholder)
+        self._detach_hidden_exited_agent_terminal_pages()
         self.ai_agent_terminal_box.show_all()
+
+    def _detach_hidden_exited_agent_terminal_pages(self) -> None:
+        stack = getattr(self, "ai_agent_terminal_box", None)
+        if stack is None:
+            return
+        visible = stack.get_visible_child()
+        for session in getattr(self, "terminal_sessions", {}).values():
+            if (
+                session_is_agent(session_kind=session.kind)
+                and session.exited
+                and session.page is not visible
+                and session.page in stack.get_children()
+            ):
+                stack.remove(session.page)
+
+    def _detach_agent_terminal_page(self, session: TerminalSession) -> None:
+        stack = getattr(self, "ai_agent_terminal_box", None)
+        if stack is None or session.page not in stack.get_children():
+            return
+        was_visible = stack.get_visible_child() is session.page
+        stack.remove(session.page)
+        if was_visible:
+            stack.set_visible_child(self.ai_agent_placeholder)
 
     def _add_framed_action_group(self, parent: Gtk.Box, title: str, *, expand: bool) -> Gtk.Box:
         frame = Gtk.Frame(label=title)
@@ -3658,8 +3701,7 @@ class WorkspaceGtkGui:
         if codex_available:
             def refresh_codex_models() -> None:
                 info = codex_model_choices_info(use_cli=True)
-                self.codex_models = info
-                self.codex_models_refresh_done.set()
+                self._store_codex_models(info)
 
                 def apply_codex_models() -> bool:
                     if not settings_open["value"]:
@@ -3737,7 +3779,10 @@ class WorkspaceGtkGui:
         if self.diff_report_feedback_enabled:
             if self.diff_report_feedback_server is None:
                 try:
-                    self.diff_report_feedback_server = start_diff_report_feedback_server(self.workspace)
+                    self.diff_report_feedback_server = start_diff_report_feedback_server(
+                        self.workspace,
+                        review_feedback_sink=self._deliver_diff_review_feedback,
+                    )
                 except OSError as error:
                     self.diff_report_feedback_enabled = False
                     self._show_error(f"Diff report feedback server failed: {error}")
@@ -3748,7 +3793,132 @@ class WorkspaceGtkGui:
         server = getattr(self, "diff_report_feedback_server", None)
         self.diff_report_feedback_server = None
         if server is not None:
-            server.stop()
+            server.stop(wait=False)
+
+    def _deliver_diff_review_feedback(
+        self,
+        submission: ReviewFeedbackRequest,
+    ) -> ReviewFeedbackDelivery:
+        completed = threading.Event()
+        guard = threading.Lock()
+        state: dict[str, object] = {"cancelled": False}
+
+        def deliver_on_main_thread() -> bool:
+            with guard:
+                if state["cancelled"]:
+                    return False
+                try:
+                    state["target"] = self._deliver_diff_review_feedback_on_main_thread(
+                        submission
+                    )
+                except Exception as error:  # noqa: BLE001 - preserve the durable queue fallback.
+                    state["target"] = ReviewFeedbackDelivery("queued", error=str(error))
+                completed.set()
+            return False
+
+        def finish_delivery() -> ReviewFeedbackDelivery:
+            target = state.get("target")
+            if isinstance(target, ReviewFeedbackDelivery):
+                return target
+            if isinstance(target, TerminalSession):
+                return self._deliver_diff_review_feedback_to_session(target, submission)
+            return ReviewFeedbackDelivery("queued", error="Review feedback target is invalid")
+
+        GLib.idle_add(deliver_on_main_thread)
+        if completed.wait(timeout=5):
+            return finish_delivery()
+        late_completion = False
+        with guard:
+            if completed.is_set():
+                late_completion = True
+            else:
+                state["cancelled"] = True
+        if late_completion:
+            return finish_delivery()
+        return ReviewFeedbackDelivery(
+            "queued",
+            error="GTK main thread did not accept review feedback within 5 seconds",
+        )
+
+    def _deliver_diff_review_feedback_on_main_thread(
+        self,
+        submission: ReviewFeedbackRequest,
+    ) -> TerminalSession | ReviewFeedbackDelivery:
+        if getattr(self, "_closing", False):
+            return ReviewFeedbackDelivery("queued", error="Agent Workspace is closing")
+        running = [
+            session
+            for session in self.terminal_sessions.values()
+            if session.task_path == submission.task_path
+            and session_is_agent(session_kind=session.kind)
+            and not session.exited
+        ]
+        if not running:
+            return ReviewFeedbackDelivery(
+                "queued",
+                error=f"No running AI agent for {submission.task}",
+            )
+        candidates = [
+            session for session in running if self._review_feedback_session_is_ready(session)
+        ]
+        if not candidates:
+            return ReviewFeedbackDelivery(
+                "queued",
+                error=f"AI agent for {submission.task} is not at a safe idle prompt",
+            )
+        return max(candidates, key=lambda item: (item.started_at, item.session_id))
+
+    def _deliver_diff_review_feedback_to_session(
+        self,
+        session: TerminalSession,
+        submission: ReviewFeedbackRequest,
+    ) -> ReviewFeedbackDelivery:
+        if session.kind == "codex":
+            remote_url = self.codex_message_transport.remote_url
+            if remote_url is None or session.agent_transport_url != remote_url:
+                return ReviewFeedbackDelivery(
+                    "queued",
+                    error="Codex session is not connected to the Agent Workspace app-server",
+                )
+            if session.agent_session_id is None:
+                return ReviewFeedbackDelivery("queued", error="Codex thread ID is unavailable")
+            result = self.codex_message_transport.deliver(
+                session.agent_session_id,
+                submission.prompt,
+            )
+            if result.accepted:
+                return ReviewFeedbackDelivery("delivered", destination=result.destination)
+            return ReviewFeedbackDelivery("queued", error=result.error)
+        agent_session_id = session.agent_session_id
+        if not agent_session_id:
+            return ReviewFeedbackDelivery(
+                "queued",
+                error=f"{session.kind.title()} session ID is unavailable",
+            )
+        _feed_terminal(session.terminal, _review_feedback_terminal_input(submission.prompt))
+        return ReviewFeedbackDelivery(
+            "delivered",
+            destination=f"{session.kind}:{agent_session_id}",
+        )
+
+    def _review_feedback_session_is_ready(self, session: TerminalSession) -> bool:
+        if session.child_pid is None or session.run_id is None:
+            return False
+        if session.kind == "codex":
+            remote_url = self.codex_message_transport.remote_url
+            return (
+                session.agent_session_id is not None
+                and remote_url is not None
+                and session.agent_transport_url == remote_url
+            )
+        event = self._latest_harness_debug_event_by_task().get(session.task_path)
+        if (
+            event is None
+            or event.agent_type.value != session.kind
+            or event.status_event is not HarnessStatusEvent.STOP_ALLOWED
+        ):
+            return False
+        return event.event_id >= int(session.started_at * 1_000_000_000)
 
     def run_selected_task_check(self, *_args: object) -> None:
         task = self._require_task()
@@ -5081,11 +5251,56 @@ class WorkspaceGtkGui:
             claude_effort=self.default_claude_effort,
         )
 
+    def _prepare_agent_launch(
+        self,
+        task: TaskSummary,
+        agent: str,
+        *,
+        resume_with_prompt: bool = False,
+    ) -> AgentLaunchCommand:
+        return prepare_ai_agent_launch_command(
+            task,
+            self.workspace,
+            agent,
+            codex_model=self.default_codex_model,
+            codex_reasoning=self.default_codex_reasoning,
+            claude_model=self.default_claude_model,
+            claude_effort=self.default_claude_effort,
+            codex_executable=_codex_executable(),
+            claude_executable=_claude_executable(),
+            codex_models=getattr(self, "codex_models", None),
+            prompt_suffix=CODEX_LANGUAGE_INSTRUCTIONS.get(
+                self.language,
+                CODEX_LANGUAGE_INSTRUCTIONS["en"],
+            ),
+            inject_task_context=self.inject_task_context_prompt,
+            system_prompt=self.system_prompt,
+            model_system_prompts=self.model_system_prompts,
+            codex_animations_enabled=self.codex_animations_enabled,
+            claude_animations_enabled=self.claude_animations_enabled,
+            workspace_mcp_enabled_groups=workspace_mcp_enabled_groups_for_runtime(
+                self.mcp_enabled_groups
+            ),
+            workspace_mcp_trusted=self.mcp_trusted,
+            include_task_check=True,
+            codex_remote_url=(
+                self.codex_message_transport.remote_url if agent == "codex" else None
+            ),
+            resume_with_prompt=resume_with_prompt,
+        )
+
     def _refresh_codex_models(self) -> None:
         try:
-            self.codex_models = codex_model_choices_info(use_cli=True)
+            self._store_codex_models(codex_model_choices_info(use_cli=True))
         finally:
             self.codex_models_refresh_done.set()
+
+    def _store_codex_models(self, info: AgentModelChoices) -> None:
+        with self._codex_models_lock:
+            current = self.codex_models
+            if current.authoritative and not info.authoritative:
+                return
+            self.codex_models = info
 
     def _switch_task_agent(
         self,
@@ -5094,22 +5309,49 @@ class WorkspaceGtkGui:
         *,
         start_if_changed: bool,
         activate: bool = True,
+        _transport_checked: bool = False,
+        _thread_checked: bool = False,
+        _resume_with_prompt: bool = False,
+        _switch_confirmed: bool = False,
+        _model_refresh_token: object | None = None,
     ) -> None:
         agent = normalize_agent(agent)
-        current = self._running_agent_session(task)
+        task_path = task.path.resolve()
+        pending_launches = getattr(self, "_pending_codex_model_launches", None)
+        if pending_launches is None:
+            pending_launches = {}
+            self._pending_codex_model_launches = pending_launches
+        pending = pending_launches.get(task_path)
+        if _model_refresh_token is None:
+            if pending is not None:
+                GLib.source_remove(pending[1])
+                pending_launches.pop(task_path, None)
+        elif pending is None or pending[0] is not _model_refresh_token:
+            return
+        else:
+            pending_launches.pop(task_path, None)
         refresh_done = getattr(self, "codex_models_refresh_done", None)
         if agent == "codex" and refresh_done is not None and not refresh_done.is_set():
+            token = _model_refresh_token or object()
+
             def retry_after_model_refresh() -> bool:
                 self._switch_task_agent(
                     task,
                     agent,
                     start_if_changed=start_if_changed,
                     activate=activate,
+                    _transport_checked=_transport_checked,
+                    _thread_checked=_thread_checked,
+                    _resume_with_prompt=_resume_with_prompt,
+                    _switch_confirmed=_switch_confirmed,
+                    _model_refresh_token=token,
                 )
                 return False
 
-            GLib.timeout_add(50, retry_after_model_refresh)
+            source_id = GLib.timeout_add(50, retry_after_model_refresh)
+            pending_launches[task_path] = (token, source_id)
             return
+        current = self._running_agent_session(task)
         decision = ai_agent_switch_decision(
             agent,
             current_agent=current.kind if current is not None else None,
@@ -5128,7 +5370,7 @@ class WorkspaceGtkGui:
             save_task_agent(task, agent)
             self._invalidate_task_session_marker_cache(task)
             return
-        if decision.action == "confirm_switch":
+        if decision.action == "confirm_switch" and not _switch_confirmed:
             current_agent = decision.current_agent or agent
             if not self._confirm_agent_switch(current_agent, agent):
                 self._set_selected_agent(current_agent)
@@ -5139,31 +5381,43 @@ class WorkspaceGtkGui:
             if current is not None:
                 self._set_selected_agent(current.kind)
             return
-        if current is not None:
-            save_task_agent_session(task, current.kind)
-            self._invalidate_task_session_marker_cache(task)
-            self._close_console_session(current, confirm=False, ensure_default=False)
-        launch = prepare_ai_agent_launch_command(
+        if (
+            agent == "codex"
+            and self.codex_message_transport.remote_url is None
+            and not _transport_checked
+        ):
+            self._start_codex_transport_then_switch(
+                task,
+                start_if_changed=start_if_changed,
+                activate=activate,
+                switch_confirmed=decision.action == "confirm_switch" or _switch_confirmed,
+            )
+            return
+        launch = self._prepare_agent_launch(
             task,
-            self.workspace,
             agent,
-            codex_model=self.default_codex_model,
-            codex_reasoning=self.default_codex_reasoning,
-            claude_model=self.default_claude_model,
-            claude_effort=self.default_claude_effort,
-            codex_executable=_codex_executable(),
-            claude_executable=_claude_executable(),
-            codex_models=getattr(self, "codex_models", None),
-            prompt_suffix=CODEX_LANGUAGE_INSTRUCTIONS.get(self.language, CODEX_LANGUAGE_INSTRUCTIONS["en"]),
-            inject_task_context=self.inject_task_context_prompt,
-            system_prompt=self.system_prompt,
-            model_system_prompts=self.model_system_prompts,
-            codex_animations_enabled=self.codex_animations_enabled,
-            claude_animations_enabled=self.claude_animations_enabled,
-            workspace_mcp_enabled_groups=workspace_mcp_enabled_groups_for_runtime(self.mcp_enabled_groups),
-            workspace_mcp_trusted=self.mcp_trusted,
-            include_task_check=True,
+            resume_with_prompt=_resume_with_prompt,
         )
+        if (
+            agent == "codex"
+            and self.codex_message_transport.remote_url is not None
+            and launch.session_state.session_id is None
+            and not _thread_checked
+        ):
+            self._start_codex_thread_then_switch(
+                task,
+                start_if_changed=start_if_changed,
+                activate=activate,
+                switch_confirmed=decision.action == "confirm_switch" or _switch_confirmed,
+                model=launch.model_settings.model,
+                reasoning_effort=launch.model_settings.reasoning_effort,
+            )
+            return
+        if current is not None:
+            if not (agent == "codex" and _resume_with_prompt):
+                save_task_agent_session(task, current.kind)
+                self._invalidate_task_session_marker_cache(task)
+            self._close_console_session(current, confirm=False, ensure_default=False)
         run_id = new_agent_session_id()
         env = ai_agent_environment(
             os.environ.copy(),
@@ -5192,8 +5446,128 @@ class WorkspaceGtkGui:
             env=env,
             kind=agent,
             run_id=run_id,
+            agent_session_id=launch.session_state.session_id,
+            agent_transport_url=(
+                self.codex_message_transport.remote_url if agent == "codex" else None
+            ),
         )
         self._update_codex_button_state()
+
+    def _start_codex_thread_then_switch(
+        self,
+        task: TaskSummary,
+        *,
+        start_if_changed: bool,
+        activate: bool,
+        switch_confirmed: bool,
+        model: str,
+        reasoning_effort: str,
+    ) -> None:
+        pending = getattr(self, "pending_codex_thread_switches", None)
+        if pending is None:
+            pending = {}
+            self.pending_codex_thread_switches = pending
+        already_pending = task.path in pending
+        pending[task.path] = (task, start_if_changed, activate, switch_confirmed)
+        if already_pending:
+            return
+
+        def create_thread() -> None:
+            creation = self.codex_message_transport.create_thread(
+                task.path,
+                model=model,
+                reasoning_effort=reasoning_effort,
+            )
+            GLib.idle_add(finish_create, creation)
+
+        def finish_create(creation: CodexThreadCreation) -> bool:
+            pending_switch = self.pending_codex_thread_switches.pop(task.path, None)
+            if pending_switch is None or self._closing:
+                return False
+            pending_task, pending_start, pending_activate, pending_confirmed = pending_switch
+            if pending_task not in self.tasks:
+                return False
+            if creation.created:
+                save_task_agent_session(
+                    pending_task,
+                    "codex",
+                    session_id=creation.thread_id,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                )
+            else:
+                self._set_status_message(
+                    "Codex thread pre-creation failed; starting without the initial "
+                    f"SessionStart hook: {creation.error}"
+                )
+            self._switch_task_agent(
+                pending_task,
+                "codex",
+                start_if_changed=pending_start,
+                activate=pending_activate,
+                _transport_checked=True,
+                _thread_checked=True,
+                _resume_with_prompt=creation.created,
+                _switch_confirmed=pending_confirmed,
+            )
+            return False
+
+        threading.Thread(
+            target=create_thread,
+            name="codex-thread-creator",
+            daemon=True,
+        ).start()
+
+    def _start_codex_transport_then_switch(
+        self,
+        task: TaskSummary,
+        *,
+        start_if_changed: bool,
+        activate: bool,
+        switch_confirmed: bool,
+    ) -> None:
+        self.pending_codex_switches.append(
+            (task, start_if_changed, activate, switch_confirmed)
+        )
+        if self.codex_transport_start_pending:
+            return
+        self.codex_transport_start_pending = True
+
+        def start_transport() -> None:
+            error = ""
+            try:
+                started = self.codex_message_transport.start()
+            except Exception as exception:  # noqa: BLE001 - preserve embedded fallback.
+                started = False
+                error = str(exception)
+            GLib.idle_add(finish_start, started, error)
+
+        def finish_start(started: bool, error: str) -> bool:
+            self.codex_transport_start_pending = False
+            pending = self.pending_codex_switches
+            self.pending_codex_switches = []
+            if self._closing:
+                return False
+            if not started:
+                detail = error or self.codex_message_transport.last_error
+                self._set_status_message(
+                    "Codex app-server unavailable; diff feedback delivery is disabled: "
+                    f"{detail}"
+                )
+            for pending_task, pending_start, pending_activate, pending_confirmed in pending:
+                if pending_task not in self.tasks:
+                    continue
+                self._switch_task_agent(
+                    pending_task,
+                    "codex",
+                    start_if_changed=pending_start,
+                    activate=pending_activate,
+                    _transport_checked=True,
+                    _switch_confirmed=pending_confirmed,
+                )
+            return False
+
+        threading.Thread(target=start_transport, daemon=True).start()
 
     def _running_agent_session(self, task: TaskSummary) -> TerminalSession | None:
         for session in self._current_task_terminal_sessions(task):
@@ -5418,6 +5792,8 @@ class WorkspaceGtkGui:
         env: dict[str, str],
         kind: str,
         run_id: str | None = None,
+        agent_session_id: str | None = None,
+        agent_transport_url: str | None = None,
     ) -> int:
         session_id = self.next_terminal_id
         self.next_terminal_id += 1
@@ -5457,6 +5833,8 @@ class WorkspaceGtkGui:
             terminal_mouse=terminal_mouse,
             busy=session_is_agent(session_kind=kind),
             run_id=run_id if session_is_agent(session_kind=kind) else None,
+            agent_session_id=agent_session_id if session_is_agent(session_kind=kind) else None,
+            agent_transport_url=agent_transport_url if session_is_agent(session_kind=kind) else None,
             started_at=time.time(),
         )
         self.terminal_sessions[session_id] = session
@@ -5516,6 +5894,8 @@ class WorkspaceGtkGui:
         session.permission_pending = False
         session.permission_signature = None
         session.ignored_permission_signature = None
+        if session_is_agent(session_kind=session.kind):
+            self._detach_hidden_exited_agent_terminal_pages()
         if session.run_id is not None:
             clear_task_active_agent_run(
                 self._task_for_path(session.task_path),
@@ -5707,7 +6087,11 @@ class WorkspaceGtkGui:
         return True
 
     def _on_workspace_ipc_event(self, event: WorkspaceIpcEvent) -> None:
-        _ = event
+        if event.event_type != "harness_status":
+            return
+        server = getattr(self, "diff_report_feedback_server", None)
+        if server is not None:
+            server.publish_agent_progress(event.payload)
 
     def _refresh_ai_debug(self) -> None:
         task = self.selected_task
@@ -5900,14 +6284,8 @@ class WorkspaceGtkGui:
         if page_num >= 0:
             self.console_notebook.remove_page(page_num)
         else:
-            ai_agent_terminal_box = getattr(self, "ai_agent_terminal_box", None)
-            if (
-                session_is_agent(session_kind=session.kind)
-                and ai_agent_terminal_box is not None
-                and session.page in ai_agent_terminal_box.get_children()
-            ):
-                ai_agent_terminal_box.remove(session.page)
-                self._clear_ai_agent_terminal_page()
+            if session_is_agent(session_kind=session.kind):
+                self._detach_agent_terminal_page(session)
         self.terminal_sessions.pop(session.session_id, None)
         if self.last_active_terminal_by_task.get(session.task_path) == session.session_id:
             self.last_active_terminal_by_task.pop(session.task_path, None)
@@ -6392,17 +6770,17 @@ class WorkspaceGtkGui:
         run_id: str,
         started_at: float,
     ) -> None:
-        resolved = False
+        resolved_session_id: str | None = None
         try:
             for attempt in range(AGENT_SESSION_RECONCILIATION_MAX_ATTEMPTS):
-                resolved = reconcile_task_agent_run_session(
+                resolved_session_id = reconcile_task_agent_run_session(
                     task,
                     self.workspace,
                     agent,
                     run_id,
                     started_after=started_at,
-                ) is not None
-                if resolved:
+                )
+                if resolved_session_id is not None:
                     break
                 if attempt + 1 < AGENT_SESSION_RECONCILIATION_MAX_ATTEMPTS:
                     time.sleep(AGENT_SESSION_RECONCILIATION_RETRY_SECONDS)
@@ -6419,17 +6797,22 @@ class WorkspaceGtkGui:
             "finish-agent-session-reconciliation",
             self._finish_agent_session_reconciliation,
             terminal_session_id,
-            resolved,
+            resolved_session_id,
         )
 
-    def _finish_agent_session_reconciliation(self, session_id: int, resolved: bool) -> bool:
+    def _finish_agent_session_reconciliation(
+        self,
+        session_id: int,
+        agent_session_id: str | None,
+    ) -> bool:
         session = self.terminal_sessions.get(session_id)
         if session is None:
             return False
         session.session_reconciliation_pending = False
         session.session_reconciliation_attempted = True
-        session.session_reconciled = resolved
-        if resolved:
+        session.session_reconciled = agent_session_id is not None
+        if agent_session_id is not None:
+            session.agent_session_id = agent_session_id
             task = self._task_for_path(session.task_path)
             self._invalidate_task_session_marker_cache(task)
             self._update_codex_button_state()
@@ -6502,9 +6885,13 @@ class WorkspaceGtkGui:
             if task is None:
                 return None
             ai_agent_terminal_box = getattr(self, "ai_agent_terminal_box", None)
-            children = ai_agent_terminal_box.get_children() if ai_agent_terminal_box is not None else []
+            visible = (
+                ai_agent_terminal_box.get_visible_child()
+                if ai_agent_terminal_box is not None
+                else None
+            )
             for session in self._current_task_terminal_sessions(task):
-                if session_is_agent(session_kind=session.kind) and session.page in children:
+                if session_is_agent(session_kind=session.kind) and session.page is visible:
                     return session
             return None
         for session in self.terminal_sessions.values():
@@ -7205,6 +7592,9 @@ class WorkspaceGtkGui:
         if self._closing:
             return
         self._closing = True
+        for _token, source_id in getattr(self, "_pending_codex_model_launches", {}).values():
+            GLib.source_remove(source_id)
+        self._pending_codex_model_launches = {}
         source_id = getattr(self, "_pane_settings_save_source_id", None)
         if source_id is not None:
             GLib.source_remove(source_id)
@@ -7234,6 +7624,9 @@ class WorkspaceGtkGui:
         if self.task_actions_monitor is not None:
             self.task_actions_monitor.cancel()
         self._close_all_terminal_sessions()
+        codex_message_transport = getattr(self, "codex_message_transport", None)
+        if codex_message_transport is not None:
+            codex_message_transport.close()
         self._save_settings()
         Gtk.main_quit()
 
@@ -7662,6 +8055,19 @@ def codex_console_command(
         workspace_mcp_enabled_groups=workspace_mcp_enabled_groups_for_runtime(settings.mcp_enabled_groups),
         workspace_mcp_trusted=settings.mcp_trusted,
     )
+
+
+def _review_feedback_terminal_input(prompt: str) -> str:
+    sanitized = []
+    for character in prompt:
+        if character == "\r":
+            sanitized.append("\n")
+        elif character in {"\n", "\t"} or character.isprintable():
+            sanitized.append(character)
+        else:
+            sanitized.append("\ufffd")
+    # The leading Escape dismisses a stale TUI menu before the paste and final Enter.
+    return "\x1b\x1b[200~" + "".join(sanitized) + "\x1b[201~\r"
 
 
 def _set_combo_text_choices(combo: Gtk.ComboBoxText, choices: tuple[str, ...], current: str) -> None:

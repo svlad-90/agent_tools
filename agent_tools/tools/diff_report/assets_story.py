@@ -176,7 +176,7 @@ def story_script() -> str:
     });
   }
 
-  function initReviewNavResize() {
+  function initReviewNavResize(signal) {
     const nav = document.getElementById("review-comments");
     const resizer = nav ? nav.querySelector(".review-nav-resizer") : null;
     if (!nav || !resizer) {
@@ -231,12 +231,12 @@ def story_script() -> str:
       resizing = true;
       document.body.classList.add("is-resizing-review-nav");
       event.preventDefault();
-    });
+    }, { signal: signal });
 
     resizer.addEventListener("dblclick", function (event) {
       applyWidth(defaultWidth, true);
       event.preventDefault();
-    });
+    }, { signal: signal });
 
     document.addEventListener("pointermove", function (event) {
       if (!resizing) {
@@ -248,7 +248,7 @@ def story_script() -> str:
       }
       applyWidth(event.clientX - 8, false);
       event.preventDefault();
-    });
+    }, { signal: signal });
 
     function stopResize(event) {
       if (!resizing) {
@@ -259,17 +259,24 @@ def story_script() -> str:
       scheduleResizeLayout(true);
     }
 
-    document.addEventListener("pointerup", stopResize);
-    document.addEventListener("pointercancel", stopResize);
-    window.addEventListener("blur", stopResize);
+    document.addEventListener("pointerup", stopResize, { signal: signal });
+    document.addEventListener("pointercancel", stopResize, { signal: signal });
+    window.addEventListener("blur", stopResize, { signal: signal });
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) {
         stopResize();
       }
-    });
+    }, { signal: signal });
+    signal.addEventListener("abort", function () {
+      stopResize();
+      if (resizeLayoutRaf) {
+        window.cancelAnimationFrame(resizeLayoutRaf);
+        resizeLayoutRaf = 0;
+      }
+    }, { once: true });
   }
 
-  function initReviewNavActiveFile() {
+  function initReviewNavActiveFile(signal, scheduleInitialUpdate) {
     const nav = document.getElementById("review-comments");
     const files = Array.from(document.querySelectorAll("article.file[data-file]"));
     if (!nav || !files.length) {
@@ -409,7 +416,7 @@ def story_script() -> str:
         revealActiveItem(item);
       }
       jumpToHash(link.getAttribute("href"), true);
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-file-link-selected", function (event) {
       const href = event.detail && event.detail.href ? String(event.detail.href) : "";
@@ -425,27 +432,33 @@ def story_script() -> str:
       activeItem.classList.add("is-current");
       markActivePath(activeItem);
       revealActiveItem(activeItem);
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-file-jump-start", function () {
       suppressFileUpdatesForFileJump = true;
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-file-jump-end", function () {
       window.requestAnimationFrame(function () {
+        if (signal.aborted) {
+          return;
+        }
         suppressFileUpdatesForFileJump = false;
       });
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-comment-jump-start", function () {
       suppressFileUpdatesForCommentJump = true;
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-comment-jump-end", function () {
       window.requestAnimationFrame(function () {
+        if (signal.aborted) {
+          return;
+        }
         suppressFileUpdatesForCommentJump = false;
       });
-    });
+    }, { signal: signal });
 
     function updateActiveFile() {
       activeRaf = 0;
@@ -512,12 +525,25 @@ def story_script() -> str:
       activeRaf = window.requestAnimationFrame(updateActiveFile);
     }
 
-    window.addEventListener("scroll", scheduleActiveFileUpdate, { passive: true });
-    window.addEventListener("resize", scheduleActiveFileUpdate);
-    scheduleActiveFileUpdate();
+    window.addEventListener("scroll", scheduleActiveFileUpdate, { passive: true, signal: signal });
+    window.addEventListener("resize", scheduleActiveFileUpdate, { signal: signal });
+    signal.addEventListener("abort", function () {
+      if (activeRaf) {
+        window.cancelAnimationFrame(activeRaf);
+      }
+      if (navScrollRaf) {
+        window.cancelAnimationFrame(navScrollRaf);
+      }
+      if (navScrollFollowupTimer) {
+        window.clearTimeout(navScrollFollowupTimer);
+      }
+    }, { once: true });
+    if (scheduleInitialUpdate) {
+      scheduleActiveFileUpdate();
+    }
   }
 
-  function initReviewNavActiveComment() {
+  function initReviewNavActiveComment(signal, scheduleInitialUpdate) {
     const nav = document.getElementById("review-comments");
     const comments = Array.from(document.querySelectorAll(".review-comment[id][data-comment-file]"));
     if (!nav || !comments.length) {
@@ -651,7 +677,7 @@ def story_script() -> str:
         setActiveComment(comment, "manual");
         jumpToHash(link.getAttribute("href"), true);
       }
-    });
+    }, { signal: signal });
 
     function resetHiddenActiveComment() {
       if (!activeCommentId) {
@@ -708,24 +734,30 @@ def story_script() -> str:
       suppressCommentUpdatesForFileJump = true;
       clearActiveComment();
       resetCommentTriggerBaseline();
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-file-jump-end", function () {
       window.requestAnimationFrame(function () {
+        if (signal.aborted) {
+          return;
+        }
         clearActiveComment();
         resetCommentTriggerBaseline();
         suppressCommentUpdatesForFileJump = false;
       });
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-comment-jump-start", function (event) {
       suppressCommentUpdatesForManualJump = true;
       manualJumpCommentId = event.detail && event.detail.commentId ? String(event.detail.commentId) : "";
       resetCommentTriggerBaseline();
-    });
+    }, { signal: signal });
 
     document.addEventListener("codex-review-comment-jump-end", function () {
       window.requestAnimationFrame(function () {
+        if (signal.aborted) {
+          return;
+        }
         if (manualJumpCommentId) {
           const comment = document.getElementById(manualJumpCommentId);
           if (comment) {
@@ -736,7 +768,7 @@ def story_script() -> str:
         suppressCommentUpdatesForManualJump = false;
         manualJumpCommentId = "";
       });
-    });
+    }, { signal: signal });
 
     function currentCommentCenterY() {
       const storyPinned = Boolean(storySentinel && storySentinel.getBoundingClientRect().top <= 0);
@@ -911,9 +943,16 @@ def story_script() -> str:
       commentRaf = window.requestAnimationFrame(updateActiveComment);
     }
 
-    window.addEventListener("scroll", scheduleActiveCommentUpdate, { passive: true });
-    window.addEventListener("resize", scheduleActiveCommentUpdate);
-    scheduleActiveCommentUpdate();
+    window.addEventListener("scroll", scheduleActiveCommentUpdate, { passive: true, signal: signal });
+    window.addEventListener("resize", scheduleActiveCommentUpdate, { signal: signal });
+    signal.addEventListener("abort", function () {
+      if (commentRaf) {
+        window.cancelAnimationFrame(commentRaf);
+      }
+    }, { once: true });
+    if (scheduleInitialUpdate) {
+      scheduleActiveCommentUpdate();
+    }
   }
 
   function updateStoryOffset() {
@@ -1870,9 +1909,24 @@ def story_script() -> str:
   });
 
   initVocabularyPopovers();
-  initReviewNavResize();
-  initReviewNavActiveFile();
-  initReviewNavActiveComment();
+  let reviewNavLifecycle = null;
+
+  function resetReviewNavLifecycle(scheduleInitialUpdate) {
+    if (reviewNavLifecycle) {
+      reviewNavLifecycle.abort();
+    }
+    reviewNavLifecycle = new AbortController();
+    initReviewNavResize(reviewNavLifecycle.signal);
+    initReviewNavActiveFile(reviewNavLifecycle.signal, scheduleInitialUpdate);
+    initReviewNavActiveComment(reviewNavLifecycle.signal, scheduleInitialUpdate);
+  }
+
+  resetReviewNavLifecycle(true);
+  document.addEventListener("agent-workspace-report-content-replaced", function () {
+    resetReviewNavLifecycle(false);
+    scheduleStoryOffsetUpdate();
+    scheduleStoryPagerUpdate(false, "auto");
+  });
   initStoryPagerResizeObserver();
   updateStoryOffset();
   updateStoryPager(true, "auto");

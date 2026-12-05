@@ -3,9 +3,18 @@ from __future__ import annotations
 import base64
 import json
 import re
+import secrets
 from typing import Any
 
-from .assets import copy_selection_script, diagram_script, feedback_script, html_header, story_script, theme_script
+from .assets import (
+    copy_selection_script,
+    diagram_script,
+    feedback_script,
+    html_header,
+    review_feedback_script,
+    story_script,
+    theme_script,
+)
 from .assets_plantuml_svg import plantuml_preview_svg
 from .diff_source import diff_files, diff_stats
 from .diff_parse import FileDiffMetadata, file_diff_metadata
@@ -31,6 +40,7 @@ def render_html_report(
     comments: ReviewComments,
     *,
     enable_drawio_editing: bool = True,
+    review_feedback_token: str | None = None,
 ) -> str:
     comment_count = _comment_count(comments)
     commit_id = comments.commit_id or source.commit
@@ -42,7 +52,13 @@ def render_html_report(
     metadata_by_file = file_diff_metadata(source.diff_text)
     tree_file_order = _tree_file_order(diff_file_order)
     parts: list[str] = []
-    parts.append(html_header(title))
+    if enable_drawio_editing:
+        review_feedback_token = review_feedback_token or secrets.token_urlsafe(32)
+        review_feedback_version = secrets.token_urlsafe(16)
+    else:
+        review_feedback_token = None
+        review_feedback_version = None
+    parts.append(html_header(title, review_feedback_token, review_feedback_version))
     parts.append(
         f"""
 <main>
@@ -69,6 +85,7 @@ def render_html_report(
         parts.append(_render_story_section(comments))
     if comment_count or diff_file_order:
         parts.append(_render_comments_index(comments, diff_file_order, comment_count, metadata_by_file))
+    parts.append('  <div class="diff-files" data-report-fragment="diff-files">\n')
     parts.append(
         render_diff(
             source.diff_text,
@@ -92,6 +109,7 @@ def render_html_report(
             file_order=tree_file_order,
         )
     )
+    parts.append("  </div>\n")
     parts.append(_render_settings_launcher(" report-settings-launcher"))
     parts.append(_render_to_top_button())
     parts.append(_render_story_nav_toggle_button())
@@ -102,6 +120,7 @@ def render_html_report(
     parts.append(theme_script())
     if enable_drawio_editing:
         parts.append(feedback_script())
+        parts.append(review_feedback_script())
     parts.append("</main>\n</body>\n</html>\n")
     return "".join(parts)
 
@@ -122,7 +141,7 @@ def _commit_body_without_subject(message: str) -> str:
 
 def _render_diff_stats_section(stats: DiffStats) -> str:
     return (
-        '  <section><h2>Diff Stats</h2><div class="diff-stats">'
+        '  <section id="diff-stats"><h2>Diff Stats</h2><div class="diff-stats">'
         '<div class="diff-stats-row diff-stats-lines">'
         f'<div><span class="label">Added lines</span><strong class="diff-stat-add">+{stats.lines_added}</strong></div>'
         f'<div><span class="label">Deleted lines</span><strong class="diff-stat-del">-{stats.lines_deleted}</strong></div>'
@@ -269,6 +288,7 @@ def _render_comments_index(
 
     parts.append('    <nav class="review-nav-tree" aria-label="Review comments navigation">\n')
     render_tree(tree, 0)
+    parts.append('      <div class="review-thread-overview-host" data-review-thread-overview-host></div>\n')
     parts.append("    </nav>\n")
     parts.append('    <div class="review-nav-resizer" aria-hidden="true"></div>\n')
     parts.append("  </section>\n")

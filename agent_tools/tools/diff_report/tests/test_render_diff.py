@@ -21,7 +21,16 @@ class RenderDiffTests(unittest.TestCase):
         self.assertIn('class="add comment-target"', row)
         self.assertIn('id="line-src-app.py-3"', row)
         self.assertIn('data-file="src/app.py"', row)
+        self.assertIn('data-new-line="3"', row)
         self.assertIn('+print(&quot;&lt;x&gt;&quot;)', row)
+
+    def test_diff_row_exposes_old_side_location_for_deleted_line_feedback(self) -> None:
+        row = diff_row("del", "7", "", "-removed", "src/app.py", old_line=7)
+
+        self.assertNotIn('id="line-src-app.py-7"', row)
+        self.assertIn('data-file="src/app.py"', row)
+        self.assertIn('data-old-line="7"', row)
+        self.assertNotIn("data-new-line", row)
 
     def test_render_diff_uses_callbacks_for_file_and_inline_assets(self) -> None:
         comments = ReviewComments(

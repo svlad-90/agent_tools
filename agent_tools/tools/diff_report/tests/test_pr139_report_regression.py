@@ -363,7 +363,7 @@ class Pr139ReportRegressionTests(unittest.TestCase):
 	            "requestExtraPaint(modal)",
 	            "requestExtraPaint(document.body)",
 	            "function updateStoryPager(ensureActive, scrollBehavior)",
-            "function initReviewNavActiveComment()",
+            "function initReviewNavActiveComment(signal, scheduleInitialUpdate)",
             'document.querySelectorAll(".review-comment[id][data-comment-file]")',
             ".review-nav-comments a.is-current-comment",
             "data-review-comment-link",
@@ -602,7 +602,7 @@ class Pr139ReportRegressionTests(unittest.TestCase):
         self.assertNotIn(".review-comment::before", html)
         self.assertRegex(
             html,
-            r'<tr class="del comment-target" data-diff-kind="del">'
+            r'<tr class="del comment-target" data-diff-kind="del"[^>]*data-old-line="126">'
             r'<td class="num">126</td><td class="num"></td><td class="code">-',
         )
         self.assertIn('<tr class="comment-row comment-row-add"><td colspan="3">', html)

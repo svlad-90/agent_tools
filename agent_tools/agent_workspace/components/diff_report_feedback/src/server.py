@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
+from datetime import timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import socket
+import sqlite3
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qs
 from urllib.parse import urlparse
@@ -18,22 +24,53 @@ from agent_tools.tools.diff_report.agent_diagram import parse_agent_diagram_sour
 from agent_tools.tools.diff_report.agent_diagram import render_plantuml_source_svg
 from agent_tools.tools.diff_report.models import DiffReportError
 
+from .review_feedback import ReviewFeedbackDelivery
+from .review_feedback import ReviewFeedbackConflictError
+from .review_feedback import ReviewFeedbackSink
+from .review_feedback import ReviewFeedbackSubmission
+from .review_feedback import ReviewFeedbackRequest
+from .review_feedback import ReviewThreadReply
+from .review_feedback import ReviewReportTooLargeError
+from .review_feedback import ReviewThreadNotFoundError
+from .review_feedback import accept_review_feedback_submission
+from .review_feedback import accept_user_review_thread_reply
+from .review_feedback import authorized_review_report
+from .review_feedback import authorized_review_report_content
+from .review_feedback import complete_review_feedback_submission
+from .review_feedback import complete_review_feedback_request
+from .review_feedback import complete_user_review_thread_reply
+from .review_feedback import claim_queued_review_feedback_request
+from .review_feedback import list_review_threads
+from .review_feedback import review_feedback_submission
+from .review_feedback import review_feedback_thread_ids
+from .review_feedback import review_report_version
+from .review_feedback import review_report_revision
+from .review_feedback import update_review_thread
+from .review_feedback import queued_review_feedback_requests
+
 
 DIFF_REPORT_FEEDBACK_CAPABILITIES = (
     "drawio",
     "agent_diagram",
     "agent_diagram_plantuml",
     "agent_diagram_preview",
+    "review_feedback",
+    "review_feedback_multi_target",
+    "review_feedback_events",
+    "review_report_content",
+    "agent_progress_events",
 )
 DIFF_REPORT_FEEDBACK_PORTS = tuple(range(8765, 8770))
 _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
+_MAX_REVIEW_FEEDBACK_BYTES = 256 * 1024
+_MAX_REVIEW_REPORT_BYTES = 64 * 1024 * 1024
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _ARTIFACT_ROOTS = ("tasks/*/report/drawio",)
 
 
 @dataclass(frozen=True)
 class DiffReportFeedbackServerHandle:
-    server: ThreadingHTTPServer
+    server: DiffReportFeedbackServer
     thread: threading.Thread
     host: str
     port: int
@@ -42,18 +79,292 @@ class DiffReportFeedbackServerHandle:
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
-    def stop(self) -> None:
+    def stop(self, *, wait: bool = True) -> None:
+        self.server.review_retries.close(wait=wait)
+        self.server.review_events.close(wait=wait)
+        if not wait:
+            threading.Thread(
+                target=self._finish_stop,
+                name="diff-report-feedback-stop",
+                daemon=True,
+            ).start()
+            return
+        self._finish_stop()
+
+    def publish_agent_progress(self, payload: dict[str, object]) -> bool:
+        return self.server.review_events.publish_agent_progress(payload)
+
+    def _finish_stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2)
 
 
 class DiffReportFeedbackServer(ThreadingHTTPServer):
-    def __init__(self, server_address: tuple[str, int], workspace: Path) -> None:
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        workspace: Path,
+        review_feedback_sink: ReviewFeedbackSink | None = None,
+    ) -> None:
         super().__init__(server_address, DiffReportFeedbackRequestHandler)
         self.workspace = workspace.resolve()
         self.capabilities = DIFF_REPORT_FEEDBACK_CAPABILITIES
+        self.review_feedback_sink = review_feedback_sink
+        self.review_events = ReviewEventHub()
+        self.review_retries = ReviewFeedbackRetryWorker(
+            self.workspace,
+            review_feedback_sink,
+            self.review_events,
+        )
 
+
+class ReviewEventHub:
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._versions: dict[str, int] = {}
+        self._closed = False
+        self._active_streams = 0
+        self._connections: set[socket.socket] = set()
+        self._agent_event_id = 0
+        self._agent_events: dict[str, deque[tuple[int, dict[str, object]]]] = {}
+
+    def current(self, report_path: Path) -> int:
+        with self._condition:
+            return self._versions.get(str(report_path), 0)
+
+    def publish(self, report_path: Path) -> None:
+        key = str(report_path)
+        with self._condition:
+            if self._closed:
+                return
+            self._versions[key] = self._versions.get(key, 0) + 1
+            self._condition.notify_all()
+
+    def publish_agent_progress(self, payload: dict[str, object]) -> bool:
+        task_dir = payload.get("task_dir")
+        if not isinstance(task_dir, str) or not task_dir:
+            return False
+        event = {
+            key: payload[key]
+            for key in (
+                "agent_type",
+                "session_id",
+                "status_event",
+                "tool_name",
+                "outcome",
+                "updated_at",
+            )
+            if isinstance(payload.get(key), str)
+        }
+        if not event.get("session_id") or not event.get("status_event"):
+            return False
+        with self._condition:
+            if self._closed:
+                return False
+            self._agent_event_id += 1
+            event["id"] = self._agent_event_id
+            events = self._agent_events.setdefault(task_dir, deque(maxlen=100))
+            events.append((self._agent_event_id, event))
+            self._condition.notify_all()
+        return True
+
+    def current_agent_event(self, task_path: Path) -> int:
+        with self._condition:
+            events = self._agent_events.get(str(task_path.resolve()))
+            return events[-1][0] if events else 0
+
+    def agent_events_since(
+        self,
+        task_path: Path,
+        event_id: int,
+    ) -> list[tuple[int, dict[str, object]]]:
+        with self._condition:
+            events = self._agent_events.get(str(task_path.resolve()), ())
+            return [(item_id, dict(payload)) for item_id, payload in events if item_id > event_id]
+
+    def close(self, *, wait: bool = True) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+            for connection in tuple(self._connections):
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            if wait:
+                self._condition.wait_for(lambda: self._active_streams == 0, timeout=1.0)
+
+    def open_stream(self, connection: socket.socket) -> bool:
+        with self._condition:
+            if self._closed:
+                return False
+            self._active_streams += 1
+            self._connections.add(connection)
+            return True
+
+    def close_stream(self, connection: socket.socket) -> None:
+        with self._condition:
+            self._active_streams -= 1
+            self._connections.discard(connection)
+            self._condition.notify_all()
+
+    def wait(
+        self,
+        report_path: Path,
+        version: int,
+        agent_event_id: int,
+        timeout: float,
+    ) -> tuple[int, int, bool]:
+        key = str(report_path)
+        task_key = str(report_path.parents[2].resolve())
+        with self._condition:
+            self._condition.wait_for(
+                lambda: (
+                    self._closed
+                    or self._versions.get(key, 0) != version
+                    or (
+                        self._agent_events.get(task_key)
+                        and self._agent_events[task_key][-1][0] != agent_event_id
+                    )
+                ),
+                timeout=timeout,
+            )
+            events = self._agent_events.get(task_key)
+            next_agent_event_id = events[-1][0] if events else 0
+            return self._versions.get(key, 0), next_agent_event_id, self._closed
+
+
+class ReviewFeedbackRetryWorker:
+    _INTERVAL_SECONDS = 1.0
+
+    def __init__(
+        self,
+        workspace: Path,
+        sink: ReviewFeedbackSink | None,
+        review_events: ReviewEventHub,
+    ) -> None:
+        self._workspace = workspace
+        self._sink = sink
+        self._review_events = review_events
+        self._condition = threading.Condition()
+        self._pending: dict[tuple[str, str], ReviewFeedbackRequest] = {}
+        self._completion_pending: dict[tuple[str, str], ReviewFeedbackDelivery] = {}
+        self._closed = False
+        self._recovery_cutoff = datetime.now(timezone.utc).isoformat()
+        self._thread: threading.Thread | None = None
+        if sink is not None:
+            self._thread = threading.Thread(
+                target=self._run,
+                name="diff-review-retry",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def enqueue(self, request: ReviewFeedbackRequest) -> None:
+        if self._sink is None:
+            return
+        with self._condition:
+            if self._closed:
+                return
+            self._pending[self._request_key(request)] = request
+            self._condition.notify_all()
+
+    def close(self, *, wait: bool = True) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        if wait and self._thread is not None:
+            self._thread.join()
+
+    def _run(self) -> None:
+        try:
+            recovered = queued_review_feedback_requests(
+                self._workspace,
+                self._recovery_cutoff,
+            )
+        except (OSError, ValueError, sqlite3.Error):
+            recovered = ()
+        with self._condition:
+            for request in recovered:
+                self._pending[self._request_key(request)] = request
+        while True:
+            with self._condition:
+                while not self._closed and not self._pending:
+                    self._condition.wait()
+                if self._closed:
+                    return
+                self._condition.wait(timeout=self._INTERVAL_SECONDS)
+                if self._closed:
+                    return
+                pending = tuple(self._pending.values())
+            for request in pending:
+                self._retry(request)
+
+    def _retry(self, request: ReviewFeedbackRequest) -> None:
+        key = self._request_key(request)
+        with self._condition:
+            completion = self._completion_pending.get(key)
+        if completion is not None:
+            self._complete(request, completion)
+            return
+        try:
+            previous = claim_queued_review_feedback_request(request)
+        except (OSError, RuntimeError, sqlite3.Error):
+            return
+        if previous is not None:
+            if previous.status != "queued":
+                self._remove(request)
+            return
+        sink = self._sink
+        if sink is None:
+            return
+        try:
+            delivery = sink(request)
+        except Exception as error:  # noqa: BLE001 - the durable queue is the fallback boundary.
+            delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
+        if delivery.status not in {"delivered", "queued"}:
+            delivery = ReviewFeedbackDelivery(
+                status="queued",
+                error=f"unsupported delivery status: {delivery.status}",
+            )
+        self._complete(request, delivery)
+
+    def _complete(
+        self,
+        request: ReviewFeedbackRequest,
+        delivery: ReviewFeedbackDelivery,
+    ) -> None:
+        key = self._request_key(request)
+        with self._condition:
+            if self._closed:
+                return
+            try:
+                complete_review_feedback_request(request, delivery)
+            except (OSError, RuntimeError, sqlite3.Error):
+                self._completion_pending[key] = delivery
+                return
+            self._completion_pending.pop(key, None)
+            if delivery.status == "delivered":
+                self._pending.pop(key, None)
+        if delivery.status == "delivered":
+            self._review_events.publish(request.report_path)
+
+    def _remove(self, request: ReviewFeedbackRequest) -> None:
+        with self._condition:
+            key = self._request_key(request)
+            self._pending.pop(key, None)
+            self._completion_pending.pop(key, None)
+
+    @staticmethod
+    def _request_key(request: ReviewFeedbackRequest) -> tuple[str, str]:
+        if isinstance(request, ReviewFeedbackSubmission):
+            return str(request.task_path), f"submission:{request.submission_id}"
+        if isinstance(request, ReviewThreadReply):
+            return str(request.task_path), f"reply:{request.message_id}"
+        raise TypeError(f"unsupported review feedback request: {type(request)!r}")
 
 class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
     server: DiffReportFeedbackServer
@@ -72,6 +383,15 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/agent-diagram/source":
             self._handle_get_agent_diagram_source(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/v1/review-threads":
+            self._handle_get_review_threads(parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/v1/review-report-content":
+            self._handle_get_review_report_content(parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/v1/review-events":
+            self._handle_review_events(parse_qs(parsed.query))
+            return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def do_PUT(self) -> None:
@@ -89,6 +409,22 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/agent-diagram/preview":
             self._handle_preview_agent_diagram(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/v1/review-feedback":
+            self._handle_review_feedback()
+            return
+        if parsed.path == "/api/v1/review-thread/reply":
+            self._handle_review_thread_reply()
+            return
+        if parsed.path == "/api/v1/review-events/notify":
+            self._handle_notify_review_events()
+            return
+        self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
+
+    def do_PATCH(self) -> None:
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/v1/review-thread":
+            self._handle_update_review_thread()
+            return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def log_message(self, _format: str, *_args: object) -> None:
@@ -101,8 +437,364 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                 "workspace": str(self.server.workspace),
                 "capabilities": list(self.server.capabilities),
                 "artifact_roots": list(_ARTIFACT_ROOTS),
+                "review_feedback": {
+                    "delivery": "agent" if self.server.review_feedback_sink is not None else "queue",
+                },
             }
         )
+
+    def _handle_review_feedback(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "review feedback request is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            submission = review_feedback_submission(self.server.workspace, payload)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        try:
+            queue_path, previous_delivery = accept_review_feedback_submission(submission)
+        except ReviewFeedbackConflictError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.CONFLICT)
+            return
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+        if previous_delivery is not None:
+            self._send_review_feedback_response(submission, previous_delivery, queue_path)
+            return
+
+        delivery = ReviewFeedbackDelivery(status="queued")
+        sink = self.server.review_feedback_sink
+        if sink is not None:
+            try:
+                delivery = sink(submission)
+            except Exception as error:  # noqa: BLE001 - the durable queue is the fallback boundary.
+                delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
+        if delivery.status not in {"delivered", "queued"}:
+            delivery = ReviewFeedbackDelivery(
+                status="queued",
+                error=f"unsupported delivery status: {delivery.status}",
+            )
+        try:
+            complete_review_feedback_submission(submission, delivery)
+        except (OSError, RuntimeError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        if delivery.status == "queued":
+            self.server.review_retries.enqueue(submission)
+
+        self.server.review_events.publish(submission.report_path)
+        self._send_review_feedback_response(submission, delivery, queue_path)
+
+    def _handle_get_review_threads(self, query: dict[str, list[str]]) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            report, threads = list_review_threads(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                self._single_query_value(query, "report_token"),
+            )
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self._send_json({"ok": True, "report": report, "threads": threads})
+
+    def _handle_get_review_report_content(self, query: dict[str, list[str]]) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "review report request is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            content = authorized_review_report_content(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                self._single_query_value(query, "report_token"),
+                _MAX_REVIEW_REPORT_BYTES,
+            )
+        except ReviewReportTooLargeError as error:
+            self._send_json(
+                {"error": str(error)},
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return
+        except (OSError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self._send_bytes(content, "text/html; charset=utf-8")
+
+    def _handle_review_thread_reply(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "review feedback request is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("review reply payload must be an object")
+            reply, previous_delivery = accept_user_review_thread_reply(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+                payload.get("thread_id"),
+                payload.get("id"),
+                payload.get("body"),
+            )
+        except ReviewThreadNotFoundError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.NOT_FOUND)
+            return
+        except ReviewFeedbackConflictError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.CONFLICT)
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        if previous_delivery is None:
+            delivery = ReviewFeedbackDelivery(status="queued")
+            sink = self.server.review_feedback_sink
+            if sink is not None:
+                try:
+                    delivery = sink(reply)
+                except Exception as error:  # noqa: BLE001 - durable queue is the fallback.
+                    delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
+            if delivery.status not in {"delivered", "queued"}:
+                delivery = ReviewFeedbackDelivery(
+                    status="queued",
+                    error=f"unsupported delivery status: {delivery.status}",
+                )
+            try:
+                complete_user_review_thread_reply(reply, delivery)
+            except (OSError, RuntimeError, sqlite3.Error) as error:
+                self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                return
+            if delivery.status == "queued":
+                self.server.review_retries.enqueue(reply)
+        else:
+            delivery = previous_delivery
+
+        self.server.review_events.publish(reply.report_path)
+        status = HTTPStatus.OK if delivery.status == "delivered" else HTTPStatus.ACCEPTED
+        self._send_json(
+            {
+                "ok": True,
+                "id": reply.message_id,
+                "thread_id": reply.thread_id,
+                "status": delivery.status,
+                "destination": delivery.destination,
+                "error": delivery.error,
+            },
+            status,
+        )
+
+    def _handle_update_review_thread(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("review thread payload must be an object")
+            thread = update_review_thread(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+                payload.get("id"),
+                payload.get("action"),
+            )
+            report_path, _task_path, _report = authorized_review_report(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+            )
+        except ReviewThreadNotFoundError as error:
+            self._send_json({"error": str(error)}, HTTPStatus.NOT_FOUND)
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, sqlite3.Error) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.server.review_events.publish(report_path)
+        self._send_json({"ok": True, "thread": thread})
+
+    def _handle_notify_review_events(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("review event payload must be an object")
+            report_path, _task_path, report = authorized_review_report(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self.server.review_events.publish(report_path)
+        self._send_json({"ok": True, "report": report})
+
+    def _handle_review_events(self, query: dict[str, list[str]]) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            connected_token = self._single_query_value(query, "report_token")
+            connected_version = (query.get("report_version") or [""])[0]
+            report_path, task_path, report = authorized_review_report(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                connected_token,
+            )
+        except (OSError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        if not self.server.review_events.open_stream(self.connection):
+            self._send_json({"error": "review event server is stopping"}, HTTPStatus.SERVICE_UNAVAILABLE)
+            return
+        try:
+            self.close_connection = True
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self._send_cors_headers()
+            self.end_headers()
+            report_signature, current_report_version = _stable_report_version(report_path)
+            if current_report_version != connected_version:
+                self.wfile.write(b"event: report-content\ndata: {}\n\n")
+                self.wfile.flush()
+                return
+            version = self.server.review_events.current(report_path)
+            current_agent_event_id = self.server.review_events.current_agent_event(task_path)
+            try:
+                requested_agent_event_id = int(self.headers.get("Last-Event-ID", ""))
+            except ValueError:
+                requested_agent_event_id = current_agent_event_id
+            agent_event_id = min(
+                max(0, requested_agent_event_id),
+                current_agent_event_id,
+            )
+            revision = review_report_revision(task_path, report)
+            last_keepalive = time.monotonic()
+            self.wfile.write(b"event: ready\ndata: {}\n\n")
+            self.wfile.flush()
+            while True:
+                next_version, next_agent_event_id, closed = self.server.review_events.wait(
+                    report_path,
+                    version,
+                    agent_event_id,
+                    2.0,
+                )
+                if closed:
+                    return
+                next_report_signature = _report_file_signature(report_path)
+                if next_report_signature != report_signature:
+                    try:
+                        stable_signature, current_version = _stable_report_version(report_path)
+                    except (OSError, ValueError):
+                        current_version = connected_version
+                    else:
+                        report_signature = stable_signature
+                    if current_version != connected_version:
+                        self.wfile.write(b"event: report-content\ndata: {}\n\n")
+                        self.wfile.flush()
+                        return
+                next_revision = review_report_revision(task_path, report)
+                changed = next_version != version or next_revision != revision
+                version = next_version
+                revision = next_revision
+                sent = False
+                if changed:
+                    self.wfile.write(b"event: review-threads\ndata: {}\n\n")
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+                    sent = True
+                for event_id, payload in self.server.review_events.agent_events_since(
+                    task_path,
+                    agent_event_id,
+                ):
+                    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    self.wfile.write(
+                        f"id: {event_id}\nevent: agent-progress\ndata: {data}\n\n".encode("utf-8")
+                    )
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+                    sent = True
+                agent_event_id = next_agent_event_id
+                if not sent and time.monotonic() - last_keepalive >= 15.0:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_keepalive = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        finally:
+            self.server.review_events.close_stream(self.connection)
+
+    def _send_review_feedback_response(
+        self,
+        submission: ReviewFeedbackSubmission,
+        delivery: ReviewFeedbackDelivery,
+        queue_path: Path,
+    ) -> None:
+        response = {
+            "ok": True,
+            "id": submission.submission_id,
+            "status": delivery.status,
+            "task": submission.task,
+            "report": submission.report,
+            "queue": self._workspace_relative(queue_path),
+            "thread_ids": review_feedback_thread_ids(submission),
+        }
+        if delivery.destination is not None:
+            response["destination"] = delivery.destination
+        if delivery.error is not None:
+            response["delivery_error"] = delivery.error
+        status = HTTPStatus.OK if delivery.status == "delivered" else HTTPStatus.ACCEPTED
+        self._send_json(response, status)
+
+    def _review_feedback_request_is_authorized(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin is None or origin == "null":
+            return True
+        parsed = urlparse(origin)
+        return parsed.scheme in {"http", "https"} and parsed.hostname in {
+            "127.0.0.1",
+            "::1",
+            "localhost",
+        }
+
+    def _read_json_body(self, maximum_bytes: int) -> object:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise ValueError("Content-Length is required")
+        try:
+            size = int(raw_length)
+        except ValueError as error:
+            raise ValueError("invalid Content-Length") from error
+        if size < 1 or size > maximum_bytes:
+            raise ValueError(f"request body must be between 1 and {maximum_bytes} bytes")
+        return json.loads(self.rfile.read(size).decode("utf-8"))
+
+    @staticmethod
+    def _single_query_value(query: dict[str, list[str]], name: str) -> str:
+        values = query.get(name, [])
+        if len(values) != 1 or not values[0]:
+            raise ValueError(f"{name} is required exactly once")
+        return values[0]
 
     def _handle_get_artifact(self, query: dict[str, list[str]]) -> None:
         try:
@@ -437,7 +1129,7 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
 
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, PUT, POST, PATCH, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     @staticmethod
@@ -453,12 +1145,20 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             return str(path)
 
 
-def start_diff_report_feedback_server(workspace: Path, port: int | None = None) -> DiffReportFeedbackServerHandle:
+def start_diff_report_feedback_server(
+    workspace: Path,
+    port: int | None = None,
+    review_feedback_sink: ReviewFeedbackSink | None = None,
+) -> DiffReportFeedbackServerHandle:
     ports = (port,) if port is not None else DIFF_REPORT_FEEDBACK_PORTS
     last_error: OSError | None = None
     for candidate in ports:
         try:
-            server = DiffReportFeedbackServer(("127.0.0.1", candidate), workspace)
+            server = DiffReportFeedbackServer(
+                ("127.0.0.1", candidate),
+                workspace,
+                review_feedback_sink,
+            )
         except OSError as error:
             last_error = error
             continue
@@ -478,3 +1178,18 @@ def _single_query_value(query: dict[str, list[str]], key: str) -> str | None:
     if not values:
         return None
     return values[0]
+
+
+def _report_file_signature(report_path: Path) -> tuple[int, int, int, int]:
+    stat = report_path.stat()
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _stable_report_version(report_path: Path) -> tuple[tuple[int, int, int, int], str]:
+    for _attempt in range(3):
+        before = _report_file_signature(report_path)
+        version = review_report_version(report_path)
+        after = _report_file_signature(report_path)
+        if before == after:
+            return after, version
+    raise OSError("diff report kept changing while its content version was read")
