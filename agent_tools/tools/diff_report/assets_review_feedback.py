@@ -14,6 +14,23 @@ def review_feedback_script() -> str:
     return;
   }
 
+  let reviewRuntimeStarted = false;
+
+  function supportsReviewFeedback(server) {
+    return Boolean(
+      server
+      && server.data
+      && Array.isArray(server.data.capabilities)
+      && server.data.capabilities.includes("review_feedback")
+    );
+  }
+
+  function startReviewRuntime() {
+    if (reviewRuntimeStarted) {
+      return;
+    }
+    reviewRuntimeStarted = true;
+
   const drafts = new Map();
   const codeSuggestionDrafts = new Set();
   const threads = new Map();
@@ -2069,6 +2086,19 @@ def review_feedback_script() -> str:
   updateReviewControls();
   loadThreads(false);
   connectThreadEvents();
+  }
+
+  function maybeStartReviewRuntime(event) {
+    const server = event && event.detail
+      ? event.detail
+      : window.agentWorkspaceDiffFeedbackServer;
+    if (supportsReviewFeedback(server)) {
+      startReviewRuntime();
+    }
+  }
+
+  document.addEventListener("agent-workspace-feedback-server", maybeStartReviewRuntime);
+  maybeStartReviewRuntime(null);
 })();
 </script>
 """

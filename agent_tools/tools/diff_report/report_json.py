@@ -188,7 +188,7 @@ def render_report_json_html(
     report: GenericReport,
     test_mode: bool = False,
     *,
-    enable_drawio_editing: bool = True,
+    enable_feedback_runtime: bool = True,
 ) -> str:
     comments = report.comments
     parts: list[str] = []
@@ -246,7 +246,7 @@ def render_report_json_html(
             parts.append(_report_self_test_script())
     parts.append(story_script())
     parts.append(theme_script())
-    if enable_drawio_editing:
+    if enable_feedback_runtime:
         parts.append(feedback_script())
     parts.append("</main>\n</body>\n</html>\n")
     return "".join(parts)

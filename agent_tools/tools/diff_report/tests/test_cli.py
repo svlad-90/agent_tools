@@ -420,7 +420,7 @@ class CliTests(unittest.TestCase):
         self.assertIn("data-feedback-capability='diagram-feedback'", html)
         self.assertIn("Diagram feedback available", html)
 
-    def test_disable_drawio_editing_omits_feedback_runtime(self) -> None:
+    def test_disable_feedback_runtime_omits_feedback_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             diff_path = root / "change.patch"
@@ -454,7 +454,7 @@ class CliTests(unittest.TestCase):
                         str(comments_path),
                         "--output",
                         str(output_path),
-                        "--disable-drawio-editing",
+                        "--disable-feedback-runtime",
                     ]
                 )
 
@@ -464,6 +464,19 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("diagram feedback", html)
         self.assertNotIn("window.codexOpenDiagramEditor", html)
         self.assertNotIn("window.codexOpenDrawioEditor", html)
+
+    def test_help_exposes_one_feedback_runtime_switch(self) -> None:
+        stdout = io.StringIO()
+
+        with contextlib.redirect_stdout(stdout):
+            with self.assertRaises(SystemExit) as raised:
+                main(["--help"])
+
+        self.assertEqual(0, raised.exception.code)
+        help_text = stdout.getvalue()
+        self.assertIn("--disable-feedback-runtime", help_text)
+        self.assertNotIn("--enable-feedback-runtime", help_text)
+        self.assertNotIn("drawio-editing", help_text)
 
     def test_relative_paths_are_resolved_from_current_working_directory(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

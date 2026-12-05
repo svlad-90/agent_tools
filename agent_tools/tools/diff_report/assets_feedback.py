@@ -13,6 +13,7 @@ def feedback_script() -> str:
   let activeDiagram = null;
   let editorState = null;
   let feedbackProbeInFlight = false;
+  let feedbackRuntimeActivated = false;
 
   const editButton = document.getElementById("diagram-edit");
   const editStatus = document.getElementById("diagram-edit-status");
@@ -1764,6 +1765,9 @@ def feedback_script() -> str:
       }
       feedbackServer = generalResult;
       window.agentWorkspaceDiffFeedbackServer = reviewResult;
+      if (generalResult) {
+        activateFeedbackRuntime();
+      }
       document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
         detail: reviewResult,
       }));
@@ -1802,45 +1806,52 @@ def feedback_script() -> str:
     });
   }
 
+  function activateFeedbackRuntime() {
+    if (feedbackRuntimeActivated) {
+      return;
+    }
+    feedbackRuntimeActivated = true;
+    document.addEventListener("codex-review-diagram-opened", function (event) {
+      activeDiagram = event.detail || null;
+      updateEditButton();
+    });
+    document.addEventListener("codex-review-diagram-closed", function () {
+      activeDiagram = null;
+      updateEditButton();
+    });
+    window.codexOpenDiagramEditor = function (event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      openDiagramEditor();
+    };
+    window.codexOpenDrawioEditor = function (event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      openDrawioEditor();
+    };
+    document.addEventListener("click", function (event) {
+      if (event.target.closest("[data-diagram-edit]")) {
+        event.preventDefault();
+        event.stopPropagation();
+        openDiagramEditor();
+      }
+    }, true);
+    window.addEventListener("message", handleDrawioMessage);
+  }
+
   document.addEventListener("agent-workspace-feedback-server", function (event) {
     if (event.detail && event.detail.port) {
+      activateFeedbackRuntime();
       setFeedbackConnectionState(
         "connected",
         "Feedback backend connected"
       );
     }
   });
-
-  document.addEventListener("codex-review-diagram-opened", function (event) {
-    activeDiagram = event.detail || null;
-    updateEditButton();
-  });
-  document.addEventListener("codex-review-diagram-closed", function () {
-    activeDiagram = null;
-    updateEditButton();
-  });
-  window.codexOpenDiagramEditor = function (event) {
-    if (event) {
-      event.preventDefault();
-      event.stopPropagation();
-    }
-    openDiagramEditor();
-  };
-  window.codexOpenDrawioEditor = function (event) {
-    if (event) {
-      event.preventDefault();
-      event.stopPropagation();
-    }
-    openDrawioEditor();
-  };
-  document.addEventListener("click", function (event) {
-    if (event.target.closest("[data-diagram-edit]")) {
-      event.preventDefault();
-      event.stopPropagation();
-      openDiagramEditor();
-    }
-  }, true);
-  window.addEventListener("message", handleDrawioMessage);
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", startFeedbackDiscovery, { once: true });

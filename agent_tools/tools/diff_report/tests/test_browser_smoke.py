@@ -48,6 +48,118 @@ class BrowserHarnessTests(unittest.TestCase):
 
 @unittest.skipUnless(_browser(), "Chrome-compatible browser is not available")
 class BrowserSmokeTests(unittest.TestCase):
+    def test_feedback_runtime_stays_dormant_until_backend_connects(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/app.py b/app.py",
+                        "--- a/app.py",
+                        "+++ b/app.py",
+                        "@@ -1 +1,2 @@",
+                        " keep()",
+                        "+added()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(output_path=output, title="Lazy feedback runtime", diff_file=diff_path)
+            marker = "<script>\n(function () {\n  const ports = [8765, 8766, 8767, 8768, 8769];"
+            document = output.read_text(encoding="utf-8")
+            self.assertIn(marker, document)
+            output.write_text(
+                document.replace(
+                    marker,
+                    '<script>window.fetch = async function () { throw new Error("offline"); };</script>\n'
+                    + marker,
+                    1,
+                ),
+                encoding="utf-8",
+            )
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 25));
+                  const before = {
+                    lineActions: document.querySelectorAll(".review-line-actions").length,
+                    tray: Boolean(document.querySelector(".review-submit-tray")),
+                    diagramEditor: typeof window.codexOpenDiagramEditor,
+                  };
+                  const backend = {
+                    port: 8765,
+                    data: {capabilities: ["review_feedback", "drawio"]},
+                  };
+                  window.agentWorkspaceDiffFeedbackServer = backend;
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+                    detail: backend,
+                  }));
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  return {
+                    before,
+                    after: {
+                      lineActions: document.querySelectorAll(".review-line-actions").length,
+                      tray: Boolean(document.querySelector(".review-submit-tray")),
+                      diagramEditor: typeof window.codexOpenDiagramEditor,
+                    },
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertEqual(0, result["before"]["lineActions"], result)
+        self.assertFalse(result["before"]["tray"], result)
+        self.assertEqual("undefined", result["before"]["diagramEditor"], result)
+        self.assertGreater(result["after"]["lineActions"], 0, result)
+        self.assertTrue(result["after"]["tray"], result)
+        self.assertEqual("function", result["after"]["diagramEditor"], result)
+
+    def test_generic_report_activates_diagram_runtime_from_general_backend(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            report_json = root / "report.json"
+            output = root / "report.html"
+            report_json.write_text(json.dumps(_generic_report_payload()), encoding="utf-8")
+            self.assertEqual(0, main(["--report-json", str(report_json), "--output", str(output)]))
+            marker = "<script>\n(function () {\n  const ports = [8765, 8766, 8767, 8768, 8769];"
+            bootstrap = """<script>
+window.fetch = async function (url) {
+  if (!String(url).endsWith("/api/v1/handshake")) {
+    throw new Error("unexpected fetch: " + url);
+  }
+  return {
+    ok: true,
+    json: async function () {
+      return {ok: true, workspace: "/unmatched", capabilities: ["drawio"]};
+    },
+  };
+};
+</script>
+"""
+            document = output.read_text(encoding="utf-8")
+            self.assertIn(marker, document)
+            output.write_text(document.replace(marker, bootstrap + marker, 1), encoding="utf-8")
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  for (let attempt = 0; attempt < 20; attempt += 1) {
+                    if (typeof window.codexOpenDiagramEditor === "function") {
+                      return {pass: true};
+                    }
+                    await new Promise(resolve => setTimeout(resolve, 10));
+                  }
+                  return {pass: false, editor: typeof window.codexOpenDiagramEditor};
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertTrue(result.get("pass"), result)
+
     def test_diff_review_comment_is_composed_and_sent_from_line_gutter(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

@@ -39,7 +39,7 @@ def render_html_report(
     source: DiffSource,
     comments: ReviewComments,
     *,
-    enable_drawio_editing: bool = True,
+    enable_feedback_runtime: bool = True,
     review_feedback_token: str | None = None,
 ) -> str:
     comment_count = _comment_count(comments)
@@ -52,7 +52,7 @@ def render_html_report(
     metadata_by_file = file_diff_metadata(source.diff_text)
     tree_file_order = _tree_file_order(diff_file_order)
     parts: list[str] = []
-    if enable_drawio_editing:
+    if enable_feedback_runtime:
         review_feedback_token = review_feedback_token or secrets.token_urlsafe(32)
         review_feedback_version = secrets.token_urlsafe(16)
     else:
@@ -118,7 +118,7 @@ def render_html_report(
     parts.append(copy_selection_script())
     parts.append(story_script())
     parts.append(theme_script())
-    if enable_drawio_editing:
+    if enable_feedback_runtime:
         parts.append(feedback_script())
         parts.append(review_feedback_script())
     parts.append("</main>\n</body>\n</html>\n")

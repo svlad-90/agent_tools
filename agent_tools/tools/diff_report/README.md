@@ -216,7 +216,7 @@ the local Agent Workspace diff report feedback server and shows the Edit button
 only when that server is available and the opened diagram has writable draw.io
 source/SVG artifact paths. Saving from the embedded diagrams.net editor writes
 both the `.drawio` source and `.svg` preview back through that local feedback
-server. Use `--disable-drawio-editing` for public/static artifacts that should
+server. Use `--disable-feedback-runtime` for public/static artifacts that should
 not include local feedback-server probing.
 
 Reports may also declare a generated draw.io-style graph with `drawio_graph`

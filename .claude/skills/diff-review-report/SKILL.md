@@ -41,7 +41,7 @@ story blocks, and reviewer prose.
    explicitly wants to manually edit the diagram from the report or continue
    polishing it in diagrams.net. Draw.io editing support is included by
    default for reports that contain writable draw.io artifacts. Pass MCP
-   `enable_drawio_editing=false` or CLI `--disable-drawio-editing` only for
+   `disable_feedback_runtime=true` or CLI `--disable-feedback-runtime` only for
    public/static artifacts that should not probe the local feedback server.
 5. Verify the generated HTML contains the expected title, files, and comment
    count with `rg`.
@@ -79,7 +79,7 @@ python -m agent_tools.tools.diff_report \
   --comments task/report/diff/01-change.json \
   --output task/report/diff/01-change.html \
   --title "Commit 01 Review" \
-  --disable-drawio-editing
+  --disable-feedback-runtime
 ```
 
 ## Checks

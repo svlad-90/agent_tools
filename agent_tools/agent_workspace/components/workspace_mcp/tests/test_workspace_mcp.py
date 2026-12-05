@@ -149,7 +149,8 @@ def test_workspace_mcp_lists_agent_search_tools(tmp_path: Path) -> None:
         "yocto_diag_command",
     ]
     render_tool = next(tool for tool in tools if tool["name"] == "diff_report_render")
-    assert "enable_drawio_editing" in render_tool["inputSchema"]["properties"]
+    assert "disable_feedback_runtime" in render_tool["inputSchema"]["properties"]
+    assert "enable_drawio_editing" not in render_tool["inputSchema"]["properties"]
     assert tools[0]["inputSchema"]["type"] == "object"
 
 
@@ -172,6 +173,19 @@ def test_workspace_mcp_tool_descriptors_are_self_descriptive(tmp_path: Path) -> 
 
     assert weak_descriptions == []
     assert undocumented_properties == []
+
+
+def test_diff_report_mcp_feedback_runtime_schema_defaults_on() -> None:
+    from agent_tools.agent_workspace.components.workspace_mcp.src.diff_report_tools import (
+        diff_report_tools,
+    )
+
+    render_tool = next(tool for tool in diff_report_tools() if tool.name == "diff_report_render")
+    properties = render_tool.input_schema["properties"]
+
+    assert properties["disable_feedback_runtime"]["default"] is False
+    assert "enable_feedback_runtime" not in properties
+    assert "enable_drawio_editing" not in properties
 
 
 def test_workspace_mcp_filters_tools_by_enabled_groups(tmp_path: Path) -> None:

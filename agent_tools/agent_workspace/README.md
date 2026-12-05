@@ -133,8 +133,8 @@ Agent Workspace can also run the local diff report feedback server used by
 HTML reports with editable draw.io diagrams. Diff reports include feedback
 probing by default; the feedback server makes the Edit control appear while it
 is available and writes saved `.drawio`/`.svg` artifacts only under
-`tasks/<task>/report/drawio/`. Render with CLI `--disable-drawio-editing` or
-MCP `enable_drawio_editing=false` for public/static artifacts that should not
+`tasks/<task>/report/drawio/`. Render with CLI `--disable-feedback-runtime` or
+MCP `disable_feedback_runtime=true` for public/static artifacts that should not
 probe the local feedback server.
 
 The reset-session button forgets only the selected task's selected AI-agent
