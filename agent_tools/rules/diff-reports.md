@@ -45,7 +45,9 @@ directories.
    server is running and the opened diagram has writable draw.io artifact
    paths. Use CLI `--disable-feedback-runtime` or MCP
    `disable_feedback_runtime=true` only for public/static artifacts that should
-   not probe the local feedback server.
+   not probe the local feedback server. For Agent Workspace-managed Codex
+   sessions, this runtime also exposes pending approvals only in reports for
+   the owning task; never emulate an approval by sending a text reply.
 8. Non-trivial reports should use `summary_blocks` for evidence-led summaries
    and a top-level `story` array when the reader needs a guided route through
    the diff.

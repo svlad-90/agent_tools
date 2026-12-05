@@ -39,6 +39,9 @@ story blocks, and reviewer prose.
    default for reports that contain writable draw.io artifacts. Pass MCP
    `disable_feedback_runtime=true` or CLI `--disable-feedback-runtime` only for
    public/static artifacts that should not probe the local feedback server.
+   The enabled runtime may also surface exact Codex approval requests for the
+   owning task. Treat those controls as protocol decisions, not review-thread
+   messages; the first valid response from the report or terminal wins.
 5. Verify the generated HTML contains the expected title, files, and comment
    count with `rg`.
 6. When the source diff changes, regenerate with the existing comments JSON

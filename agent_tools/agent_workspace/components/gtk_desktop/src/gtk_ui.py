@@ -61,6 +61,7 @@ from ...agent_runtime.api import ai_agent_task_context_prompt
 from ...agent_runtime.api import AgentLaunchCommand
 from ...agent_runtime.api import build_ai_agent_console_command
 from ...agent_runtime.api import CodexAppServerTransport
+from ...agent_runtime.api import CodexApprovalRequest
 from ...agent_runtime.api import CodexThreadCreation
 from ...agent_runtime.api import codex_harness_hook_server_config_options
 from ...agent_runtime.api import prepare_ai_agent_launch_command
@@ -381,6 +382,9 @@ class WorkspaceGtkGui:
         self.codex_message_transport = CodexAppServerTransport(
             _codex_executable(),
             config_options=codex_harness_hook_server_config_options(),
+        )
+        self.codex_message_transport.add_approval_listener(
+            self._on_codex_approval_event,
         )
         self.codex_transport_start_pending = False
         self.pending_codex_switches: list[tuple[TaskSummary, bool, bool, bool]] = []
@@ -3782,12 +3786,48 @@ class WorkspaceGtkGui:
                     self.diff_report_feedback_server = start_diff_report_feedback_server(
                         self.workspace,
                         review_feedback_sink=self._deliver_diff_review_feedback,
+                        approval_decision_sink=self._deliver_codex_approval_decision,
                     )
+                    for approval in self.codex_message_transport.pending_approvals():
+                        self._publish_codex_approval_event("requested", approval)
                 except OSError as error:
                     self.diff_report_feedback_enabled = False
                     self._show_error(f"Diff report feedback server failed: {error}")
             return
         self._stop_diff_report_feedback_server()
+
+    def _on_codex_approval_event(
+        self,
+        event: str,
+        approval: CodexApprovalRequest,
+    ) -> None:
+        GLib.idle_add(self._publish_codex_approval_event, event, approval)
+
+    def _publish_codex_approval_event(
+        self,
+        event: str,
+        approval: CodexApprovalRequest,
+    ) -> bool:
+        server = self.diff_report_feedback_server
+        if server is None:
+            return False
+        task_paths = {
+            session.task_path
+            for session in self.terminal_sessions.values()
+            if session.kind == "codex"
+            and session.agent_session_id == approval.thread_id
+        }
+        for task_path in task_paths:
+            server.publish_approval(task_path, event, approval.as_dict())
+        return False
+
+    def _deliver_codex_approval_decision(
+        self,
+        token: str,
+        action: str,
+    ) -> tuple[bool, str]:
+        result = self.codex_message_transport.resolve_approval(token, action)
+        return result.accepted, result.error
 
     def _stop_diff_report_feedback_server(self) -> None:
         server = getattr(self, "diff_report_feedback_server", None)

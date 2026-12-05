@@ -34,6 +34,7 @@ def review_feedback_script() -> str:
   const drafts = new Map();
   const codeSuggestionDrafts = new Set();
   const threads = new Map();
+  const approvals = new Map();
   const agentProgress = new Map();
   const activeUserMessageByDestination = new Map();
   const threadReplyDrafts = new Map();
@@ -55,6 +56,9 @@ def review_feedback_script() -> str:
   let reviewEventSourcePort = null;
   let reportReloadPending = false;
   let reportContentSwapInFlight = false;
+  let approvalLoadInFlight = false;
+  let approvalDecisionInFlight = false;
+  let approvalDialog = null;
 
   function feedbackServer() {
     const server = window.agentWorkspaceDiffFeedbackServer;
@@ -1318,6 +1322,247 @@ def review_feedback_script() -> str:
     }
   }
 
+  function approvalMethodLabel(method) {
+    if (method === "item/commandExecution/requestApproval") {
+      return "Command permission";
+    }
+    if (method === "item/fileChange/requestApproval") {
+      return "File change permission";
+    }
+    if (method === "item/permissions/requestApproval") {
+      return "Additional permissions";
+    }
+    return "Agent permission";
+  }
+
+  function approvalSummary(approval) {
+    const params = approval && approval.params ? approval.params : {};
+    if (approval.method === "item/commandExecution/requestApproval") {
+      return String(params.command || "Command details unavailable");
+    }
+    if (approval.method === "item/fileChange/requestApproval") {
+      return String(params.reason || params.grantRoot || "The agent wants to modify files.");
+    }
+    if (approval.method === "item/permissions/requestApproval") {
+      return String(params.reason || "The agent requests broader runtime permissions.");
+    }
+    return "The agent is waiting for your decision.";
+  }
+
+  function approvalChoices(approval) {
+    const params = approval && approval.params ? approval.params : {};
+    if (approval.method === "item/commandExecution/requestApproval") {
+      const advertised = Array.isArray(params.availableDecisions)
+        ? params.availableDecisions.filter((choice) => typeof choice === "string")
+        : ["accept", "acceptForSession", "decline", "cancel"];
+      return advertised.filter((choice) => [
+        "accept", "acceptForSession", "decline", "cancel"
+      ].includes(choice));
+    }
+    if (approval.method === "item/fileChange/requestApproval") {
+      const choices = ["accept"];
+      if (params.grantRoot) {
+        choices.push("acceptForSession");
+      }
+      choices.push("decline", "cancel");
+      return choices;
+    }
+    if (approval.method === "item/permissions/requestApproval") {
+      return ["accept", "acceptForSession", "decline"];
+    }
+    return [];
+  }
+
+  function approvalChoiceLabel(choice) {
+    return ({
+      accept: "Allow once",
+      acceptForSession: "Allow for session",
+      decline: "Deny",
+      cancel: "Deny and stop turn",
+    })[choice] || choice;
+  }
+
+  async function submitApprovalDecision(approval, action) {
+    const server = feedbackServer();
+    if (!server || approvalDecisionInFlight) {
+      return;
+    }
+    approvalDecisionInFlight = true;
+    renderApprovals();
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/v1/approval/decision`,
+        {
+          method: "POST",
+          mode: "cors",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            report: window.location.href,
+            report_token: tokenMeta.content,
+            approval_token: approval.token,
+            action,
+          }),
+        }
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || `HTTP ${response.status}`);
+      }
+      approvals.delete(approval.token);
+      closeApprovalDialog();
+    } catch (error) {
+      setStatus(`Could not send permission decision: ${error.message || error}`, true);
+    } finally {
+      approvalDecisionInFlight = false;
+      renderApprovals();
+    }
+  }
+
+  function approvalActions(approval) {
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+    for (const choice of approvalChoices(approval)) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = choice === "accept" || choice === "acceptForSession"
+        ? "approval-action approval-action-primary"
+        : "approval-action";
+      button.textContent = approvalChoiceLabel(choice);
+      button.disabled = approvalDecisionInFlight;
+      button.addEventListener("click", function () {
+        submitApprovalDecision(approval, choice);
+      });
+      actions.append(button);
+    }
+    return actions;
+  }
+
+  function approvalDetails(approval, compact) {
+    const container = document.createElement("div");
+    container.className = compact ? "approval-card" : "approval-dialog-content";
+    const title = document.createElement(compact ? "strong" : "h2");
+    title.textContent = approvalMethodLabel(approval.method);
+    const summary = document.createElement("pre");
+    summary.className = "approval-summary";
+    summary.textContent = approvalSummary(approval);
+    container.append(title, summary);
+    if (!compact) {
+      const params = approval.params || {};
+      const context = document.createElement("dl");
+      context.className = "approval-context";
+      for (const [label, value] of [
+        ["Reason", params.reason],
+        ["Working directory", params.cwd],
+        ["Requested permissions", params.permissions],
+        ["Additional permissions", params.additionalPermissions],
+      ]) {
+        if (value === undefined || value === null || value === "") {
+          continue;
+        }
+        const term = document.createElement("dt");
+        term.textContent = label;
+        const detail = document.createElement("dd");
+        detail.textContent = typeof value === "string"
+          ? value
+          : JSON.stringify(value, null, 2);
+        context.append(term, detail);
+      }
+      container.append(context);
+    }
+    container.append(approvalActions(approval));
+    return container;
+  }
+
+  function closeApprovalDialog() {
+    if (!approvalDialog) {
+      return;
+    }
+    approvalDialog.close();
+    approvalDialog.remove();
+    approvalDialog = null;
+  }
+
+  function showApprovalDialog(approval) {
+    closeApprovalDialog();
+    const dialog = document.createElement("dialog");
+    dialog.className = "approval-dialog";
+    dialog.dataset.approvalToken = approval.token;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "approval-dialog-close";
+    close.setAttribute("aria-label", "Close permission dialog");
+    close.textContent = "×";
+    close.addEventListener("click", closeApprovalDialog);
+    dialog.append(close, approvalDetails(approval, false));
+    dialog.addEventListener("cancel", function (event) {
+      event.preventDefault();
+      closeApprovalDialog();
+    });
+    document.body.append(dialog);
+    approvalDialog = dialog;
+    dialog.showModal();
+  }
+
+  function renderApprovals() {
+    document.querySelectorAll(".approval-request-panel").forEach((node) => node.remove());
+    if (!approvals.size) {
+      return;
+    }
+    const panel = document.createElement("aside");
+    panel.className = "approval-request-panel";
+    panel.setAttribute("aria-live", "assertive");
+    for (const approval of approvals.values()) {
+      const card = approvalDetails(approval, true);
+      const details = document.createElement("button");
+      details.type = "button";
+      details.className = "approval-details-button";
+      details.textContent = "Review details";
+      details.addEventListener("click", function () {
+        showApprovalDialog(approval);
+      });
+      card.insertBefore(details, card.querySelector(".approval-actions"));
+      panel.append(card);
+    }
+    document.body.append(panel);
+  }
+
+  async function loadApprovals() {
+    const server = feedbackServer();
+    if (
+      !server
+      || !server.data.capabilities.includes("approval_requests")
+      || approvalLoadInFlight
+    ) {
+      return;
+    }
+    approvalLoadInFlight = true;
+    try {
+      const query = new URLSearchParams({
+        report: window.location.href,
+        report_token: tokenMeta.content,
+      });
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/v1/approvals?${query.toString()}`,
+        { mode: "cors" }
+      );
+      const result = await response.json();
+      if (!response.ok) {
+        throw new Error(result.error || `HTTP ${response.status}`);
+      }
+      approvals.clear();
+      for (const approval of result.approvals || []) {
+        if (approval && approval.token) {
+          approvals.set(approval.token, approval);
+        }
+      }
+      renderApprovals();
+    } catch (error) {
+      setStatus(`Could not load permission requests: ${error.message || error}`, true);
+    } finally {
+      approvalLoadInFlight = false;
+    }
+  }
+
   function connectThreadEvents() {
     const server = feedbackServer();
     if (
@@ -1349,6 +1594,7 @@ def review_feedback_script() -> str:
     reviewEventSourcePort = server.port;
     reviewEventSource.addEventListener("ready", function () {
       loadThreads(true);
+      loadApprovals();
     });
     reviewEventSource.addEventListener("review-threads", function () {
       loadThreads(true);
@@ -1361,6 +1607,27 @@ def review_feedback_script() -> str:
         return;
       }
       if (!payload || !payload.agent_type || !payload.session_id) {
+        if (payload && payload.approval && payload.approval.token) {
+          if (payload.status_event === "approval-requested") {
+            approvals.set(payload.approval.token, payload.approval);
+            renderApprovals();
+            if (document.visibilityState === "visible" && !approvalDialog) {
+              showApprovalDialog(payload.approval);
+            }
+          } else if (
+            payload.status_event === "approval-resolved"
+            || payload.status_event === "approval-unavailable"
+          ) {
+            approvals.delete(payload.approval.token);
+            if (
+              approvalDialog
+              && approvalDialog.dataset.approvalToken === payload.approval.token
+            ) {
+              closeApprovalDialog();
+            }
+            renderApprovals();
+          }
+        }
         return;
       }
       const destination = `${payload.agent_type}:${payload.session_id}`;
@@ -2085,6 +2352,7 @@ def review_feedback_script() -> str:
   ensureTray();
   updateReviewControls();
   loadThreads(false);
+  loadApprovals();
   connectThreadEvents();
   }
 

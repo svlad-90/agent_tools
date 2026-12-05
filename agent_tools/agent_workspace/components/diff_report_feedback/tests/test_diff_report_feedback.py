@@ -141,7 +141,8 @@ def test_diff_report_feedback_server_handshake_and_drawio_write(tmp_path: Path) 
             "review_feedback_multi_target",
             "review_feedback_events",
             "review_report_content",
-                "agent_progress_events",
+            "agent_progress_events",
+            "approval_requests",
         ]
         assert handshake["artifact_roots"] == ["tasks/*/report/drawio"]
         assert handshake["review_feedback"]["delivery"] == "queue"
@@ -205,6 +206,62 @@ def test_diff_report_feedback_server_returns_authorized_report_content(tmp_path:
                     f"{handle.base_url}/api/v1/review-report-content?{query}", timeout=5
                 )
         assert error.value.code == 413
+    finally:
+        handle.stop()
+
+
+def test_diff_report_feedback_server_scopes_and_delivers_approval_decisions(
+    tmp_path: Path,
+) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    decisions: list[tuple[str, str]] = []
+
+    def decide(token: str, action: str) -> tuple[bool, str]:
+        decisions.append((token, action))
+        return True, ""
+
+    handle = start_diff_report_feedback_server(
+        tmp_path,
+        port=0,
+        approval_decision_sink=decide,
+    )
+    approval = {
+        "token": "approval-secret",
+        "method": "item/commandExecution/requestApproval",
+        "thread_id": "thread-1",
+        "turn_id": "turn-1",
+        "item_id": "item-1",
+        "params": {
+            "command": "git status",
+            "availableDecisions": ["accept", "decline"],
+        },
+    }
+    try:
+        assert handle.publish_approval(report.parents[2], "requested", approval)
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+
+        listed = _json_get(f"{handle.base_url}/api/v1/approvals?{query}")
+
+        assert listed == {"ok": True, "approvals": [approval]}
+        delivered = _json_post(
+            f"{handle.base_url}/api/v1/approval/decision",
+            {
+                "report": report.as_uri(),
+                "report_token": "report-secret",
+                "approval_token": "approval-secret",
+                "action": "accept",
+            },
+            expected_status=200,
+        )
+        assert delivered == {"ok": True}
+        assert decisions == [("approval-secret", "accept")]
+
+        assert handle.publish_approval(report.parents[2], "resolved", approval)
+        assert _json_get(f"{handle.base_url}/api/v1/approvals?{query}")["approvals"] == []
     finally:
         handle.stop()
 

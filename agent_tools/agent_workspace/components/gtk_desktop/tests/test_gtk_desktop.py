@@ -5,6 +5,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from unittest import mock
 
 import pytest
 
@@ -15,6 +16,7 @@ from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _ai_de
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _review_feedback_terminal_input
 from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessageDelivery
 from agent_tools.agent_workspace.components.agent_runtime.api import CodexThreadCreation
+from agent_tools.agent_workspace.components.agent_runtime.api import CodexApprovalRequest
 from agent_tools.agent_workspace.components.settings.api import AgentModelSettings
 from agent_tools.agent_workspace.components.settings.api import AgentModelChoices
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import Vte
@@ -298,6 +300,8 @@ def test_gtk_feedback_server_receives_live_agent_delivery_sink(
     gui.diff_report_feedback_enabled = True
     gui.diff_report_feedback_server = None
     gui._show_error = lambda _message: None  # type: ignore[method-assign]
+    gui.codex_message_transport = mock.Mock()
+    gui.codex_message_transport.pending_approvals.return_value = ()
     handle = object()
     captured: dict[str, object] = {}
 
@@ -315,9 +319,47 @@ def test_gtk_feedback_server_receives_live_agent_delivery_sink(
     gui._apply_diff_report_feedback_server_state()
 
     sink = captured["review_feedback_sink"]
+    approval_sink = captured["approval_decision_sink"]
     assert captured["workspace"] == tmp_path
     assert getattr(sink, "__self__", None) is gui
+    assert getattr(approval_sink, "__self__", None) is gui
     assert gui.diff_report_feedback_server is handle
+
+
+def test_gtk_routes_codex_approval_only_to_owning_task(tmp_path: Path) -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    published: list[tuple[Path, str, dict[str, object]]] = []
+
+    class Server:
+        def publish_approval(
+            self,
+            task_path: Path,
+            event: str,
+            approval: dict[str, object],
+        ) -> bool:
+            published.append((task_path, event, approval))
+            return True
+
+    gui.diff_report_feedback_server = Server()
+    gui.terminal_sessions = {
+        1: mock.Mock(kind="codex", agent_session_id="thread-1", task_path=tmp_path / "tasks/a"),
+        2: mock.Mock(kind="codex", agent_session_id="thread-2", task_path=tmp_path / "tasks/b"),
+    }
+    approval = CodexApprovalRequest(
+        token="approval-1",
+        method="item/commandExecution/requestApproval",
+        thread_id="thread-1",
+        turn_id="turn-1",
+        item_id="item-1",
+        params={"command": "git status"},
+        requested_at=1.0,
+    )
+
+    assert gui._publish_codex_approval_event("requested", approval) is False
+
+    assert published == [
+        (tmp_path / "tasks/a", "requested", approval.as_dict()),
+    ]
 
 
 def test_gtk_forwards_transient_harness_progress_to_diff_reports() -> None:

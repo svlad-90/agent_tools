@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 from typing import Any
+from typing import Callable
 from urllib.parse import parse_qs
 from urllib.parse import urlparse
 
@@ -59,6 +60,7 @@ DIFF_REPORT_FEEDBACK_CAPABILITIES = (
     "review_feedback_events",
     "review_report_content",
     "agent_progress_events",
+    "approval_requests",
 )
 DIFF_REPORT_FEEDBACK_PORTS = tuple(range(8765, 8770))
 _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
@@ -94,6 +96,20 @@ class DiffReportFeedbackServerHandle:
     def publish_agent_progress(self, payload: dict[str, object]) -> bool:
         return self.server.review_events.publish_agent_progress(payload)
 
+    def publish_approval(
+        self,
+        task_path: Path,
+        event: str,
+        approval: dict[str, object],
+    ) -> bool:
+        if not self.server.approvals.publish(task_path, event, approval):
+            return False
+        return self.server.review_events.publish_approval_event(
+            task_path,
+            event,
+            approval,
+        )
+
     def _finish_stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
@@ -108,11 +124,14 @@ class DiffReportFeedbackServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         workspace: Path,
         review_feedback_sink: ReviewFeedbackSink | None = None,
+        approval_decision_sink: Callable[[str, str], tuple[bool, str]] | None = None,
     ) -> None:
         super().__init__(server_address, DiffReportFeedbackRequestHandler)
         self.workspace = workspace.resolve()
         self.capabilities = DIFF_REPORT_FEEDBACK_CAPABILITIES
         self.review_feedback_sink = review_feedback_sink
+        self.approval_decision_sink = approval_decision_sink
+        self.approvals = ApprovalRegistry()
         self.review_events = ReviewEventHub()
         self.review_retries = ReviewFeedbackRetryWorker(
             self.workspace,
@@ -176,6 +195,29 @@ class ReviewEventHub:
             events = self._agent_events.get(str(task_path.resolve()))
             return events[-1][0] if events else 0
 
+    def publish_approval_event(
+        self,
+        task_path: Path,
+        event_name: str,
+        approval: dict[str, object],
+    ) -> bool:
+        event: dict[str, object] = {
+            "status_event": f"approval-{event_name}",
+            "approval": dict(approval),
+        }
+        with self._condition:
+            if self._closed:
+                return False
+            self._agent_event_id += 1
+            event["id"] = self._agent_event_id
+            events = self._agent_events.setdefault(
+                str(task_path.resolve()),
+                deque(maxlen=100),
+            )
+            events.append((self._agent_event_id, event))
+            self._condition.notify_all()
+        return True
+
     def agent_events_since(
         self,
         task_path: Path,
@@ -235,6 +277,41 @@ class ReviewEventHub:
             events = self._agent_events.get(task_key)
             next_agent_event_id = events[-1][0] if events else 0
             return self._versions.get(key, 0), next_agent_event_id, self._closed
+
+
+class ApprovalRegistry:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending_by_task: dict[str, dict[str, dict[str, object]]] = {}
+
+    def publish(
+        self,
+        task_path: Path,
+        event: str,
+        approval: dict[str, object],
+    ) -> bool:
+        token = approval.get("token")
+        if not isinstance(token, str) or not token:
+            return False
+        task_key = str(task_path.resolve())
+        with self._lock:
+            pending = self._pending_by_task.setdefault(task_key, {})
+            if event == "requested":
+                pending[token] = dict(approval)
+            elif event in {"resolved", "unavailable"}:
+                pending.pop(token, None)
+            else:
+                return False
+        return True
+
+    def list_pending(self, task_path: Path) -> list[dict[str, object]]:
+        with self._lock:
+            pending = self._pending_by_task.get(str(task_path.resolve()), {})
+            return [dict(approval) for approval in pending.values()]
+
+    def contains(self, task_path: Path, token: str) -> bool:
+        with self._lock:
+            return token in self._pending_by_task.get(str(task_path.resolve()), {})
 
 
 class ReviewFeedbackRetryWorker:
@@ -392,6 +469,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/v1/review-events":
             self._handle_review_events(parse_qs(parsed.query))
             return
+        if parsed.path == "/api/v1/approvals":
+            self._handle_get_approvals(parse_qs(parsed.query))
+            return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
     def do_PUT(self) -> None:
@@ -417,6 +497,9 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/v1/review-events/notify":
             self._handle_notify_review_events()
+            return
+        if parsed.path == "/api/v1/approval/decision":
+            self._handle_approval_decision()
             return
         self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -532,6 +615,76 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             return
         self._send_bytes(content, "text/html; charset=utf-8")
+
+    def _handle_get_approvals(self, query: dict[str, list[str]]) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "approval request is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            _report_path, task_path, _report = authorized_review_report(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                self._single_query_value(query, "report_token"),
+            )
+        except (OSError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        self._send_json(
+            {
+                "ok": True,
+                "approvals": self.server.approvals.list_pending(task_path),
+            },
+        )
+
+    def _handle_approval_decision(self) -> None:
+        if not self._review_feedback_request_is_authorized():
+            self._send_json(
+                {"error": "approval decision is not authorized"},
+                HTTPStatus.FORBIDDEN,
+            )
+            return
+        try:
+            payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
+            if not isinstance(payload, dict):
+                raise ValueError("approval decision payload must be an object")
+            _report_path, task_path, _report = authorized_review_report(
+                self.server.workspace,
+                payload.get("report"),
+                payload.get("report_token"),
+            )
+            token = payload.get("approval_token")
+            action = payload.get("action")
+            if not isinstance(token, str) or not token:
+                raise ValueError("approval_token must be a non-empty string")
+            if not isinstance(action, str) or not action:
+                raise ValueError("action must be a non-empty string")
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        if not self.server.approvals.contains(task_path, token):
+            self._send_json(
+                {"error": "approval request is no longer pending"},
+                HTTPStatus.CONFLICT,
+            )
+            return
+        sink = self.server.approval_decision_sink
+        if sink is None:
+            self._send_json(
+                {"error": "approval decision delivery is unavailable"},
+                HTTPStatus.SERVICE_UNAVAILABLE,
+            )
+            return
+        accepted, error = sink(token, action)
+        if not accepted:
+            self._send_json(
+                {"error": error or "approval decision was not accepted"},
+                HTTPStatus.CONFLICT,
+            )
+            return
+        self._send_json({"ok": True})
 
     def _handle_review_thread_reply(self) -> None:
         if not self._review_feedback_request_is_authorized():
@@ -1149,6 +1302,7 @@ def start_diff_report_feedback_server(
     workspace: Path,
     port: int | None = None,
     review_feedback_sink: ReviewFeedbackSink | None = None,
+    approval_decision_sink: Callable[[str, str], tuple[bool, str]] | None = None,
 ) -> DiffReportFeedbackServerHandle:
     ports = (port,) if port is not None else DIFF_REPORT_FEEDBACK_PORTS
     last_error: OSError | None = None
@@ -1158,6 +1312,7 @@ def start_diff_report_feedback_server(
                 ("127.0.0.1", candidate),
                 workspace,
                 review_feedback_sink,
+                approval_decision_sink,
             )
         except OSError as error:
             last_error = error

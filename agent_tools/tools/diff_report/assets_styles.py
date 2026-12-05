@@ -348,6 +348,23 @@ def stylesheet() -> str:
     .review-submit-tray[hidden] { display: none; }
     .review-submit-status { color: var(--muted); font-size: 13px; }
     .review-submit-status.is-error { color: var(--danger); }
+    .approval-request-panel { position: fixed; z-index: 1090; top: 20px; right: 20px; display: grid; gap: 10px; width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 40px); overflow: auto; font-family: var(--font-stack); }
+    .approval-card, .approval-dialog-content { padding: 14px; border: 2px solid var(--comment-border); border-radius: 9px; background: var(--panel); color: var(--text); box-shadow: 0 16px 42px var(--shadow); }
+    .approval-card { display: grid; gap: 9px; }
+    .approval-summary { max-height: 160px; margin: 0; padding: 9px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: 600 12px/1.45 ui-monospace, "Cascadia Mono", "Liberation Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .approval-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+    .approval-action, .approval-details-button, .approval-dialog-close { min-height: 32px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); cursor: pointer; font: 750 12px/1.2 var(--font-stack); }
+    .approval-action-primary { border-color: var(--link); background: var(--link); color: #fff; }
+    .approval-action:disabled { cursor: wait; opacity: .58; }
+    .approval-details-button { justify-self: start; color: var(--link); }
+    .approval-dialog { width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--text); }
+    .approval-dialog::backdrop { background: rgb(0 0 0 / .58); backdrop-filter: blur(2px); }
+    .approval-dialog-content { position: relative; display: grid; gap: 13px; max-height: calc(100vh - 60px); overflow: auto; padding: 20px; }
+    .approval-dialog-content h2 { margin: 0; padding-right: 36px; }
+    .approval-dialog-close { position: absolute; z-index: 1; top: 10px; right: 10px; width: 34px; padding: 0; font-size: 22px; }
+    .approval-context { display: grid; grid-template-columns: minmax(120px, auto) minmax(0, 1fr); gap: 7px 12px; margin: 0; }
+    .approval-context dt { color: var(--muted); font-weight: 800; }
+    .approval-context dd { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
     .settings-scale-controls { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; gap: 8px; align-items: center; }
     .settings-scale-value { display: inline-flex; align-items: center; justify-content: center; min-width: 0; height: 34px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); font: 700 14px/1 var(--code-font-stack); }
     .settings-scale-button { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 34px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--link); cursor: pointer; font: 800 18px/1 var(--code-font-stack); }

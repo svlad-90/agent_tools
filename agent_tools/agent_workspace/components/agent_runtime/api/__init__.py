@@ -21,6 +21,8 @@ from ..src.runtime import task_check_prompt_suffix
 from ..src.message_transport import AgentMessageDelivery
 from ..src.message_transport import CodexAppServerTransport
 from ..src.message_transport import CodexThreadCreation
+from ..src.codex_approval import CodexApprovalRequest
+from ..src.codex_approval import CodexApprovalResolution
 
 __all__ = [
     "AgentLaunchCommand",
@@ -28,6 +30,8 @@ __all__ = [
     "AgentMessageDelivery",
     "AgentSwitchDecision",
     "CodexAppServerTransport",
+    "CodexApprovalRequest",
+    "CodexApprovalResolution",
     "CodexThreadCreation",
     "active_task_context_prompt",
     "ai_agent_environment",

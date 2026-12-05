@@ -6,12 +6,19 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
 from typing import BinaryIO
+from typing import Callable
 import subprocess
 import tempfile
 import threading
 import time
+
+from .codex_approval import CodexApprovalBroker
+from .codex_approval import CodexApprovalProxy
+from .codex_approval import CodexApprovalRequest
+from .codex_approval import CodexApprovalResolution
 
 
 @dataclass(frozen=True)
@@ -35,6 +42,7 @@ class _ServerResources:
     process: subprocess.Popen[bytes]
     runtime_dir: tempfile.TemporaryDirectory[str]
     server_log: BinaryIO
+    approval_proxy: CodexApprovalProxy | None = None
     inflight_deliveries: int = 0
     deliveries_idle: threading.Event = field(default_factory=threading.Event)
 
@@ -174,12 +182,26 @@ class CodexAppServerTransport:
         self.startup_timeout = startup_timeout
         self.delivery_timeout = delivery_timeout
         self.last_error = ""
+        self.approval_error = ""
         self._lock = threading.Lock()
         self._resources: _ServerResources | None = None
         self._ready = False
         self._closed = False
         self._generation = 0
         self._start_event: threading.Event | None = None
+        self.approvals = CodexApprovalBroker()
+
+    def add_approval_listener(
+        self,
+        listener: Callable[[str, CodexApprovalRequest], None],
+    ) -> None:
+        self.approvals.add_listener(listener)
+
+    def pending_approvals(self) -> tuple[CodexApprovalRequest, ...]:
+        return self.approvals.list_pending()
+
+    def resolve_approval(self, token: str, action: str) -> CodexApprovalResolution:
+        return self.approvals.resolve(token, action)
 
     @property
     def remote_url(self) -> str | None:
@@ -215,6 +237,7 @@ class CodexAppServerTransport:
                 self._resources = None
                 self._ready = False
                 self.last_error = ""
+                self.approval_error = ""
                 should_start = True
 
         if not should_start:
@@ -245,6 +268,19 @@ class CodexAppServerTransport:
         deadline = time.monotonic() + self.startup_timeout
         while time.monotonic() < deadline:
             if socket_path.is_socket():
+                if stat.S_ISSOCK(socket_path.stat().st_mode):
+                    try:
+                        approval_proxy = CodexApprovalProxy(
+                            Path(resources.runtime_dir.name) / "client.sock",
+                            socket_path,
+                            self.approvals,
+                        )
+                        approval_proxy.start()
+                        resources.approval_proxy = approval_proxy
+                    except OSError as proxy_error:
+                        self.approval_error = (
+                            f"Codex approval proxy failed to start: {proxy_error}"
+                        )
                 with self._lock:
                     ready = (
                         not self._closed
@@ -472,7 +508,10 @@ class CodexAppServerTransport:
 
     @staticmethod
     def _remote_url(runtime_dir: tempfile.TemporaryDirectory[str]) -> str:
-        return f"unix://{Path(runtime_dir.name) / 'server.sock'}"
+        runtime_path = Path(runtime_dir.name)
+        proxy_path = runtime_path / "client.sock"
+        socket_path = proxy_path if proxy_path.exists() else runtime_path / "server.sock"
+        return f"unix://{socket_path}"
 
     @staticmethod
     def _server_diagnostics(runtime_dir: tempfile.TemporaryDirectory[str]) -> str:
@@ -485,6 +524,8 @@ class CodexAppServerTransport:
 
     def _cleanup_resources(self, resources: _ServerResources) -> None:
         resources.deliveries_idle.wait(timeout=self.delivery_timeout + 1.0)
+        if resources.approval_proxy is not None:
+            resources.approval_proxy.close()
         process = resources.process
         if process.poll() is None:
             process.terminate()

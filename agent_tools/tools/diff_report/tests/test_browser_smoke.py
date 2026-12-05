@@ -118,6 +118,98 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result["after"]["tray"], result)
         self.assertEqual("function", result["after"]["diagramEditor"], result)
 
+    def test_report_renders_and_submits_scoped_codex_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/app.py b/app.py",
+                        "--- a/app.py",
+                        "+++ b/app.py",
+                        "@@ -1 +1,2 @@",
+                        " keep()",
+                        "+added()",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            generate_report(output_path=output, title="Approval report", diff_file=diff_path)
+            marker = "<script>\n(function () {\n  const ports = [8765, 8766, 8767, 8768, 8769];"
+            document = output.read_text(encoding="utf-8")
+            approval = {
+                "token": "approval-token",
+                "method": "item/commandExecution/requestApproval",
+                "thread_id": "thread-1",
+                "turn_id": "turn-1",
+                "item_id": "item-1",
+                "params": {
+                    "command": "git status --short",
+                    "cwd": "/workspace",
+                    "reason": "Inspect the working tree",
+                    "availableDecisions": ["accept", "decline", "cancel"],
+                },
+            }
+            setup = f"""<script>
+window.__approvalPosts = [];
+window.fetch = async function (url, options) {{
+  const value = String(url);
+  if (value.endsWith('/api/v1/handshake')) {{
+    return {{ok: true, json: async () => ({{
+      ok: true,
+      capabilities: ['review_feedback', 'review_feedback_events', 'approval_requests'],
+      review_feedback: {{delivery: 'agent'}}
+    }})}};
+  }}
+  if (value.includes('/api/v1/review-threads?')) {{
+    return {{ok: true, json: async () => ({{ok: true, threads: []}})}};
+  }}
+  if (value.includes('/api/v1/approvals?')) {{
+    return {{ok: true, json: async () => ({{ok: true, approvals: [{json.dumps(approval)}]}})}};
+  }}
+  if (value.endsWith('/api/v1/approval/decision')) {{
+    window.__approvalPosts.push(JSON.parse(options.body));
+    return {{ok: true, json: async () => ({{ok: true}})}};
+  }}
+  throw new Error('unexpected fetch: ' + value);
+}};
+</script>
+"""
+            self.assertIn(marker, document)
+            output.write_text(document.replace(marker, setup + marker, 1), encoding="utf-8")
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 80));
+                  const card = document.querySelector(".approval-card");
+                  const labels = Array.from(card.querySelectorAll(".approval-action"))
+                    .map(node => node.textContent);
+                  card.querySelector(".approval-details-button").click();
+                  const dialogOpen = Boolean(document.querySelector(".approval-dialog[open]"));
+                  card.querySelector(".approval-action-primary").click();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  return {
+                    summary: card.querySelector(".approval-summary").textContent,
+                    labels,
+                    dialogOpen,
+                    posts: window.__approvalPosts,
+                    panelRemoved: !document.querySelector(".approval-request-panel"),
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertEqual("git status --short", result["summary"], result)
+        self.assertEqual(["Allow once", "Deny", "Deny and stop turn"], result["labels"], result)
+        self.assertTrue(result["dialogOpen"], result)
+        self.assertTrue(result["panelRemoved"], result)
+        self.assertEqual("approval-token", result["posts"][0]["approval_token"], result)
+        self.assertEqual("accept", result["posts"][0]["action"], result)
+
     def test_generic_report_activates_diagram_runtime_from_general_backend(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)

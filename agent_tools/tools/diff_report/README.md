@@ -217,7 +217,11 @@ only when that server is available and the opened diagram has writable draw.io
 source/SVG artifact paths. Saving from the embedded diagrams.net editor writes
 both the `.drawio` source and `.svg` preview back through that local feedback
 server. Use `--disable-feedback-runtime` for public/static artifacts that should
-not include local feedback-server probing.
+not include local feedback-server probing. When the report belongs to a task
+with an Agent Workspace-managed Codex session, the runtime also shows pending
+command, file-change, and additional-permission requests. Decisions are scoped
+to the report's task and use the exact Codex JSON-RPC request; the terminal and
+report race safely, and only the first answer is accepted.
 
 Reports may also declare a generated draw.io-style graph with `drawio_graph`
 when a draw.io editing workflow is specifically needed. This is a structured
