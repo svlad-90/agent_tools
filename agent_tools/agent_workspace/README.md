@@ -79,7 +79,7 @@ Claude Code choices use configured local aliases plus `sonnet` and `opus`.
 Codex launches use `--model` and `-c model_reasoning_effort="..."`; Claude Code launches use
 `--permission-mode auto`, `--model`, and `--effort`. Empty model and effort
 values leave the agent CLI defaults in control. Initial defaults are Codex
-`gpt-5.5` with `medium` reasoning and Claude Code `sonnet` with `medium`
+`gpt-5.6-sol` with `medium` reasoning and Claude Code `sonnet` with `medium`
 effort, so new Agent Workspace installs do not silently launch Claude's
 highest-cost default model.
 Agent animations are disabled by default and can be enabled separately for
