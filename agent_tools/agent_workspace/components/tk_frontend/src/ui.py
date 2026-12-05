@@ -191,6 +191,9 @@ class AgentWorkspace:
         self.theme = settings.theme
         self.default_agent = settings.default_agent
         self.default_codex_model = settings.default_codex_model
+        self.codex_models = codex_model_choices_info(use_cli=False)
+        self.codex_models_refresh_done = threading.Event()
+        threading.Thread(target=self._refresh_codex_models, daemon=True).start()
         self.default_codex_reasoning = settings.default_codex_reasoning
         self.default_claude_model = settings.default_claude_model
         self.default_claude_effort = settings.default_claude_effort
@@ -986,6 +989,8 @@ class AgentWorkspace:
         if codex_models is not None:
             def refresh_codex_models() -> None:
                 info = codex_model_choices_info(use_cli=True)
+                self.codex_models = info
+                self.codex_models_refresh_done.set()
 
                 def apply_codex_models() -> None:
                     if not window.winfo_exists():
@@ -996,6 +1001,12 @@ class AgentWorkspace:
                 self.root.after(0, apply_codex_models)
 
             threading.Thread(target=refresh_codex_models, daemon=True).start()
+
+    def _refresh_codex_models(self) -> None:
+        try:
+            self.codex_models = codex_model_choices_info(use_cli=True)
+        finally:
+            self.codex_models_refresh_done.set()
 
     def _close_settings(
         self,
@@ -1260,6 +1271,17 @@ class AgentWorkspace:
 
     def _switch_task_agent(self, task: TaskSummary, agent: str, *, start_if_changed: bool) -> None:
         agent = normalize_agent(agent)
+        refresh_done = getattr(self, "codex_models_refresh_done", None)
+        if agent == "codex" and refresh_done is not None and not refresh_done.is_set():
+            self.root.after(
+                50,
+                lambda: self._switch_task_agent(
+                    task,
+                    agent,
+                    start_if_changed=start_if_changed,
+                ),
+            )
+            return
         current = self._running_agent_session(task)
         decision = ai_agent_switch_decision(
             agent,
@@ -1298,6 +1320,7 @@ class AgentWorkspace:
             claude_effort=self.default_claude_effort,
             codex_executable=_codex_executable(),
             claude_executable=_claude_executable(),
+            codex_models=getattr(self, "codex_models", None),
             inject_task_context=self.inject_task_context_prompt,
             system_prompt=self.system_prompt,
             model_system_prompts=self.model_system_prompts,

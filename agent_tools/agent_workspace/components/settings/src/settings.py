@@ -33,7 +33,7 @@ AGENT_WORKSPACE_THEMES = ("light", "dark")
 AGENT_WORKSPACE_LANGUAGES = ("ru", "uk", "en")
 AGENT_WORKSPACE_AGENTS = ("codex", "claude")
 AGENT_WORKSPACE_DEFAULT_AGENT = "codex"
-AGENT_WORKSPACE_DEFAULT_CODEX_MODEL = "gpt-5.5"
+AGENT_WORKSPACE_DEFAULT_CODEX_MODEL = "gpt-5.6-sol"
 AGENT_WORKSPACE_DEFAULT_CODEX_REASONING = "medium"
 AGENT_WORKSPACE_DEFAULT_CLAUDE_MODEL = "sonnet"
 AGENT_WORKSPACE_DEFAULT_CLAUDE_EFFORT = "medium"
@@ -53,7 +53,6 @@ AGENT_WORKSPACE_CODEX_MODEL_FALLBACKS = (
     "gpt-5.6-sol-wm",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
-    "gpt-5.5",
     "gpt-5.4",
     "gpt-5.4-mini",
     "gpt-5.3-codex-spark",
@@ -133,6 +132,7 @@ class AgentModelSettings:
 class AgentModelChoices:
     choices: tuple[str, ...]
     source: str
+    authoritative: bool = False
 
 
 @dataclass(frozen=True)
@@ -453,7 +453,11 @@ def codex_model_choices_info(
     if use_cli:
         choices = _codex_model_choices_from_cli(timeout=timeout)
         if choices is not None:
-            return AgentModelChoices(choices, "Codex CLI: codex debug models")
+            return AgentModelChoices(
+                choices,
+                "Codex CLI: codex debug models",
+                authoritative=True,
+            )
     path = cache_path or (Path.home() / ".codex" / "models_cache.json")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -467,6 +471,14 @@ def codex_model_choices_info(
 
 def codex_model_choices(cache_path: Path | None = None) -> tuple[str, ...]:
     return codex_model_choices_info(cache_path, use_cli=cache_path is None).choices
+
+
+def codex_model_or_default(model: str, *, choices: tuple[str, ...] | None = None) -> str:
+    model = model.strip()
+    available = choices if choices is not None else codex_model_choices()
+    if model and model in available:
+        return model
+    return available[0] if available else AGENT_WORKSPACE_DEFAULT_CODEX_MODEL
 
 
 def claude_model_choices_info() -> AgentModelChoices:

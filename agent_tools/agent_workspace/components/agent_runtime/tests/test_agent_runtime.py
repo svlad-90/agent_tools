@@ -4,6 +4,7 @@ import json
 import sys
 
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
+from agent_tools.agent_workspace.components.settings.api import AgentModelChoices
 
 
 def _joined_pairs(command: list[str]) -> list[str]:
@@ -329,16 +330,21 @@ def test_new_ai_launch_includes_matching_model_system_prompt(tmp_path: Path) -> 
         claude_effort="low",
         codex_executable="codex-bin",
         claude_executable="claude-bin",
+        codex_models=AgentModelChoices(
+            ("gpt-5.6-sol",),
+            "test",
+            authoritative=True,
+        ),
         system_prompt="Use the shared workspace prompt.",
         model_system_prompts={
-            "gpt-5.5": "Use GPT 5.5 specific steering.",
+            "gpt-5.6-sol": "Use GPT 5.6 Sol specific steering.",
             "sonnet": "Use Sonnet steering.",
         },
     )
 
     assert "Workspace system prompt:" in launch.command[-1]
     assert "Use the shared workspace prompt." in launch.command[-1]
-    assert "Use GPT 5.5 specific steering." in launch.command[-1]
+    assert "Use GPT 5.6 Sol specific steering." in launch.command[-1]
     assert "Use Sonnet steering." not in launch.command[-1]
 
 
@@ -543,6 +549,82 @@ def test_prepare_ai_agent_launch_command_restores_saved_model_settings(
     assert "--model" not in launch.command
     assert 'model_reasoning_effort="high"' not in launch.command
     assert launch.command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+
+
+def test_prepare_ai_agent_launch_command_falls_back_when_saved_codex_model_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    session_file = home / ".codex" / "sessions" / f"{session_id}.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("{}", encoding="utf-8")
+    save_task_agent_session(summary, "codex", session_id=session_id, model="gpt-5.5")
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model="gpt-5.5",
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(
+            ("gpt-5.6-sol",),
+            "test",
+            authoritative=True,
+        ),
+    )
+
+    assert not launch.session_state.resume
+    assert launch.session_state.session_id is None
+    assert launch.model_settings.model == "gpt-5.6-sol"
+    assert launch.command[-2] == "--no-alt-screen"
+    assert "--model" in launch.command
+    assert launch.command[launch.command.index("--model") + 1] == "gpt-5.6-sol"
+    saved_session = load_task_agent_session(summary, "codex")
+    assert saved_session.resume
+    assert saved_session.session_id is None
+    assert saved_session.model == "gpt-5.6-sol"
+
+
+def test_prepare_ai_agent_launch_command_keeps_saved_codex_model_without_authoritative_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    session_file = home / ".codex" / "sessions" / f"{session_id}.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("{}", encoding="utf-8")
+    save_task_agent_session(summary, "codex", session_id=session_id, model="gpt-5.5")
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model="gpt-5.5",
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(("gpt-5.6-sol",), "fallback"),
+    )
+
+    assert launch.session_state.resume
+    assert launch.session_state.session_id == session_id
+    assert launch.model_settings.model == "gpt-5.5"
+    assert "--model" not in launch.command
 
 
 def test_codex_console_command_can_resume_session(tmp_path: Path) -> None:

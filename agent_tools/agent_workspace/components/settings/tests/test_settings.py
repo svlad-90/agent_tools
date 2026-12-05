@@ -248,7 +248,7 @@ def test_agent_workspace_runtime_settings_normalizes_ui_defaults() -> None:
     assert settings.theme == "dark"
     assert settings.language == "en"
     assert settings.default_agent == "claude"
-    assert settings.default_codex_model == "gpt-5.5"
+    assert settings.default_codex_model == "gpt-5.6-sol"
     assert settings.default_codex_reasoning == "medium"
     assert settings.default_claude_model == "sonnet"
     assert settings.default_claude_effort == "medium"
@@ -540,6 +540,7 @@ def test_codex_model_choices_info_uses_real_cli_catalog(monkeypatch: pytest.Monk
 
     assert info.choices == ("gpt-5.6-sol", "gpt-5.5")
     assert info.source == "Codex CLI: codex debug models"
+    assert info.authoritative
 
 
 def test_codex_model_choices_info_can_skip_live_cli_for_fast_settings_open(
@@ -554,6 +555,7 @@ def test_codex_model_choices_info_can_skip_live_cli_for_fast_settings_open(
 
     assert info.choices == ("cached-model",)
     assert info.source == f"Codex cache: {cache}"
+    assert not info.authoritative
 
 
 def test_claude_model_choices_info_includes_configured_models(

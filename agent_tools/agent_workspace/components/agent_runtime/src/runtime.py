@@ -18,13 +18,17 @@ from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEARTBEAT_SECON
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEARTBEAT_TOKENS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_OUTPUT_TOKENS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_TAIL_TOKENS
+from ...settings.api import AgentModelChoices
 from ...settings.api import AgentModelSettings
 from ...settings.api import TASK_CONTEXT_PROMPT_INJECTION_DEFAULT
 from ...settings.api import ai_agent_model_settings
+from ...settings.api import codex_model_choices_info
+from ...settings.api import codex_model_or_default
 from ...settings.api import normalize_agent
 from ...settings.api import system_prompt_for_model
 from ...task_sessions.api import AgentSessionState
 from ...task_sessions.api import prepare_task_agent_session
+from ...task_sessions.api import clear_task_agent_session
 from ...task_sessions.api import task_agent_has_saved_resumable_state
 from ...harness_adapter.api import claude_harness_settings
 from ...harness_adapter.api import codex_workspace_mcp_config_options
@@ -261,6 +265,7 @@ def prepare_ai_agent_launch_command(
     model_system_prompts: dict[str, str] | None = None,
     codex_animations_enabled: bool = False,
     claude_animations_enabled: bool = False,
+    codex_models: AgentModelChoices | None = None,
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
 ) -> AgentLaunchCommand:
@@ -279,10 +284,38 @@ def prepare_ai_agent_launch_command(
         model=model_settings.model,
         reasoning_effort=model_settings.reasoning_effort,
     )
+    if agent == "codex":
+        model_choices = codex_models or codex_model_choices_info(use_cli=False)
+        requested_model = session_state.model or model_settings.model
+        resolved_model = codex_model_or_default(
+            requested_model,
+            choices=model_choices.choices,
+        )
+        if model_choices.authoritative and resolved_model != requested_model:
+            clear_task_agent_session(task, agent)
+            session_state = prepare_task_agent_session(
+                task,
+                workspace,
+                agent,
+                model=resolved_model,
+                reasoning_effort=(
+                    session_state.reasoning_effort
+                    if session_state.reasoning_effort
+                    else model_settings.reasoning_effort
+                ),
+            )
     if session_state.resume:
         model_settings = AgentModelSettings(
             model=session_state.model or model_settings.model,
             reasoning_effort=session_state.reasoning_effort or model_settings.reasoning_effort,
+        )
+    elif agent == "codex" and model_choices.authoritative:
+        model_settings = AgentModelSettings(
+            model=codex_model_or_default(
+                model_settings.model,
+                choices=model_choices.choices,
+            ),
+            reasoning_effort=model_settings.reasoning_effort,
         )
     _ = include_task_check
     prompt = ai_agent_task_context_prompt(
