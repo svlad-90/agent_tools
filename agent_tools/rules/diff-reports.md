@@ -43,9 +43,11 @@ directories.
    `report/drawio/` tree. Generated reports include draw.io editing support by
    default and show Edit controls dynamically only when the local feedback
    server is running and the opened diagram has writable draw.io artifact
-   paths. Use CLI `--disable-drawio-editing` or MCP
-   `enable_drawio_editing=false` only for public/static artifacts that should
-   not probe the local feedback server.
+   paths. Use CLI `--disable-feedback-runtime` or MCP
+   `disable_feedback_runtime=true` only for public/static artifacts that should
+   not probe the local feedback server. For Agent Workspace-managed Codex
+   sessions, this runtime also exposes pending approvals only in reports for
+   the owning task; never emulate an approval by sending a text reply.
 8. Non-trivial reports should use `summary_blocks` for evidence-led summaries
    and a top-level `story` array when the reader needs a guided route through
    the diff.

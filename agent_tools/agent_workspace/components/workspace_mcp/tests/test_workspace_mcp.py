@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from typing import Any
@@ -74,6 +75,7 @@ def test_workspace_mcp_lists_agent_search_tools(tmp_path: Path) -> None:
         "diff_report_init_comments",
         "diff_report_render",
         "diff_report_render_json",
+        "diff_report_review_reply",
         "java_code_map_batch",
         "java_code_map_call_graph",
         "java_code_map_calls",
@@ -147,7 +149,8 @@ def test_workspace_mcp_lists_agent_search_tools(tmp_path: Path) -> None:
         "yocto_diag_command",
     ]
     render_tool = next(tool for tool in tools if tool["name"] == "diff_report_render")
-    assert "enable_drawio_editing" in render_tool["inputSchema"]["properties"]
+    assert "disable_feedback_runtime" in render_tool["inputSchema"]["properties"]
+    assert "enable_drawio_editing" not in render_tool["inputSchema"]["properties"]
     assert tools[0]["inputSchema"]["type"] == "object"
 
 
@@ -170,6 +173,19 @@ def test_workspace_mcp_tool_descriptors_are_self_descriptive(tmp_path: Path) -> 
 
     assert weak_descriptions == []
     assert undocumented_properties == []
+
+
+def test_diff_report_mcp_feedback_runtime_schema_defaults_on() -> None:
+    from agent_tools.agent_workspace.components.workspace_mcp.src.diff_report_tools import (
+        diff_report_tools,
+    )
+
+    render_tool = next(tool for tool in diff_report_tools() if tool.name == "diff_report_render")
+    properties = render_tool.input_schema["properties"]
+
+    assert properties["disable_feedback_runtime"]["default"] is False
+    assert "enable_feedback_runtime" not in properties
+    assert "enable_drawio_editing" not in properties
 
 
 def test_workspace_mcp_filters_tools_by_enabled_groups(tmp_path: Path) -> None:
@@ -584,6 +600,7 @@ with tempfile.TemporaryDirectory() as workspace_text:
         "diff_report_init_comments",
         "diff_report_render",
         "diff_report_render_json",
+        "diff_report_review_reply",
         "java_code_map_batch",
         "java_code_map_call_graph",
         "java_code_map_calls",
@@ -1662,6 +1679,102 @@ def test_workspace_mcp_diff_report_blocks_paths_outside_workspace(tmp_path: Path
 
     assert response["result"]["isError"] is True
     assert "outside workspace" in response["result"]["content"][0]["text"]
+
+
+def test_workspace_mcp_diff_report_records_agent_review_reply(tmp_path: Path) -> None:
+    from agent_tools.agent_workspace.components.diff_report_feedback.src.review_feedback import (
+        accept_review_feedback_submission,
+    )
+    from agent_tools.agent_workspace.components.diff_report_feedback.src.review_feedback import (
+        review_feedback_submission,
+    )
+    from agent_tools.agent_workspace.components.diff_report_feedback.src.review_feedback import (
+        review_feedback_thread_ids,
+    )
+    from agent_tools.agent_workspace.components.diff_report_feedback.api import (
+        start_diff_report_feedback_server,
+    )
+
+    task = tmp_path / "tasks" / "sample"
+    report = task / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(
+        '<meta name="agent-workspace-review-feedback-token" content="secret">',
+        encoding="utf-8",
+    )
+    submission = review_feedback_submission(
+        tmp_path,
+        {
+            "id": "10000000-0000-4000-8000-000000000001",
+            "report": report.as_uri(),
+            "report_token": "secret",
+            "items": [
+                {
+                    "file": "app.py",
+                    "line": 2,
+                    "side": "new",
+                    "text": "Handle the empty value.",
+                    "code": "parse(value)",
+                    "anchor_format": "source-v1",
+                }
+            ],
+        },
+    )
+    accept_review_feedback_submission(submission)
+    thread_id = review_feedback_thread_ids(submission)[0]
+    server = build_workspace_mcp_server(tmp_path)
+    arguments = {
+        "task": "tasks/sample",
+        "thread_id": thread_id,
+        "body": "Added an explicit empty-value guard and regression coverage.",
+        "reply_id": "20000000-0000-4000-8000-000000000001",
+    }
+
+    feedback_handle = start_diff_report_feedback_server(tmp_path)
+    try:
+        response = _mcp_call(server, "diff_report_review_reply", arguments)
+        repeated = _mcp_call(server, "diff_report_review_reply", arguments)
+        conflict = _mcp_call(
+            server,
+            "diff_report_review_reply",
+            {**arguments, "body": "Different answer with a reused reply ID."},
+        )
+        next_turn = _mcp_call(
+            server,
+            "diff_report_review_reply",
+            {**arguments, "reply_id": "20000000-0000-4000-8000-000000000002"},
+        )
+    finally:
+        feedback_handle.stop()
+
+    assert response["result"]["isError"] is False
+    assert response["result"]["structuredContent"]["notified"] is True
+    assert repeated["result"]["structuredContent"] == response["result"]["structuredContent"]
+    assert conflict["result"]["isError"] is True
+    assert "already used for different content" in conflict["result"]["content"][0]["text"]
+    assert next_turn["result"]["isError"] is False
+    database = report.parent / "review-feedback.sqlite3"
+    with sqlite3.connect(database) as connection:
+        messages = connection.execute(
+            "SELECT author, body FROM review_messages WHERE thread_id = ? ORDER BY created_at",
+            (thread_id,),
+        ).fetchall()
+        connection.execute(
+            "UPDATE review_threads SET deleted_at = '2026-11-30T11:00:00+00:00' WHERE id = ?",
+            (thread_id,),
+        )
+    assert messages == [
+        ("user", "Handle the empty value."),
+        ("assistant", "Added an explicit empty-value guard and regression coverage."),
+        ("assistant", "Added an explicit empty-value guard and regression coverage."),
+    ]
+    rejected = _mcp_call(
+        server,
+        "diff_report_review_reply",
+        {**arguments, "body": "This reply must not be attached after deletion."},
+    )
+    assert rejected["result"]["isError"] is True
+    assert "review thread was not found" in rejected["result"]["content"][0]["text"]
 
 
 def test_workspace_mcp_yocto_diag_builds_command_and_analyzes_graphs(tmp_path: Path) -> None:

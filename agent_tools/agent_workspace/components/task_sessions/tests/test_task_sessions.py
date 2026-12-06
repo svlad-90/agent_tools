@@ -1,8 +1,93 @@
 from __future__ import annotations
 
+import json
 import time
 
+import pytest
+
+from agent_tools.agent_workspace.components.task_catalog.api import discover_tasks
+from agent_tools.agent_workspace.components.task_sessions.api import AGENT_WORKSPACE_TASK_STATE_FILE
+from agent_tools.agent_workspace.components.task_sessions.api import task_path_for_agent_session
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
+
+
+def test_save_task_state_atomically_replaces_existing_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    task_path.mkdir(parents=True)
+    summary = discover_tasks_with_context(task_path, tmp_path)
+    state_path = task_path / AGENT_WORKSPACE_TASK_STATE_FILE
+    state_path.write_text('{"agent": "claude"}\n', encoding="utf-8")
+    replaced_while_valid: list[dict[str, object]] = []
+    real_replace = os.replace
+
+    def replace(source: Path, destination: Path) -> None:
+        replaced_while_valid.append(json.loads(destination.read_text(encoding="utf-8")))
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    save_task_state(summary, {"agent": "codex"})
+
+    assert replaced_while_valid == [{"agent": "claude"}]
+    assert json.loads(state_path.read_text(encoding="utf-8")) == {"agent": "codex"}
+    assert list(task_path.glob(".*.tmp")) == []
+
+
+def test_task_path_for_agent_session_resolves_saved_agent_session(tmp_path: Path) -> None:
+    first = tmp_path / "tasks" / "first"
+    second = tmp_path / "tasks" / "second"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    discover_tasks_with_context(first, tmp_path)
+    discover_tasks_with_context(second, tmp_path)
+    summaries = {task.path: task for task in discover_tasks(tmp_path)}
+    first_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    second_id = "019feba2-e25e-76e1-9468-aa3997582690"
+    save_task_agent_session(summaries[first], "codex", session_id=first_id)
+    save_task_agent_session(summaries[second], "codex", session_id=second_id)
+
+    assert task_path_for_agent_session(tmp_path, second_id) == second
+
+
+def test_task_path_for_agent_session_resolves_saved_run_session(tmp_path: Path) -> None:
+    task = tmp_path / "tasks" / "sample"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    assert save_task_agent_run_session_id(summary, "run-1", session_id)
+
+    assert task_path_for_agent_session(tmp_path, session_id) == task
+
+
+def test_task_path_for_agent_session_rejects_ambiguous_match(tmp_path: Path) -> None:
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    for name in ("first", "second"):
+        task = tmp_path / "tasks" / name
+        task.mkdir(parents=True)
+        discover_tasks_with_context(task, tmp_path)
+        summary = next(summary for summary in discover_tasks(tmp_path) if summary.path == task)
+        save_task_agent_session(summary, "codex", session_id=session_id)
+
+    assert task_path_for_agent_session(tmp_path, session_id) is None
+
+
+def test_task_path_for_agent_session_ignores_malformed_state(tmp_path: Path) -> None:
+    malformed = tmp_path / "tasks" / "malformed"
+    malformed.mkdir(parents=True)
+    (malformed / AGENT_WORKSPACE_TASK_STATE_FILE).write_text("{", encoding="utf-8")
+
+    assert task_path_for_agent_session(tmp_path, "019feba2-e25e-76e1-9468-aa399758268f") is None
+
+
+def test_task_path_for_agent_session_ignores_non_utf8_state(tmp_path: Path) -> None:
+    malformed = tmp_path / "tasks" / "malformed"
+    malformed.mkdir(parents=True)
+    (malformed / AGENT_WORKSPACE_TASK_STATE_FILE).write_bytes(b"\xff")
+
+    assert task_path_for_agent_session(tmp_path, "019feba2-e25e-76e1-9468-aa399758268f") is None
 
 
 def test_reconcile_task_agent_run_session_persists_real_session_mapping(tmp_path: Path) -> None:
@@ -63,9 +148,10 @@ def test_reconcile_task_agent_run_session_scans_once_and_ignores_older_sessions(
     assert calls == [123.0]
 
 
-def test_reconcile_task_agent_run_session_replaces_locked_cached_session(
+@pytest.mark.parametrize("use_saved_session", [True, False])
+def test_reconcile_task_agent_run_session_keeps_resumed_session(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    use_saved_session: bool,
 ) -> None:
     workspace = tmp_path
     task = workspace / "tasks" / "sample-task"
@@ -83,11 +169,9 @@ def test_reconcile_task_agent_run_session_replaces_locked_cached_session(
     new_file.write_text(json.dumps({"message": {"content": prompt}}), encoding="utf-8")
     os.utime(old_file, (250.0, 250.0))
     os.utime(new_file, (200.0, 200.0))
-    monkeypatch.setattr(
-        "agent_tools.agent_workspace.components.task_sessions.src.sessions._codex_session_resume_is_locked",
-        lambda _session_id, *, home=None: True,
-    )
-
+    lock_path = workspace / ".codex" / "thread-writer-locks" / f"{old_id}.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.touch()
     assert reconcile_task_agent_run_session(
         summary,
         workspace,
@@ -95,8 +179,9 @@ def test_reconcile_task_agent_run_session_replaces_locked_cached_session(
         "run-1",
         home=workspace,
         started_after=150.0,
-    ) == new_id
-    assert load_task_agent_run_session_id(summary, "run-1") == new_id
+        use_saved_session=use_saved_session,
+    ) == (old_id if use_saved_session else new_id)
+    assert load_task_agent_run_session_id(summary, "run-1") == (old_id if use_saved_session else new_id)
 
 
 def test_find_latest_codex_session_id_filters_sessions_before_current_launch(tmp_path: Path) -> None:
@@ -665,7 +750,7 @@ def test_task_agent_selection_with_resumable_fallback_prefers_saved_session_agen
     assert task_agent_selection_with_resumable_fallback(summary, workspace, "claude", home=home) == "codex"
 
 
-def test_codex_resume_removes_stale_thread_writer_lock(
+def test_codex_resume_keeps_saved_session_when_lock_is_stale(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -683,14 +768,13 @@ def test_codex_resume_removes_stale_thread_writer_lock(
     lock_path.write_text("", encoding="utf-8")
     stale_time = time.time() - 60
     os.utime(lock_path, (stale_time, stale_time))
-    monkeypatch.setattr("agent_tools.agent_workspace.components.task_sessions.src.sessions._path_is_open_by_process", lambda _path: False)
     save_task_agent_session(summary, "codex", session_id=session_id)
 
     assert find_task_agent_session_id(summary, workspace, "codex", home=home) == session_id
-    assert not lock_path.exists()
+    assert lock_path.exists()
 
 
-def test_codex_resume_skips_live_thread_writer_lock(
+def test_codex_resume_keeps_saved_session_when_writer_is_live(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -706,10 +790,9 @@ def test_codex_resume_skips_live_thread_writer_lock(
     lock_path = home / ".codex" / "thread-writer-locks" / f"{session_id}.lock"
     lock_path.parent.mkdir(parents=True)
     lock_path.write_text("", encoding="utf-8")
-    monkeypatch.setattr("agent_tools.agent_workspace.components.task_sessions.src.sessions._path_is_open_by_process", lambda _path: True)
     save_task_agent_session(summary, "codex", session_id=session_id)
 
-    assert find_task_agent_session_id(summary, workspace, "codex", home=home) is None
+    assert find_task_agent_session_id(summary, workspace, "codex", home=home) == session_id
     assert lock_path.exists()
 
 

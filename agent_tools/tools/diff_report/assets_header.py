@@ -54,13 +54,32 @@ def _report_logo_svg() -> str:
 </svg>"""
 
 
-def html_header(title: str) -> str:
+def html_header(
+    title: str,
+    review_feedback_token: str | None = None,
+    review_feedback_version: str | None = None,
+) -> str:
+    review_feedback_meta = ""
+    feedback_indicator = ""
+    if review_feedback_token is not None:
+        review_feedback_meta = (
+            '  <meta name="agent-workspace-review-feedback-token" '
+            f'content="{_esc(review_feedback_token)}">\n'
+            '  <meta name="agent-workspace-review-feedback-version" '
+            f'content="{_esc(review_feedback_version or "")}">\n'
+        )
+        feedback_indicator = (
+            '<span class="feedback-connection-indicator is-probing" '
+            'data-feedback-connection-state="probing" role="status" aria-live="polite" '
+            'aria-label="Checking feedback backend" title="Checking feedback backend">'
+            '<span class="feedback-connection-label">Checking feedback backend</span></span>'
+        )
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{_esc(title)}</title>
+{review_feedback_meta}  <title>{_esc(title)}</title>
   <script>
     (function () {{
       try {{
@@ -87,7 +106,7 @@ def html_header(title: str) -> str:
 {stylesheet()}  </style>
 </head>
 <body>
-<div class="report-brand" aria-hidden="true"><div class="report-brand-inner"><span class="report-brand-mark">{_report_logo_svg()}</span><span class="report-brand-text"><span class="report-brand-title">Report</span></span></div></div>
+<div class="report-brand"><div class="report-brand-inner"><span class="report-brand-mark">{_report_logo_svg()}</span><span class="report-brand-text"><span class="report-brand-title-row"><span class="report-brand-title">Report</span>{feedback_indicator}</span></span></div></div>
 <div class="settings-modal" data-settings-modal hidden>
   <div class="settings-backdrop" data-settings-close></div>
   <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">

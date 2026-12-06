@@ -13,9 +13,31 @@ def feedback_script() -> str:
   let activeDiagram = null;
   let editorState = null;
   let feedbackProbeInFlight = false;
+  let feedbackRuntimeActivated = false;
 
   const editButton = document.getElementById("diagram-edit");
   const editStatus = document.getElementById("diagram-edit-status");
+
+  function setFeedbackConnectionState(state, label) {
+    const indicator = document.querySelector("[data-feedback-connection-state]");
+    if (!indicator) {
+      return;
+    }
+    if (
+      indicator.dataset.feedbackConnectionState === state
+      && indicator.getAttribute("aria-label") === label
+    ) {
+      return;
+    }
+    indicator.dataset.feedbackConnectionState = state;
+    indicator.className = `feedback-connection-indicator is-${state}`;
+    indicator.setAttribute("aria-label", label);
+    indicator.title = label;
+    const accessibleLabel = indicator.querySelector(".feedback-connection-label");
+    if (accessibleLabel) {
+      accessibleLabel.textContent = label;
+    }
+  }
 
   function withTimeout(promise, timeoutMs) {
     const timeout = new Promise((_, reject) => {
@@ -35,6 +57,21 @@ def feedback_script() -> str:
       throw new Error("invalid handshake");
     }
     return { port, data };
+  }
+
+  function reviewFeedbackServerMatchesReport(data) {
+    if (!data.capabilities.includes("review_feedback")) {
+      return false;
+    }
+    if (window.location.protocol !== "file:" || typeof data.workspace !== "string") {
+      return true;
+    }
+    let reportPath = decodeURIComponent(window.location.pathname).replace(/\\/g, "/");
+    let workspacePath = data.workspace.replace(/\\/g, "/").replace(/\/$/, "");
+    if (/^\/[A-Za-z]:\//.test(reportPath) && /^[A-Za-z]:\//.test(workspacePath)) {
+      reportPath = reportPath.slice(1);
+    }
+    return reportPath.startsWith(`${workspacePath}/tasks/`);
   }
 
   function artifactUrl(artifact) {
@@ -1707,19 +1744,51 @@ def feedback_script() -> str:
       const probePorts = feedbackServer
         ? [feedbackServer.port].concat(ports.filter(function (port) { return port !== feedbackServer.port; }))
         : ports;
+      const reviewReport = document.querySelector(
+        "meta[name='agent-workspace-review-feedback-token']"
+      );
+      let generalResult = null;
+      let reviewResult = null;
       for (const port of probePorts) {
         try {
           const result = await handshake(port);
-          feedbackServer = result;
-          showFeedbackStatus(result);
-          updateEditButton();
-          return;
+          generalResult = generalResult || result;
+          if (reviewReport && reviewFeedbackServerMatchesReport(result.data)) {
+            reviewResult = result;
+          }
+          if (generalResult && (!reviewReport || reviewResult)) {
+            break;
+          }
         } catch (_error) {
           continue;
         }
       }
-      feedbackServer = null;
-      hideFeedbackStatus();
+      feedbackServer = generalResult;
+      window.agentWorkspaceDiffFeedbackServer = reviewResult;
+      if (generalResult) {
+        activateFeedbackRuntime();
+      }
+      document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+        detail: reviewResult,
+      }));
+      if (generalResult) {
+        showFeedbackStatus(generalResult);
+      } else {
+        hideFeedbackStatus();
+      }
+      if (reviewReport && generalResult && !reviewResult) {
+        setFeedbackConnectionState(
+          "mismatch",
+          "Feedback backend is available but does not serve this report"
+        );
+      } else if (reviewResult || (!reviewReport && generalResult)) {
+        setFeedbackConnectionState(
+          "connected",
+          "Feedback backend connected"
+        );
+      } else {
+        setFeedbackConnectionState("offline", "Feedback backend unavailable");
+      }
       updateEditButton();
     } finally {
       feedbackProbeInFlight = false;
@@ -1737,36 +1806,52 @@ def feedback_script() -> str:
     });
   }
 
-  document.addEventListener("codex-review-diagram-opened", function (event) {
-    activeDiagram = event.detail || null;
-    updateEditButton();
-  });
-  document.addEventListener("codex-review-diagram-closed", function () {
-    activeDiagram = null;
-    updateEditButton();
-  });
-  window.codexOpenDiagramEditor = function (event) {
-    if (event) {
-      event.preventDefault();
-      event.stopPropagation();
+  function activateFeedbackRuntime() {
+    if (feedbackRuntimeActivated) {
+      return;
     }
-    openDiagramEditor();
-  };
-  window.codexOpenDrawioEditor = function (event) {
-    if (event) {
-      event.preventDefault();
-      event.stopPropagation();
-    }
-    openDrawioEditor();
-  };
-  document.addEventListener("click", function (event) {
-    if (event.target.closest("[data-diagram-edit]")) {
-      event.preventDefault();
-      event.stopPropagation();
+    feedbackRuntimeActivated = true;
+    document.addEventListener("codex-review-diagram-opened", function (event) {
+      activeDiagram = event.detail || null;
+      updateEditButton();
+    });
+    document.addEventListener("codex-review-diagram-closed", function () {
+      activeDiagram = null;
+      updateEditButton();
+    });
+    window.codexOpenDiagramEditor = function (event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
       openDiagramEditor();
+    };
+    window.codexOpenDrawioEditor = function (event) {
+      if (event) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+      openDrawioEditor();
+    };
+    document.addEventListener("click", function (event) {
+      if (event.target.closest("[data-diagram-edit]")) {
+        event.preventDefault();
+        event.stopPropagation();
+        openDiagramEditor();
+      }
+    }, true);
+    window.addEventListener("message", handleDrawioMessage);
+  }
+
+  document.addEventListener("agent-workspace-feedback-server", function (event) {
+    if (event.detail && event.detail.port) {
+      activateFeedbackRuntime();
+      setFeedbackConnectionState(
+        "connected",
+        "Feedback backend connected"
+      );
     }
-  }, true);
-  window.addEventListener("message", handleDrawioMessage);
+  });
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", startFeedbackDiscovery, { once: true });

@@ -13,14 +13,17 @@ from agent_tools.tools.task_context import render_slots as render_task_context_s
 
 from ...settings.api import AGENT_WORKSPACE_AGENTS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_CLAUDE_PERMISSION_MODE
+from ...settings.api import AGENT_WORKSPACE_DEFAULT_CODEX_MODEL
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEAD_TOKENS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEARTBEAT_SECONDS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEARTBEAT_TOKENS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_OUTPUT_TOKENS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_TAIL_TOKENS
+from ...settings.api import AgentModelChoices
 from ...settings.api import AgentModelSettings
 from ...settings.api import TASK_CONTEXT_PROMPT_INJECTION_DEFAULT
 from ...settings.api import ai_agent_model_settings
+from ...settings.api import codex_model_choices_info
 from ...settings.api import normalize_agent
 from ...settings.api import system_prompt_for_model
 from ...task_sessions.api import AgentSessionState
@@ -76,6 +79,35 @@ def append_ai_agent_permission_options(command: list[str], agent: str) -> None:
         command.extend(["--permission-mode", AGENT_WORKSPACE_DEFAULT_CLAUDE_PERMISSION_MODE])
 
 
+def codex_harness_hook_definition_config_options() -> tuple[str, ...]:
+    command = "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex"
+    return tuple(
+        f'hooks.{event.value}=[{{hooks=[{{type="command",command="{command}"}}]}}]'
+        for event in CodexHarnessEvent
+        if event is not CodexHarnessEvent.ALL
+    )
+
+
+def codex_harness_hook_server_config_options() -> tuple[str, ...]:
+    return (
+        "features.hooks=true",
+        *codex_harness_hook_definition_config_options(),
+    )
+
+
+def codex_harness_hook_config_options(
+    *,
+    remote: bool = False,
+) -> tuple[str, ...]:
+    if remote:
+        return ("bypass_hook_trust=true",)
+    return (
+        "features.hooks=true",
+        "bypass_hook_trust=true",
+        *codex_harness_hook_definition_config_options(),
+    )
+
+
 def append_ai_agent_hook_options(
     command: list[str],
     agent: str,
@@ -85,6 +117,7 @@ def append_ai_agent_hook_options(
     workspace_mcp_enabled: bool = True,
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
+    codex_remote: bool = False,
 ) -> None:
     agent = normalize_agent(agent)
     if agent == "claude":
@@ -100,16 +133,10 @@ def append_ai_agent_hook_options(
         command.extend(["--settings", json.dumps(settings, ensure_ascii=False)])
         return
     command.append("--dangerously-bypass-hook-trust")
-    hook_command = "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex"
-    for event in CodexHarnessEvent:
-        if event is CodexHarnessEvent.ALL:
-            continue
-        command.extend(
-            [
-                "-c",
-                f'hooks.{event.value}=[{{hooks=[{{type="command",command="{hook_command}"}}]}}]',
-            ]
-        )
+    for option in codex_harness_hook_config_options(
+        remote=codex_remote,
+    ):
+        command.extend(["-c", option])
     if workspace_mcp_enabled and workspace is not None:
         for option in codex_workspace_mcp_config_options(
             workspace,
@@ -141,6 +168,9 @@ def build_ai_agent_console_command(
     workspace_mcp_enabled: bool = True,
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
+    codex_remote_url: str | None = None,
+    resume_with_prompt: bool = False,
+    codex_cwd: Path | None = None,
 ) -> list[str]:
     agent = normalize_agent(agent)
     if agent == "claude":
@@ -165,6 +195,8 @@ def build_ai_agent_console_command(
         return command
 
     command = [codex_executable]
+    if codex_remote_url:
+        command.extend(["--remote", codex_remote_url])
     if not (resume and resume_session_id):
         append_ai_agent_model_options(command, agent, model=model, reasoning_effort=reasoning_effort)
     append_ai_agent_hook_options(
@@ -174,13 +206,16 @@ def build_ai_agent_console_command(
         workspace_mcp_enabled=workspace_mcp_enabled,
         workspace_mcp_enabled_groups=workspace_mcp_enabled_groups,
         workspace_mcp_trusted=workspace_mcp_trusted,
+        codex_remote=codex_remote_url is not None,
     )
     append_codex_low_redraw_tui_options(command, animations_enabled=codex_animations_enabled)
     if resume and resume_session_id:
-        command.extend(["resume", "--cd", str(workspace), "--no-alt-screen"])
+        command.extend(["resume", "--cd", str(codex_cwd or workspace), "--no-alt-screen"])
         command.append(resume_session_id)
+        if resume_with_prompt:
+            command.append(prompt)
         return command
-    command.extend(["--cd", str(workspace), "--no-alt-screen", prompt])
+    command.extend(["--cd", str(codex_cwd or workspace), "--no-alt-screen", prompt])
     return command
 
 
@@ -261,8 +296,11 @@ def prepare_ai_agent_launch_command(
     model_system_prompts: dict[str, str] | None = None,
     codex_animations_enabled: bool = False,
     claude_animations_enabled: bool = False,
+    codex_models: AgentModelChoices | None = None,
     workspace_mcp_enabled_groups: tuple[str, ...] | None = None,
     workspace_mcp_trusted: bool = False,
+    codex_remote_url: str | None = None,
+    resume_with_prompt: bool = False,
 ) -> AgentLaunchCommand:
     agent = normalize_agent(agent)
     model_settings = ai_agent_model_settings(
@@ -279,10 +317,44 @@ def prepare_ai_agent_launch_command(
         model=model_settings.model,
         reasoning_effort=model_settings.reasoning_effort,
     )
+    if agent == "codex":
+        model_choices = codex_models or codex_model_choices_info(use_cli=False)
+        requested_model = session_state.model or model_settings.model
+        resolved_default_model = (
+            model_settings.model
+            if (
+                model_settings.model in model_choices.choices
+                or AGENT_WORKSPACE_DEFAULT_CODEX_MODEL not in model_choices.choices
+            )
+            else AGENT_WORKSPACE_DEFAULT_CODEX_MODEL
+        )
+        if (
+            model_choices.authoritative
+            and requested_model not in model_choices.choices
+            and resolved_default_model in model_choices.choices
+        ):
+            # Keep the persisted thread ID. Resume must continue the existing
+            # conversation even when its recorded model has been retired.
+            session_state = AgentSessionState(
+                agent=session_state.agent,
+                resume=session_state.resume,
+                session_id=session_state.session_id,
+                model=resolved_default_model,
+                reasoning_effort=(
+                    session_state.reasoning_effort
+                    if session_state.reasoning_effort
+                    else model_settings.reasoning_effort
+                ),
+            )
     if session_state.resume:
         model_settings = AgentModelSettings(
             model=session_state.model or model_settings.model,
             reasoning_effort=session_state.reasoning_effort or model_settings.reasoning_effort,
+        )
+    elif agent == "codex" and model_choices.authoritative:
+        model_settings = AgentModelSettings(
+            model=resolved_default_model,
+            reasoning_effort=model_settings.reasoning_effort,
         )
     _ = include_task_check
     prompt = ai_agent_task_context_prompt(
@@ -309,6 +381,10 @@ def prepare_ai_agent_launch_command(
             claude_animations_enabled=claude_animations_enabled,
             workspace_mcp_enabled_groups=workspace_mcp_enabled_groups,
             workspace_mcp_trusted=workspace_mcp_trusted,
+            codex_remote_url=codex_remote_url,
+            resume_with_prompt=resume_with_prompt,
+            # Keep Codex itself in the task directory for fresh and resumed turns.
+            codex_cwd=task.path,
         ),
         session_state=session_state,
         model_settings=model_settings,

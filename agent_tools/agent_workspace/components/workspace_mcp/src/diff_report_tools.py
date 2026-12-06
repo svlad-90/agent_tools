@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import sqlite3
+import urllib.request
 
 from agent_tools.tools.diff_report.comments_compose import compose_comments_payload_with_diagnostics
 from agent_tools.tools.diff_report.comments_template import build_comments_template
@@ -9,6 +11,9 @@ from agent_tools.tools.diff_report.core import generate_report
 from agent_tools.tools.diff_report.core import generate_report_json
 from agent_tools.tools.diff_report.diff_source import load_diff_source
 from agent_tools.tools.diff_report.models import DiffReportError
+from agent_tools.agent_workspace.components.diff_report_feedback.api import DIFF_REPORT_FEEDBACK_PORTS
+from agent_tools.agent_workspace.components.diff_report_feedback.api import append_review_thread_reply
+from agent_tools.agent_workspace.components.diff_report_feedback.api import review_report_token
 
 from .registry import JsonObject, McpTool, ToolContext, ToolResult
 from .registry import bool_arg, int_arg, optional_string_arg, resolve_workspace_path, string_arg
@@ -60,7 +65,86 @@ def diff_report_tools() -> list[McpTool]:
             input_schema=_compose_findings_input_schema(),
             handler=_diff_report_compose_findings,
         ),
+        McpTool(
+            name="diff_report_review_reply",
+            title="Diff Report Review Reply",
+            description=(
+                "Use after handling feedback delivered from a diff report. Appends "
+                "the assistant's answer to the specified durable review thread so "
+                "the user can read it in the report and decide whether to resolve it."
+            ),
+            input_schema=_review_reply_input_schema(),
+            handler=_diff_report_review_reply,
+        ),
     ]
+
+
+def _diff_report_review_reply(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    task_path = resolve_workspace_path(context.workspace, string_arg(arguments, "task"))
+    try:
+        relative = task_path.relative_to(context.workspace)
+    except ValueError as error:
+        return _error_result(error)
+    if len(relative.parts) != 2 or relative.parts[0] != "tasks" or not task_path.is_dir():
+        return _error_result(ValueError("task must reference an existing tasks/<task> directory"))
+    try:
+        message = append_review_thread_reply(
+            task_path,
+            string_arg(arguments, "thread_id"),
+            string_arg(arguments, "body"),
+            arguments.get("reply_id"),
+        )
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+        return _error_result(error)
+    notified = _notify_review_feedback_server(
+        context.workspace,
+        task_path,
+        str(message["report"]),
+    )
+    payload: JsonObject = {
+        "task": relative.as_posix(),
+        "message": message,
+        "notified": notified,
+    }
+    return _json_result(payload, f"review reply stored for {message['thread_id']}\n")
+
+
+def _notify_review_feedback_server(
+    workspace: Path,
+    task_path: Path,
+    report: str,
+) -> bool:
+    report_path = (task_path / report).resolve()
+    try:
+        report_path.relative_to(task_path.resolve())
+        token = review_report_token(report_path)
+    except (OSError, ValueError):
+        return False
+    for port in DIFF_REPORT_FEEDBACK_PORTS:
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/v1/handshake", timeout=0.2) as response:
+                handshake = json.loads(response.read().decode("utf-8"))
+            if handshake.get("workspace") != str(workspace.resolve()):
+                continue
+            capabilities = handshake.get("capabilities", [])
+            if "review_feedback_events" not in capabilities:
+                continue
+            body = json.dumps(
+                {"report": report_path.as_uri(), "report_token": token}
+            ).encode("utf-8")
+            request = urllib.request.Request(
+                f"{base_url}/api/v1/review-events/notify",
+                data=body,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=0.5) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            return bool(result.get("ok"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+    return False
 
 
 def _diff_report_render(context: ToolContext, arguments: JsonObject) -> ToolResult:
@@ -76,7 +160,7 @@ def _diff_report_render(context: ToolContext, arguments: JsonObject) -> ToolResu
             context=int_arg(arguments, "context_lines", 80),
             display_label=optional_string_arg(arguments, "display_label"),
             refresh_targets=bool_arg(arguments, "refresh_targets", False),
-            enable_drawio_editing=bool_arg(arguments, "enable_drawio_editing", True),
+            enable_feedback_runtime=not bool_arg(arguments, "disable_feedback_runtime", False),
         )
     except (DiffReportError, OSError, json.JSONDecodeError, ValueError) as error:
         return _error_result(error)
@@ -94,7 +178,7 @@ def _diff_report_render_json(context: ToolContext, arguments: JsonObject) -> Too
             report_file=report_json,
             output_path=output_path,
             title=optional_string_arg(arguments, "title"),
-            enable_drawio_editing=bool_arg(arguments, "enable_drawio_editing", True),
+            enable_feedback_runtime=not bool_arg(arguments, "disable_feedback_runtime", False),
         )
     except (DiffReportError, OSError, json.JSONDecodeError, ValueError) as error:
         return _error_result(error)
@@ -146,7 +230,7 @@ def _diff_report_compose_findings(context: ToolContext, arguments: JsonObject) -
                 context=int_arg(arguments, "context_lines", 80),
                 display_label=optional_string_arg(arguments, "display_label"),
                 refresh_targets=bool_arg(arguments, "refresh_targets", False),
-                enable_drawio_editing=bool_arg(arguments, "enable_drawio_editing", True),
+                enable_feedback_runtime=not bool_arg(arguments, "disable_feedback_runtime", False),
             )
     except (DiffReportError, OSError, json.JSONDecodeError, ValueError) as error:
         return _error_result(error)
@@ -247,12 +331,10 @@ def _render_input_schema() -> JsonObject:
                 "description": "Refresh comment target metadata beside the rendered report.",
                 "default": False,
             },
-            "enable_drawio_editing": {
+            "disable_feedback_runtime": {
                 "type": "boolean",
-                "description": (
-                    "Enable browser-side draw.io editing controls and local feedback-server probing."
-                ),
-                "default": True,
+                "description": "Disable browser feedback capabilities and local backend probing.",
+                "default": False,
             },
         }
     )
@@ -280,12 +362,10 @@ def _render_json_input_schema() -> JsonObject:
                 "type": "string",
                 "description": "Optional HTML report title override.",
             },
-            "enable_drawio_editing": {
+            "disable_feedback_runtime": {
                 "type": "boolean",
-                "description": (
-                    "Enable browser-side draw.io editing controls and local feedback-server probing."
-                ),
-                "default": True,
+                "description": "Disable browser feedback capabilities and local backend probing.",
+                "default": False,
             },
         },
         "required": ["report_json", "output"],
@@ -337,13 +417,13 @@ def _compose_findings_input_schema() -> JsonObject:
                 "description": "Refresh comment target metadata beside the rendered report.",
                 "default": False,
             },
-            "enable_drawio_editing": {
+            "disable_feedback_runtime": {
                 "type": "boolean",
                 "description": (
-                    "Enable browser-side draw.io editing controls and local feedback-server probing "
-                    "when output is requested."
+                    "Disable browser feedback capabilities and local backend probing when output "
+                    "is requested."
                 ),
-                "default": True,
+                "default": False,
             },
         }
     )
@@ -351,5 +431,34 @@ def _compose_findings_input_schema() -> JsonObject:
         "type": "object",
         "properties": properties,
         "required": ["findings", "output_comments"],
+        "additionalProperties": False,
+    }
+
+
+def _review_reply_input_schema() -> JsonObject:
+    return {
+        "type": "object",
+        "properties": {
+            "task": {
+                "type": "string",
+                "description": "Workspace-relative tasks/<task> directory from the review prompt.",
+            },
+            "thread_id": {
+                "type": "string",
+                "description": "Review Thread ID from the delivered feedback item.",
+            },
+            "body": {
+                "type": "string",
+                "description": "Concise explanation of how this feedback item was addressed.",
+            },
+            "reply_id": {
+                "type": "string",
+                "description": (
+                    "Assistant Reply ID from the delivered review prompt. Reuse it when "
+                    "retrying the same answer so delivery remains idempotent."
+                ),
+            },
+        },
+        "required": ["task", "thread_id", "body"],
         "additionalProperties": False,
     }

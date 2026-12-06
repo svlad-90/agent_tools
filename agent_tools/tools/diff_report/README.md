@@ -216,8 +216,27 @@ the local Agent Workspace diff report feedback server and shows the Edit button
 only when that server is available and the opened diagram has writable draw.io
 source/SVG artifact paths. Saving from the embedded diagrams.net editor writes
 both the `.drawio` source and `.svg` preview back through that local feedback
-server. Use `--disable-drawio-editing` for public/static artifacts that should
-not include local feedback-server probing.
+server. Use `--disable-feedback-runtime` for public/static artifacts that should
+not include local feedback-server probing. When the report belongs to a task
+with an Agent Workspace-managed Codex session, the runtime also shows pending
+command, file-change, and additional-permission requests. Decisions are scoped
+to the report's task and use the exact Codex JSON-RPC request; the terminal and
+report race safely, and only the first answer is accepted.
+
+Click a review thread's header to show or hide its conversation. Open threads
+start expanded and resolved threads start collapsed. The feedback server
+processes comments and follow-up replies in arrival order per report. The next
+request can be sent after the active request's threads receive replies or are
+resolved.
+While a report is open or has later requests waiting in the queue, the feedback
+server can release an unanswered request when the agent session ends or after
+15 minutes with no observed agent activity. Pending Codex approvals pause the
+timeout. Reopening the report checks the queue without resending the request.
+The feedback server also preserves delivered requests when it restarts. If it
+cannot tell whether the agent received a request, the report shows
+`Delivery unconfirmed` and waits for an answer or the inactivity timeout.
+Use Retry on the affected message to send it again with its original request
+ID. In a batch, only open threads without an answer are sent again.
 
 Reports may also declare a generated draw.io-style graph with `drawio_graph`
 when a draw.io editing workflow is specifically needed. This is a structured

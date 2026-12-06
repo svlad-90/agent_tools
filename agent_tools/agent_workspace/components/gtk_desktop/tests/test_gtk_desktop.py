@@ -5,6 +5,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from unittest import mock
 
 import pytest
 
@@ -12,18 +13,357 @@ from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _harne
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _harness_debug_event_details_text
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _harness_debug_events_text
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _ai_debug_restore_event_id
+from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _review_feedback_terminal_input
+from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessageDelivery
+from agent_tools.agent_workspace.components.agent_runtime.api import CodexApprovalRequest
+from agent_tools.agent_workspace.components.settings.api import AgentModelChoices
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import Vte
 from agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui import _apply_mcp_trusted_check_toggle
 from agent_tools.agent_workspace.components.gtk_desktop.src.codex_terminal_mouse import CodexTerminalMouseStateMachine
 from agent_tools.agent_workspace.components.harness_adapter.api import AgentType
 from agent_tools.agent_workspace.components.harness_adapter.api import HarnessDebugEvent
 from agent_tools.agent_workspace.components.harness_adapter.api import HarnessStatusEvent
+from agent_tools.agent_workspace.components.harness_adapter.api import WorkspaceIpcEvent
+from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackItem
+from agent_tools.agent_workspace.components.diff_report_feedback.api import ReviewFeedbackSubmission
+from agent_tools.agent_workspace.components.task_sessions.api import load_task_agent_run_session_id
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
 
 
 def _drain_gtk_events() -> None:
     while Gtk.events_pending():
         Gtk.main_iteration_do(False)
+
+
+def test_gtk_keeps_background_agent_terminal_pages_attached() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.ai_agent_terminal_box = Gtk.Stack()
+    gui.ai_agent_placeholder = Gtk.Label(label="")
+    gui.ai_agent_terminal_box.add_named(gui.ai_agent_placeholder, "placeholder")
+    first = Gtk.Box()
+    second = Gtk.Box()
+    task_path = Path("/tmp/task")
+    first_session = TerminalSession(1, task_path, "codex", object(), first)  # type: ignore[arg-type]
+    second_session = TerminalSession(2, task_path, "claude", object(), second)  # type: ignore[arg-type]
+    gui.terminal_sessions = {1: first_session, 2: second_session}
+
+    gui._set_ai_agent_terminal_page(first)
+    gui._set_ai_agent_terminal_page(second)
+
+    assert first.get_parent() is gui.ai_agent_terminal_box
+    assert second.get_parent() is gui.ai_agent_terminal_box
+    assert gui.ai_agent_terminal_box.get_visible_child() is second
+
+    gui._clear_ai_agent_terminal_page()
+
+    assert first.get_parent() is gui.ai_agent_terminal_box
+    assert second.get_parent() is gui.ai_agent_terminal_box
+    assert gui.ai_agent_terminal_box.get_visible_child() is gui.ai_agent_placeholder
+
+
+def test_gtk_detaches_exited_agent_page_only_after_it_is_hidden() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.ai_agent_terminal_box = Gtk.Stack()
+    gui.ai_agent_placeholder = Gtk.Label(label="")
+    gui.ai_agent_terminal_box.add_named(gui.ai_agent_placeholder, "placeholder")
+    exited_page = Gtk.Box()
+    running_page = Gtk.Box()
+    task_path = Path("/tmp/task")
+    exited = TerminalSession(1, task_path, "codex", object(), exited_page)  # type: ignore[arg-type]
+    exited.exited = True
+    running = TerminalSession(2, task_path, "claude", object(), running_page)  # type: ignore[arg-type]
+    gui.terminal_sessions = {1: exited, 2: running}
+
+    gui._set_ai_agent_terminal_page(exited_page)
+
+    assert exited_page.get_parent() is gui.ai_agent_terminal_box
+
+    gui._set_ai_agent_terminal_page(running_page)
+
+    assert exited_page.get_parent() is None
+    assert running_page.get_parent() is gui.ai_agent_terminal_box
+    assert gui.ai_agent_terminal_box.get_visible_child() is running_page
+
+
+def test_gtk_detaching_visible_agent_page_selects_placeholder() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.ai_agent_terminal_box = Gtk.Stack()
+    gui.ai_agent_placeholder = Gtk.Label(label="")
+    gui.ai_agent_terminal_box.add_named(gui.ai_agent_placeholder, "placeholder")
+    page = Gtk.Box()
+    session = TerminalSession(1, Path("/tmp/task"), "codex", object(), page)  # type: ignore[arg-type]
+    gui.terminal_sessions = {1: session}
+    gui._set_ai_agent_terminal_page(page)
+
+    gui._detach_agent_terminal_page(session)
+
+    assert page.get_parent() is None
+    assert gui.ai_agent_terminal_box.get_visible_child() is gui.ai_agent_placeholder
+
+
+def test_gtk_review_feedback_terminal_input_uses_safe_bracketed_paste() -> None:
+    value = _review_feedback_terminal_input("first\r\nsecond\x1b[201~\x00")
+
+    assert value.startswith("\x1b\x1b[200~")
+    assert value.endswith("\x1b[201~\r")
+    assert "first\n\nsecond�[201~�" in value
+    assert value.count("\x1b") == 3
+
+
+def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
+    tmp_path: Path,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    other_task_path = tmp_path / "tasks" / "other"
+
+    older_terminal = object()
+    newest_terminal = object()
+    older = TerminalSession(1, task_path, "claude", older_terminal, object())  # type: ignore[arg-type]
+    older.started_at = 10
+    newest = TerminalSession(2, task_path, "codex", newest_terminal, object())  # type: ignore[arg-type]
+    newest.started_at = 20
+    newest.agent_session_id = "codex-real-session-id"
+    newest.agent_transport_url = "unix:///tmp/previous-agent-workspace.sock"
+    shell = TerminalSession(3, task_path, "shell", object(), object())  # type: ignore[arg-type]
+    other = TerminalSession(4, other_task_path, "codex", object(), object())  # type: ignore[arg-type]
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {item.session_id: item for item in (older, newest, shell, other)}
+
+    class FakeTransport:
+        remote_url = "unix:///tmp/agent-workspace.sock"
+
+        def deliver(self, thread_id: str, message: str) -> AgentMessageDelivery:
+            assert thread_id == "codex-real-session-id"
+            assert message == "Review feedback prompt"
+            return AgentMessageDelivery(True, destination=f"codex:{thread_id}")
+
+    gui.codex_message_transport = FakeTransport()  # type: ignore[assignment]
+    gui._latest_harness_debug_event_by_task = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        AssertionError("remote Codex delivery must not depend on an idle hook")
+    )
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000001",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    target = gui._deliver_diff_review_feedback_on_main_thread(submission)
+    assert target is newest
+    delivery = gui._deliver_diff_review_feedback_to_session(newest, submission)
+
+    assert delivery.status == "delivered"
+    assert delivery.destination == "codex:codex-real-session-id"
+
+
+def test_gtk_uses_claude_harness_session_id_for_review_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    terminal = object()
+    session = TerminalSession(1, task_path, "claude", terminal, object())  # type: ignore[arg-type]
+    session.agent_session_id = "claude-real-session-id"
+    fed: list[tuple[object, str]] = []
+    monkeypatch.setattr(gtk_ui_module, "_feed_terminal", lambda target, text: fed.append((target, text)))
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000001",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+
+    delivery = gui._deliver_diff_review_feedback_to_session(session, submission)
+
+    assert delivery.status == "delivered"
+    assert delivery.destination == "claude:claude-real-session-id"
+    assert fed == [(terminal, _review_feedback_terminal_input(submission.prompt))]
+
+
+def test_gtk_selects_remote_codex_without_idle_hook(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    session = TerminalSession(1, task_path, "codex", object(), object())  # type: ignore[arg-type]
+    session.started_at = 2_000_000_000
+    session.agent_session_id = "codex-real-session-id"
+    session.agent_transport_url = "unix:///tmp/previous-agent-workspace.sock"
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {1: session}
+    gui.codex_message_transport = type(
+        "FakeTransport",
+        (),
+        {"remote_url": "unix:///tmp/agent-workspace.sock"},
+    )()
+    gui._latest_harness_debug_event_by_task = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        AssertionError("remote Codex readiness must not depend on an idle hook")
+    )
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000003",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    target = gui._deliver_diff_review_feedback_on_main_thread(submission)
+
+    assert target is session
+
+
+def test_gtk_keeps_idle_hook_gate_for_terminal_agent(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    session = TerminalSession(1, task_path, "claude", object(), object())  # type: ignore[arg-type]
+    session.child_pid = 123
+    session.run_id = "run-1"
+    session.started_at = 2_000_000_000
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {1: session}
+    gui._latest_harness_debug_event_by_task = lambda: {}  # type: ignore[method-assign]
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000004",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    delivery = gui._deliver_diff_review_feedback_on_main_thread(submission)
+
+    assert delivery.status == "queued"
+    assert delivery.error == "AI agent for tasks/sample is not at a safe idle prompt"
+
+
+def test_gtk_queues_diff_review_feedback_without_running_task_agent(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample"
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.terminal_sessions = {}
+    item = ReviewFeedbackItem("src/app.py", 7, "new", "Handle this case.")
+    submission = ReviewFeedbackSubmission(
+        "00000000-0000-4000-8000-000000000002",
+        "2026-11-29T00:00:00+00:00",
+        "tasks/sample",
+        task_path,
+        "report/diff/review.html",
+        task_path / "report" / "diff" / "review.html",
+        (item,),
+        "Review feedback prompt",
+    )
+
+    delivery = gui._deliver_diff_review_feedback_on_main_thread(submission)
+
+    assert delivery.status == "queued"
+    assert delivery.error == "No running AI agent for tasks/sample"
+
+
+def test_gtk_feedback_server_receives_live_agent_delivery_sink(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.workspace = tmp_path
+    gui.diff_report_feedback_enabled = True
+    gui.diff_report_feedback_server = None
+    gui._show_error = lambda _message: None  # type: ignore[method-assign]
+    gui.codex_message_transport = mock.Mock()
+    gui.codex_message_transport.pending_approvals.return_value = ()
+    handle = object()
+    captured: dict[str, object] = {}
+
+    def start_server(workspace: Path, **kwargs: object) -> object:
+        captured["workspace"] = workspace
+        captured.update(kwargs)
+        return handle
+
+    monkeypatch.setattr(
+        "agent_tools.agent_workspace.components.gtk_desktop.src.gtk_ui."
+        "start_diff_report_feedback_server",
+        start_server,
+    )
+
+    gui._apply_diff_report_feedback_server_state()
+
+    sink = captured["review_feedback_sink"]
+    approval_sink = captured["approval_decision_sink"]
+    assert captured["workspace"] == tmp_path
+    assert getattr(sink, "__self__", None) is gui
+    assert getattr(approval_sink, "__self__", None) is gui
+    assert gui.diff_report_feedback_server is handle
+
+
+def test_gtk_routes_codex_approval_only_to_owning_task(tmp_path: Path) -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    published: list[tuple[Path, str, dict[str, object]]] = []
+
+    class Server:
+        def publish_approval(
+            self,
+            task_path: Path,
+            event: str,
+            approval: dict[str, object],
+        ) -> bool:
+            published.append((task_path, event, approval))
+            return True
+
+    gui.diff_report_feedback_server = Server()
+    gui.terminal_sessions = {
+        1: mock.Mock(kind="codex", agent_session_id="thread-1", task_path=tmp_path / "tasks/a"),
+        2: mock.Mock(kind="codex", agent_session_id="thread-2", task_path=tmp_path / "tasks/b"),
+    }
+    approval = CodexApprovalRequest(
+        token="approval-1",
+        method="item/commandExecution/requestApproval",
+        thread_id="thread-1",
+        turn_id="turn-1",
+        item_id="item-1",
+        params={"command": "git status"},
+        requested_at=1.0,
+    )
+
+    assert gui._publish_codex_approval_event("requested", approval) is False
+
+    assert published == [
+        (tmp_path / "tasks/a", "requested", approval.as_dict()),
+    ]
+
+
+def test_gtk_forwards_transient_harness_progress_to_diff_reports() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    published: list[dict[str, object]] = []
+
+    class Server:
+        def publish_agent_progress(self, payload: dict[str, object]) -> bool:
+            published.append(payload)
+            return True
+
+    gui.diff_report_feedback_server = Server()
+    payload: dict[str, object] = {
+        "task_dir": "/workspace/tasks/sample",
+        "session_id": "thread-1",
+        "status_event": "tool_started",
+    }
+
+    gui._on_workspace_ipc_event(WorkspaceIpcEvent("unrelated", payload))
+    gui._on_workspace_ipc_event(WorkspaceIpcEvent("harness_status", payload))
+
+    assert published == [payload]
 
 
 class FakeCheckButton:
@@ -2473,6 +2813,77 @@ def test_gtk_agent_model_and_effort_are_selected_per_agent() -> None:
     assert gui._agent_reasoning_effort("claude") == "low"
 
 
+def test_gtk_codex_model_refresh_replaces_stale_deferred_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task_path = tmp_path / "tasks" / "sample-task"
+    task_path.mkdir(parents=True)
+    summary = discover_tasks_with_context(task_path, tmp_path)
+    callbacks: dict[int, object] = {}
+    removed: list[int] = []
+
+    def timeout_add(_delay: int, callback: object) -> int:
+        source_id = len(callbacks) + 1
+        callbacks[source_id] = callback
+        return source_id
+
+    monkeypatch.setattr(gtk_ui_module.GLib, "timeout_add", timeout_add)
+    monkeypatch.setattr(gtk_ui_module.GLib, "source_remove", removed.append)
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.codex_models_refresh_done = threading.Event()
+    gui._pending_codex_model_launches = {}
+
+    gui._switch_task_agent(
+        summary,
+        "codex",
+        start_if_changed=True,
+        activate=False,
+        _transport_checked=True,
+        _switch_confirmed=True,
+    )
+    first_callback = callbacks[1]
+    gui._switch_task_agent(
+        summary,
+        "codex",
+        start_if_changed=True,
+        activate=False,
+        _transport_checked=True,
+        _switch_confirmed=True,
+    )
+
+    assert removed == [1]
+    assert list(gui._pending_codex_model_launches.values())[0][1] == 2
+
+    first_callback()  # type: ignore[operator]
+    assert len(callbacks) == 2
+
+    retried: list[dict[str, object]] = []
+    gui._switch_task_agent = lambda *_args, **kwargs: retried.append(kwargs)  # type: ignore[method-assign]
+    callbacks[2]()  # type: ignore[operator]
+
+    assert retried == [
+        {
+            "start_if_changed": True,
+            "activate": False,
+            "_transport_checked": True,
+            "_switch_confirmed": True,
+            "_model_refresh_token": list(gui._pending_codex_model_launches.values())[0][0],
+        }
+    ]
+
+
+def test_gtk_codex_model_refresh_does_not_downgrade_authoritative_catalog() -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    authoritative = AgentModelChoices(("gpt-live",), "cli", authoritative=True)
+    gui.codex_models = authoritative
+    gui._codex_models_lock = threading.Lock()
+
+    gui._store_codex_models(AgentModelChoices(("gpt-cache",), "cache"))
+
+    assert gui.codex_models is authoritative
+
+
 def test_gtk_reset_agent_session_requires_confirmation(tmp_path: Path) -> None:
     task = tmp_path / "tasks" / "sample-task"
     task.mkdir(parents=True)
@@ -2793,9 +3204,11 @@ def test_gtk_switch_task_agent_can_keep_background_agent_hidden(
     assert activated == []
 
 
+@pytest.mark.parametrize("session_id", [None, "saved-session"])
 def test_gtk_switch_task_agent_restarts_exited_background_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    session_id: str | None,
 ) -> None:
     task_path = tmp_path / "tasks" / "sample-task"
     task_path.mkdir(parents=True)
@@ -2821,18 +3234,26 @@ def test_gtk_switch_task_agent_restarts_exited_background_agent(
     gui.limited_bash_tail_tokens = 1
     gui.limited_bash_heartbeat_seconds = 1
     gui.limited_bash_heartbeat_tokens = 1
+    gui.codex_message_transport = type(
+        "FakeTransport",
+        (),
+        {
+            "remote_url": "unix:///tmp/agent-workspace.sock",
+            "open_terminal": lambda self, run_id, callback: "unix:///tmp/terminal.sock",
+        },
+    )()
     gui._ensure_agent_installed = lambda _agent: True  # type: ignore[method-assign]
     gui._update_codex_button_state = lambda: None  # type: ignore[method-assign]
     activated: list[int] = []
     gui._activate_terminal = activated.append  # type: ignore[method-assign]
-    started: list[str] = []
-    gui._start_terminal = lambda **kwargs: started.append(kwargs["kind"]) or 2  # type: ignore[method-assign]
+    started: list[dict[str, object]] = []
+    gui._start_terminal = lambda **kwargs: started.append(kwargs) or 2  # type: ignore[method-assign]
     launch = type(
         "Launch",
         (),
         {
             "command": ["codex"],
-            "session_state": object(),
+            "session_state": type("SessionState", (), {"session_id": session_id})(),
             "model_settings": type("ModelSettings", (), {"model": ""})(),
         },
     )()
@@ -2842,8 +3263,86 @@ def test_gtk_switch_task_agent_restarts_exited_background_agent(
 
     gui._switch_task_agent(summary, "codex", start_if_changed=True, activate=False)
 
-    assert started == ["codex"]
+    assert len(started) == 1
+    assert started[0]["kind"] == "codex"
+    assert started[0]["cwd"] == task_path
+    assert started[0]["agent_session_id"] is None
+    assert started[0]["expected_agent_session_id"] == session_id
+    assert started[0]["agent_transport_url"] == "unix:///tmp/terminal.sock"
     assert activated == []
+
+
+def test_gtk_codex_transport_failure_releases_all_pending_switches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_path = tmp_path / "tasks" / "first"
+    second_path = tmp_path / "tasks" / "second"
+    first_path.mkdir(parents=True)
+    second_path.mkdir(parents=True)
+    ensure_task_context_database(first_path)
+    ensure_task_context_database(second_path)
+    tasks = {task.name: task for task in discover_tasks(tmp_path)}
+    first = tasks["first"]
+    second = tasks["second"]
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.tasks = [first, second]
+    gui._closing = False
+    gui.codex_transport_start_pending = False
+    gui.pending_codex_switches = []
+
+    class FailingTransport:
+        last_error = "app-server unavailable"
+
+        def start(self) -> bool:
+            return False
+
+    gui.codex_message_transport = FailingTransport()  # type: ignore[assignment]
+    statuses: list[str] = []
+    gui._set_status_message = statuses.append  # type: ignore[method-assign]
+    switches: list[tuple[str, bool, bool]] = []
+    gui._switch_task_agent = (  # type: ignore[method-assign]
+        lambda task, _agent, *, _transport_checked=False, _switch_confirmed=False, **_kwargs:
+        switches.append((task.name, _transport_checked, _switch_confirmed))
+    )
+    workers: list[object] = []
+
+    class DeferredThread:
+        def __init__(self, *, target: object, **_kwargs: object) -> None:
+            workers.append(target)
+
+        def start(self) -> None:
+            return
+
+    monkeypatch.setattr(gtk_ui_module.threading, "Thread", DeferredThread)
+    monkeypatch.setattr(
+        gtk_ui_module.GLib,
+        "idle_add",
+        lambda callback, *args: callback(*args),
+    )
+
+    gui._start_codex_transport_then_switch(
+        first,
+        start_if_changed=True,
+        activate=False,
+        switch_confirmed=False,
+    )
+    gui._start_codex_transport_then_switch(
+        second,
+        start_if_changed=True,
+        activate=True,
+        switch_confirmed=True,
+    )
+    assert len(workers) == 1
+    workers[0]()  # type: ignore[operator]
+
+    assert not gui.codex_transport_start_pending
+    assert gui.pending_codex_switches == []
+    assert switches == [("first", True, False), ("second", True, True)]
+    assert statuses == [
+        "Codex app-server unavailable; diff feedback delivery is disabled: "
+        "app-server unavailable"
+    ]
 
 
 def test_gtk_start_terminal_does_not_activate_background_task(
@@ -4086,13 +4585,16 @@ def test_gtk_markdown_tags_are_configured() -> None:
     assert buffer.get_tag_table().lookup("table") is not None
 
 
-def test_gtk_agent_restore_failure_clears_session_closes_console_and_sets_status(tmp_path: Path) -> None:
+def test_gtk_claude_restore_failure_clears_missing_session(tmp_path: Path) -> None:
     task = tmp_path / "tasks" / "sample-task"
     task.mkdir(parents=True)
     summary = discover_tasks_with_context(task, tmp_path)
     save_task_agent_session(summary, "claude", session_id="71ca3372-3c10-4501-ad2a-145c5b9305de")
     page = FakeFrame()
-    session = TerminalSession(1, summary.path, "claude", object(), page, busy=True, permission_pending=True)
+    terminal = FakeGtkTextTerminal(
+        "No conversation found with session ID: 71ca3372-3c10-4501-ad2a-145c5b9305de"
+    )
+    session = TerminalSession(1, summary.path, "claude", terminal, page, busy=True, permission_pending=True)
     gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
     gui.terminal_sessions = {1: session}
     gui.last_active_terminal_by_task = {summary.path: session.session_id}
@@ -4104,15 +4606,15 @@ def test_gtk_agent_restore_failure_clears_session_closes_console_and_sets_status
     gui._update_codex_button_state = lambda: None  # type: ignore[method-assign]
     gui._refresh_task_row_styles = lambda: None  # type: ignore[method-assign]
 
-    gui._handle_agent_restore_failed(session)
+    assert not gui._check_agent_restore_output(session.session_id, time.monotonic() + 10)
 
     assert session.session_id not in gui.terminal_sessions
     assert page.destroyed
-    assert not load_task_agent_session(summary, "claude").resume
+    assert load_task_agent_session(summary, "claude").session_id is None
     assert "Не удалось восстановить сохраненную сессию Claude Code" in gui.status_message
 
 
-def test_gtk_agent_restore_output_check_clears_missing_session(tmp_path: Path) -> None:
+def test_gtk_agent_restore_output_check_preserves_missing_session(tmp_path: Path) -> None:
     task = tmp_path / "tasks" / "sample-task"
     task.mkdir(parents=True)
     summary = discover_tasks_with_context(task, tmp_path)
@@ -4137,7 +4639,7 @@ def test_gtk_agent_restore_output_check_clears_missing_session(tmp_path: Path) -
 
     assert session.session_id not in gui.terminal_sessions
     assert page.destroyed
-    assert not load_task_agent_session(summary, "codex").resume
+    assert load_task_agent_session(summary, "codex").session_id == "71ca3372-3c10-4501-ad2a-145c5b9305de"
 
 
 def test_gtk_agent_restore_output_check_ignores_permission_prompt(tmp_path: Path) -> None:
@@ -4157,9 +4659,11 @@ def test_gtk_agent_restore_output_check_ignores_permission_prompt(tmp_path: Path
     assert not session.permission_pending
 
 
-def test_gtk_agent_session_reconciliation_runs_outside_gtk_thread(
+@pytest.mark.parametrize("resume", [False, True])
+def test_gtk_remote_terminal_binds_only_its_confirmed_thread(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    resume: bool,
 ) -> None:
     task = tmp_path / "tasks" / "sample-task"
     task.mkdir(parents=True)
@@ -4171,17 +4675,29 @@ def test_gtk_agent_session_reconciliation_runs_outside_gtk_thread(
         FakeGtkTextTerminal(""),
         FakeFrame(),
         run_id="run-1",
+        agent_transport_url="unix:///tmp/agent-workspace.sock",
         started_at=123.0,
+        session_reconciliation_attempted=True,
     )
     gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
     gui.workspace = tmp_path
+    gui._closing = False
     gui.terminal_sessions = {session.session_id: session}
     gui._task_for_path = lambda _task_path: summary  # type: ignore[method-assign]
     gui._run_gtk_breadcrumb = lambda _label, callback, *args: callback(*args)  # type: ignore[method-assign]
     invalidated: list[TaskSummary] = []
     gui._invalidate_task_session_marker_cache = lambda task=None: invalidated.append(task)  # type: ignore[method-assign]
     gui._update_codex_button_state = lambda: None  # type: ignore[method-assign]
-    calls: list[tuple[str, str, float | None]] = []
+    calls: list[tuple[str, str, float | None, bool]] = []
+    thread_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    if resume:
+        save_task_agent_session(summary, "codex", session_id=thread_id)
+        session.expected_agent_session_id = thread_id
+    approval = mock.Mock(thread_id=thread_id)
+    gui.codex_message_transport = mock.Mock(
+        pending_approvals=lambda: (mock.Mock(thread_id="another-thread"), approval),
+    )
+    gui._publish_codex_approval_event = mock.Mock()
 
     class ImmediateThread:
         def __init__(self, *, target: object, args: tuple[object, ...], daemon: bool) -> None:
@@ -4199,21 +4715,37 @@ def test_gtk_agent_session_reconciliation_runs_outside_gtk_thread(
         run_id: str,
         *,
         started_after: float | None = None,
+        use_saved_session: bool = True,
     ) -> str:
-        calls.append((agent, run_id, started_after))
-        return "019feba2-e25e-76e1-9468-aa399758268f"
+        calls.append((agent, run_id, started_after, use_saved_session))
+        return thread_id
 
     monkeypatch.setattr(gtk_ui_module.threading, "Thread", ImmediateThread)
     monkeypatch.setattr(gtk_ui_module.GLib, "idle_add", lambda callback, *args: callback(*args))
     monkeypatch.setattr(gtk_ui_module, "reconcile_task_agent_run_session", reconcile)
 
     gui._start_agent_session_reconciliation(session)
-
-    assert calls == [("codex", "run-1", 123.0)]
+    assert not calls
+    assert not gui._bind_codex_terminal_thread("other-run", "thread/start", thread_id)
+    assert session.agent_session_id is None
+    if resume:
+        gui._handle_agent_restore_failed = mock.Mock()
+        assert not gui._bind_codex_terminal_thread(
+            "run-1", "thread/resume", "019feba2-e25e-76e1-9468-aa3997582690",
+        )
+        gui._handle_agent_restore_failed.assert_called_once_with(session)
+        assert load_task_agent_session(summary, "codex").session_id == thread_id
+        assert session.agent_session_id is None
+    method = "thread/resume" if resume else "thread/start"
+    assert not gui._bind_codex_terminal_thread("run-1", method, thread_id)
+    assert not calls
     assert not session.session_reconciliation_pending
     assert session.session_reconciliation_attempted
     assert session.session_reconciled
+    assert session.agent_session_id == thread_id
+    assert load_task_agent_run_session_id(summary, "run-1") == thread_id
     assert invalidated == [summary]
+    gui._publish_codex_approval_event.assert_called_once_with("requested", approval)
 
 
 def test_gtk_agent_session_reconciliation_bounds_failed_scans(

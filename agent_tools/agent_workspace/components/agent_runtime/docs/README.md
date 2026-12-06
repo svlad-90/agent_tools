@@ -20,3 +20,13 @@ with the desktop settings:
 `ai_agent_environment()` also exports task/session identity variables consumed
 by harness hooks, task context injection, status tracking, and task-local log
 placement.
+
+`CodexAppServerTransport` owns one private app-server shared by the embedded
+Codex windows and report delivery. Each window connects through its own Unix
+socket. The proxy matches the response to that window's `thread/start` or
+`thread/resume` request, and Agent Workspace saves the returned thread ID with
+the local window run ID. A resumed window must confirm the saved thread ID.
+Report delivery waits for this confirmation and uses Codex's
+`queue --remote --resume` command with the confirmed ID. Agent Workspace starts
+Codex in the task directory, so the first `SessionStart` hook can resolve the
+task even before the thread ID is saved.

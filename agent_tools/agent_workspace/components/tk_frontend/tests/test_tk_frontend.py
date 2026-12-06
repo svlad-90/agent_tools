@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
+from agent_tools.agent_workspace.components.settings.api import AgentModelChoices
 
 
 def test_task_table_keyboard_activation_is_ignored() -> None:
@@ -152,6 +153,54 @@ def test_tk_agent_model_and_effort_are_selected_per_agent() -> None:
     assert gui._agent_reasoning_effort("codex") == "medium"
     assert gui._agent_model("claude") == "sonnet"
     assert gui._agent_reasoning_effort("claude") == "low"
+
+
+def test_tk_codex_model_refresh_replaces_stale_deferred_launch(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample-task"
+    task_path.mkdir(parents=True)
+    summary = discover_tasks_with_context(task_path, tmp_path)
+
+    class Root:
+        def __init__(self) -> None:
+            self.callbacks: dict[str, object] = {}
+            self.cancelled: list[str] = []
+
+        def after(self, _delay: int, callback: object) -> str:
+            after_id = f"after-{len(self.callbacks) + 1}"
+            self.callbacks[after_id] = callback
+            return after_id
+
+        def after_cancel(self, after_id: str) -> None:
+            self.cancelled.append(after_id)
+
+    root = Root()
+    gui = AgentWorkspace.__new__(AgentWorkspace)
+    gui.root = root  # type: ignore[assignment]
+    gui.codex_models_refresh_done = threading.Event()
+    gui._pending_codex_model_launches = {}
+
+    gui._switch_task_agent(summary, "codex", start_if_changed=True)
+    first_callback = root.callbacks["after-1"]
+    gui._switch_task_agent(summary, "codex", start_if_changed=True)
+
+    assert root.cancelled == ["after-1"]
+    assert list(gui._pending_codex_model_launches.values())[0][1] == "after-2"
+
+    first_callback()  # type: ignore[operator]
+
+    assert len(root.callbacks) == 2
+    assert list(gui._pending_codex_model_launches.values())[0][1] == "after-2"
+
+
+def test_tk_codex_model_refresh_does_not_downgrade_authoritative_catalog() -> None:
+    gui = AgentWorkspace.__new__(AgentWorkspace)
+    authoritative = AgentModelChoices(("gpt-live",), "cli", authoritative=True)
+    gui.codex_models = authoritative
+    gui._codex_models_lock = threading.Lock()
+
+    gui._store_codex_models(AgentModelChoices(("gpt-cache",), "cache"))
+
+    assert gui.codex_models is authoritative
 
 
 def test_tk_ai_agent_button_label_reflects_resumable_session(tmp_path: Path, monkeypatch) -> None:

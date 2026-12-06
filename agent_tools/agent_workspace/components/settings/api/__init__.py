@@ -57,6 +57,7 @@ from ..src.settings import claude_settings_path
 from ..src.settings import codex_config_path
 from ..src.settings import codex_model_choices
 from ..src.settings import codex_model_choices_info
+from ..src.settings import codex_model_or_default
 from ..src.settings import load_agent_workspace_settings
 from ..src.settings import model_choices_with_current
 from ..src.settings import normalize_agent
@@ -130,6 +131,7 @@ __all__ = [
     "codex_config_path",
     "codex_model_choices",
     "codex_model_choices_info",
+    "codex_model_or_default",
     "load_agent_workspace_settings",
     "model_choices_with_current",
     "normalize_agent",

@@ -20,6 +20,12 @@ GTK restores them one at a time through the main loop when the corresponding
 setting is enabled, which is the default. Closing or resetting an agent terminal
 removes that task from the persisted open set.
 
+Diff-report feedback for Codex is submitted through the private app-server
+owned by `agent_runtime`; GTK only selects the idle task session and displays
+delivery state. Claude Code still uses terminal input because its local CLI
+does not expose an equivalent same-session transport for an already active
+interactive process.
+
 Settings includes a Profiling page for GTK runtime diagnostics. It records
 event counters for draw, size, pointer, hover, and terminal proxy events, along
 with approximate drawn area. The page can clear counters and trigger the

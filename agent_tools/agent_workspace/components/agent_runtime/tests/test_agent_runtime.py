@@ -1,9 +1,21 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import threading
+import time
+
+import pytest
 
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
+from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessageDelivery
+from agent_tools.agent_workspace.components.agent_runtime.api import CodexAppServerTransport
+from agent_tools.agent_workspace.components.agent_runtime.src import message_transport
+from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_definition_config_options
+from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_config_options
+from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_server_config_options
+from agent_tools.agent_workspace.components.settings.api import AgentModelChoices
 
 
 def _joined_pairs(command: list[str]) -> list[str]:
@@ -38,6 +50,355 @@ def test_codex_command_registers_workspace_mcp_server(tmp_path: Path) -> None:
     assert "-c mcp_servers.agent_tools_workspace.tool_timeout_sec=60" in joined_pairs
     assert "agent_tools.agent_workspace.components.workspace_mcp" in " ".join(command)
     assert str(tmp_path.resolve()) in " ".join(command)
+
+
+def test_codex_command_connects_to_requested_app_server(tmp_path: Path) -> None:
+    command = build_ai_agent_console_command(
+        tmp_path,
+        "task prompt",
+        "codex",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_remote_url="unix:///tmp/agent-workspace.sock",
+    )
+
+    assert command[:3] == [
+        "codex-bin",
+        "--remote",
+        "unix:///tmp/agent-workspace.sock",
+    ]
+    assert "--dangerously-bypass-hook-trust" in command
+    assert "-c features.hooks=true" not in _joined_pairs(command)
+    assert "-c bypass_hook_trust=true" in _joined_pairs(command)
+    assert not any("hooks.SessionStart=" in item for item in command)
+
+
+def test_codex_harness_hook_config_covers_every_supported_lifecycle_event() -> None:
+    hook_command = "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex"
+    expected_events = (
+        "SessionStart",
+        "SessionEnd",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PreCompact",
+        "PostCompact",
+        "SubagentStart",
+        "SubagentStop",
+        "Stop",
+    )
+
+    definitions = tuple(
+        f'hooks.{event}=[{{hooks=[{{type="command",command="{hook_command}"}}]}}]'
+        for event in expected_events
+    )
+    assert codex_harness_hook_definition_config_options() == definitions
+    assert codex_harness_hook_server_config_options() == (
+        "features.hooks=true",
+        *definitions,
+    )
+    assert codex_harness_hook_config_options() == (
+        "features.hooks=true",
+        "bypass_hook_trust=true",
+        *definitions,
+    )
+    assert codex_harness_hook_config_options(remote=True) == (
+        "bypass_hook_trust=true",
+    )
+
+
+def test_codex_app_server_transport_delivers_through_remote_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[list[str]] = []
+
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            self.socket_path = socket_path
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        commands.append(command)
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport.subprocess, "run", fake_run)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    config_options = codex_harness_hook_server_config_options()
+    transport = CodexAppServerTransport("codex-bin", config_options=config_options)
+
+    assert transport.start(), transport.last_error
+    remote_url = transport.remote_url
+    assert remote_url is not None
+    delivery = transport.deliver("thread-123", "Review feedback")
+    transport.close()
+
+    assert delivery.accepted
+    assert delivery.destination == "codex:thread-123"
+    expected_server_command = ["codex-bin", "app-server"]
+    for option in config_options:
+        expected_server_command.extend(["-c", option])
+    expected_server_command.extend(["--listen", remote_url])
+    assert commands[0] == expected_server_command
+    assert commands[1] == [
+        "codex-bin",
+        "queue",
+        "--remote",
+        remote_url,
+        "--thread",
+        "thread-123",
+        "--message",
+        "Review feedback",
+        "--resume",
+    ]
+
+
+def test_codex_app_server_transport_creates_thread_before_tui_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    commands: list[list[str]] = []
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        commands.append(command)
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    class FakeConnection:
+        def __init__(self, _socket_path: Path, timeout: float) -> None:
+            assert timeout == 5.0
+
+        def __enter__(self) -> "FakeConnection":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def call(self, method: str, params: dict[str, object]) -> dict[str, object]:
+            calls.append((method, params))
+            if method == "thread/start":
+                return {"result": {"thread": {"id": "thread-new"}}}
+            return {"result": {}}
+
+        def notify(self, method: str) -> None:
+            calls.append((method, {}))
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport, "_UnixWebSocketConnection", FakeConnection)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    transport = CodexAppServerTransport(
+        "codex-bin",
+        config_options=codex_harness_hook_server_config_options(),
+    )
+
+    assert transport.start(), transport.last_error
+    creation = transport.create_thread(
+        tmp_path / "tasks" / "sample",
+        model="gpt-test",
+        reasoning_effort="high",
+    )
+    transport.close()
+
+    assert creation == message_transport.CodexThreadCreation(True, thread_id="thread-new")
+    assert calls == [
+        (
+            "initialize",
+            {
+                "clientInfo": {
+                    "name": "agent-workspace",
+                    "version": "1",
+                }
+            },
+        ),
+        ("initialized", {}),
+        (
+            "thread/start",
+            {
+            "cwd": str((tmp_path / "tasks" / "sample").resolve()),
+            "config": {
+                "bypass_hook_trust": True,
+                "model_reasoning_effort": "high",
+            },
+            "model": "gpt-test",
+            },
+        ),
+    ]
+
+
+def test_codex_app_server_transport_does_not_lock_status_during_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delivery_started = threading.Event()
+    release_delivery = threading.Event()
+    server_terminated = threading.Event()
+
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+            server_terminated.set()
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    def fake_run(
+        command: list[str],
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        delivery_started.set()
+        assert release_delivery.wait(timeout=2)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport.subprocess, "run", fake_run)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    transport = CodexAppServerTransport("codex-bin")
+    assert transport.start(), transport.last_error
+
+    deliveries: list[AgentMessageDelivery] = []
+    delivery_thread = threading.Thread(
+        target=lambda: deliveries.append(
+            transport.deliver("thread-123", "Review feedback")
+        ),
+    )
+    delivery_thread.start()
+    assert delivery_started.wait(timeout=1)
+
+    before = time.monotonic()
+    assert transport.remote_url is not None
+    transport.close()
+    elapsed = time.monotonic() - before
+
+    assert not server_terminated.is_set()
+    release_delivery.set()
+    delivery_thread.join(timeout=2)
+    assert not delivery_thread.is_alive()
+    assert server_terminated.wait(timeout=2)
+    assert elapsed < 0.5
+    assert deliveries == [AgentMessageDelivery(True, destination="codex:thread-123")]
+
+
+@pytest.mark.parametrize("queue_timeout", [False, True])
+def test_codex_app_server_transport_distinguishes_accepted_and_unknown_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+    queue_timeout: bool,
+) -> None:
+    class FakeProcess:
+        returncode: int | None = None
+
+        def __init__(self, socket_path: Path) -> None:
+            socket_path.touch()
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return self.returncode or 0
+
+    def fake_popen(command: list[str], **_kwargs: object) -> FakeProcess:
+        return FakeProcess(Path(command[-1].removeprefix("unix://")))
+
+    def fake_run(
+        command: list[str],
+        **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
+        if queue_timeout:
+            raise subprocess.TimeoutExpired(command, timeout=1)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="Queued message message-id for thread thread-123.",
+            stderr="Warning: message was queued, but could not resume thread thread-123",
+        )
+
+    monkeypatch.setattr(message_transport.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(message_transport.subprocess, "run", fake_run)
+    monkeypatch.setattr(message_transport.Path, "is_socket", message_transport.Path.exists)
+    transport = CodexAppServerTransport("codex-bin")
+    assert transport.start(), transport.last_error
+
+    delivery = transport.deliver("thread-123", "Review feedback")
+    transport.close()
+
+    assert delivery.accepted is not queue_timeout
+    assert delivery.outcome_unknown is queue_timeout
+    assert delivery.destination == "codex:thread-123"
+
+
+def test_codex_app_server_transport_reports_runtime_directory_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_temporary_directory(*_args: object, **_kwargs: object) -> None:
+        raise OSError("temporary storage unavailable")
+
+    monkeypatch.setattr(
+        message_transport.tempfile,
+        "TemporaryDirectory",
+        fail_temporary_directory,
+    )
+    transport = CodexAppServerTransport("codex-bin")
+
+    assert not transport.start()
+    assert transport.last_error == "temporary storage unavailable"
 
 
 def test_codex_command_registers_limited_trusted_workspace_mcp_server(tmp_path: Path) -> None:
@@ -329,16 +690,21 @@ def test_new_ai_launch_includes_matching_model_system_prompt(tmp_path: Path) -> 
         claude_effort="low",
         codex_executable="codex-bin",
         claude_executable="claude-bin",
+        codex_models=AgentModelChoices(
+            ("gpt-5.6-sol",),
+            "test",
+            authoritative=True,
+        ),
         system_prompt="Use the shared workspace prompt.",
         model_system_prompts={
-            "gpt-5.5": "Use GPT 5.5 specific steering.",
+            "gpt-5.6-sol": "Use GPT 5.6 Sol specific steering.",
             "sonnet": "Use Sonnet steering.",
         },
     )
 
     assert "Workspace system prompt:" in launch.command[-1]
     assert "Use the shared workspace prompt." in launch.command[-1]
-    assert "Use GPT 5.5 specific steering." in launch.command[-1]
+    assert "Use GPT 5.6 Sol specific steering." in launch.command[-1]
     assert "Use Sonnet steering." not in launch.command[-1]
 
 
@@ -372,7 +738,7 @@ def test_resumed_ai_launch_uses_harness_adapter_prompt_instead_of_task_check_dum
     )
 
     assert launch.session_state.resume
-    assert launch.command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+    assert launch.command[-5:] == ["resume", "--cd", str(task), "--no-alt-screen", session_id]
     _assert_codex_low_redraw_tui_options(launch.command)
     assert all("Workspace policy is delivered by harness hooks" not in part for part in launch.command)
     assert all("front_door_bell.py" not in part for part in launch.command)
@@ -462,6 +828,39 @@ def test_codex_resume_command_does_not_override_recorded_session_model(tmp_path:
     assert command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
 
 
+def test_prepare_fresh_remote_codex_launch_uses_task_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    monkeypatch.setattr(
+        "agent_tools.agent_workspace.components.task_sessions.src.sessions.find_latest_codex_session_id",
+        lambda *_args, **_kwargs: None,
+    )
+
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model="gpt-5.6-sol",
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(("gpt-5.6-sol",), "test", authoritative=True),
+        codex_remote_url="unix:///tmp/agent-workspace.sock",
+    )
+
+    assert launch.session_state.session_id is None
+    assert launch.command[:3] == ["codex-bin", "--remote", "unix:///tmp/agent-workspace.sock"]
+    assert launch.command[-4:-1] == ["--cd", str(task), "--no-alt-screen"]
+    assert "workspace task `sample-task`" in launch.command[-1]
+    assert f'-c mcp_servers.agent_tools_workspace.env.PYTHONPATH="{tmp_path}"' in _joined_pairs(launch.command)
+
+
 def test_prepare_ai_agent_launch_command_builds_command_from_session_and_model_settings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -497,7 +896,7 @@ def test_prepare_ai_agent_launch_command_builds_command_from_session_and_model_s
     assert "--model" not in launch.command
     assert 'model_reasoning_effort="medium"' not in launch.command
     assert "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex" in " ".join(launch.command)
-    assert launch.command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+    assert launch.command[-5:] == ["resume", "--cd", str(task), "--no-alt-screen", session_id]
     _assert_codex_low_redraw_tui_options(launch.command)
     assert all("Workspace policy is delivered by harness hooks" not in part for part in launch.command)
     assert all("front_door_bell.py" not in part for part in launch.command)
@@ -542,7 +941,108 @@ def test_prepare_ai_agent_launch_command_restores_saved_model_settings(
     assert launch.model_settings.reasoning_effort == "high"
     assert "--model" not in launch.command
     assert 'model_reasoning_effort="high"' not in launch.command
-    assert launch.command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+    assert launch.command[-5:] == ["resume", "--cd", str(task), "--no-alt-screen", session_id]
+
+
+@pytest.mark.parametrize("configured_model", ["gpt-5.6-sol", "gpt-5.6-luna"])
+def test_prepare_ai_agent_launch_command_keeps_session_when_saved_codex_model_is_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_model: str,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    session_file = home / ".codex" / "sessions" / f"{session_id}.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("{}", encoding="utf-8")
+    save_task_agent_session(summary, "codex", session_id=session_id, model="gpt-5.5")
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model=configured_model,
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(
+            ("gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-luna"),
+            "test",
+            authoritative=True,
+        ),
+    )
+
+    assert launch.session_state.resume
+    assert launch.session_state.session_id == session_id
+    assert launch.model_settings.model == configured_model
+    assert launch.command[-1] == session_id
+    assert "--model" not in launch.command
+    saved_session = load_task_agent_session(summary, "codex")
+    assert saved_session.resume
+    assert saved_session.session_id == session_id
+    assert saved_session.model == "gpt-5.5"
+
+
+def test_prepare_ai_agent_launch_command_keeps_saved_codex_model_without_authoritative_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
+    session_file = home / ".codex" / "sessions" / f"{session_id}.jsonl"
+    session_file.parent.mkdir(parents=True)
+    session_file.write_text("{}", encoding="utf-8")
+    save_task_agent_session(summary, "codex", session_id=session_id, model="gpt-5.5")
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model="gpt-5.5",
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(("gpt-5.6-sol",), "fallback"),
+    )
+
+    assert launch.session_state.resume
+    assert launch.session_state.session_id == session_id
+    assert launch.model_settings.model == "gpt-5.5"
+    assert "--model" not in launch.command
+
+
+def test_prepare_fresh_codex_launch_does_not_replace_configured_model_with_catalog_head(
+    tmp_path: Path,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model="gpt-5.6-sol",
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(("gpt-6.2-sol",), "test", authoritative=True),
+    )
+
+    assert launch.model_settings.model == "gpt-5.6-sol"
+    assert launch.command[launch.command.index("--model") + 1] == "gpt-5.6-sol"
+    assert load_task_agent_session(summary, "codex").model == "gpt-5.6-sol"
 
 
 def test_codex_console_command_can_resume_session(tmp_path: Path) -> None:

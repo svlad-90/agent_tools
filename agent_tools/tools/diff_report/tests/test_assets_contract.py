@@ -7,6 +7,7 @@ from agent_tools.tools.diff_report.assets import (
     diagram_script,
     feedback_script,
     html_header,
+    review_feedback_script,
     story_script,
     theme_script,
 )
@@ -31,9 +32,10 @@ class AssetContractTests(unittest.TestCase):
         self.assertTrue(callable(story_script))
         self.assertTrue(callable(theme_script))
         self.assertTrue(callable(copy_selection_script))
+        self.assertTrue(callable(review_feedback_script))
 
     def test_header_exposes_layout_theme_and_settings_contracts(self) -> None:
-        header = html_header("A <report>")
+        header = html_header("A <report>", "review-token")
 
         expected_fragments = [
             "<title>A &lt;report&gt;</title>",
@@ -41,6 +43,8 @@ class AssetContractTests(unittest.TestCase):
             "</style>",
             "report-brand-logo",
             "<span class=\"report-brand-title\">Report</span>",
+            "data-feedback-connection-state=\"probing\"",
+            "aria-label=\"Checking feedback backend\"",
             "data-settings-modal",
             "data-theme-value=\"light\"",
             "data-text-scale-reset",
@@ -52,6 +56,104 @@ class AssetContractTests(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, header)
         self.assertNotIn(">AI</span>", header)
+
+        static_header = html_header("Static report")
+        self.assertNotIn("data-feedback-connection-state", static_header)
+
+    def test_header_embeds_report_bound_review_feedback_token(self) -> None:
+        header = html_header("Report", 'token<&"')
+
+        self.assertIn(
+            '<meta name="agent-workspace-review-feedback-token" '
+            'content="token&lt;&amp;&quot;">',
+            header,
+        )
+
+    def test_review_feedback_script_exposes_github_style_review_flow(self) -> None:
+        script = review_feedback_script()
+
+        for fragment in (
+            "review-add-button",
+            "Leave feedback for the agent...",
+            "Sending comment...",
+            "retry-draft",
+            "resizeEditorInput",
+            "/api/v1/review-feedback",
+            "report_token: tokenMeta.content",
+            "items: Array.from(drafts.values())",
+            "location.htmlFor = textarea.id",
+            "sendInFlight",
+            "/api/v1/review-threads?",
+            "/api/v1/review-thread",
+            "/api/v1/review-thread/reply",
+            "Continue this thread...",
+            "retry-thread-reply",
+            "Outdated review threads",
+            "context_before",
+            "resolve-thread",
+            "delete-thread",
+            "/api/v1/review-events?",
+            'addEventListener("report-content"',
+            "window.location.reload()",
+            "Report updated. It will refresh after pending edits are finished.",
+            "comment-selection",
+            "selectedBlocks",
+            "targetsFromPoints",
+            "is-review-range-preview",
+            "is-review-editor-target",
+            "Partially outdated",
+            "threadTargets(thread).map(targetLabel)",
+            "review_feedback_multi_target",
+            'window.addEventListener("blur", cancelDragRange)',
+            "no longer supports line ranges",
+            "Review comments",
+            "review-thread-overview-item",
+            "jump-thread",
+            "/api/v1/review-report-content?",
+            "agent-workspace-report-content-replaced",
+            "replaceOptionalReportFragment",
+            "reportFragmentsAreCompatible",
+            "captureReportViewState",
+            "restoreReportViewState",
+            "userInteractedDuringFetch",
+            "interactionController.abort()",
+        ):
+            with self.subTest(fragment=fragment):
+                self.assertIn(fragment, script)
+        self.assertNotIn("window.setInterval", script)
+
+        feedback = feedback_script()
+        self.assertIn("reviewFeedbackServerMatchesReport(result.data)", feedback)
+        self.assertIn('data.capabilities.includes("review_feedback")', feedback)
+        self.assertIn('reportPath.startsWith(`${workspacePath}/tasks/`)', feedback)
+        self.assertIn("generalResult = generalResult || result", feedback)
+        self.assertIn("window.agentWorkspaceDiffFeedbackServer = reviewResult", feedback)
+        self.assertIn("setFeedbackConnectionState", feedback)
+        self.assertIn('indicator.dataset.feedbackConnectionState === state', feedback)
+        self.assertIn('"Feedback backend connected"', feedback)
+        self.assertNotIn("Feedback backend connected on port", feedback)
+        self.assertIn('"mismatch"', feedback)
+        self.assertIn('"connected"', feedback)
+        self.assertIn('"offline"', feedback)
+
+        styles = stylesheet()
+        self.assertIn('tr[data-file] > .num:hover .review-line-actions', styles)
+        self.assertIn("review-edit-button", script)
+        self.assertIn("suggestionText", script)
+        self.assertIn('"aria-label", "Comment on selected blocks"', script)
+        self.assertIn('"aria-label", "Suggest edits for selected blocks"', script)
+        self.assertIn(".review-selection-tray", styles)
+        self.assertIn(".num.is-review-range", styles)
+        self.assertIn(".code.has-review-thread-target", styles)
+        self.assertIn(".review-thread-overview-list", styles)
+        self.assertIn(".review-nav-tree .review-thread-overview-item", styles)
+        self.assertIn(".review-thread-overview-host:empty", styles)
+        self.assertIn(".review-thread-overview-item.is-resolved", styles)
+        self.assertIn(".review-thread-overview-item.is-resolved:focus-visible", styles)
+        self.assertIn(".review-edit-button:disabled", styles)
+        self.assertIn(".diff-files { display: contents; }", styles)
+        self.assertNotIn('tr[data-file]:hover .review-add-button', styles)
+        self.assertNotIn('scrollIntoView({behavior: "smooth"', script)
 
     def test_theme_script_marks_windows_for_readability_calibration(self) -> None:
         script = theme_script()
@@ -89,6 +191,10 @@ class AssetContractTests(unittest.TestCase):
             ".settings-dialog",
             ".settings-launcher",
             ".feedback-status { min-height: 34px;",
+            ".feedback-connection-indicator.is-connected",
+            ".feedback-connection-label",
+            "body:has(.story):not(.has-pinned-story):not(.has-diagram-open) .file-header",
+            "body.has-pinned-story .file-header, body.has-diagram-open .file-header",
             "body.has-diagram-open .report-brand { z-index: 9; }",
             ".review-nav h2 { min-width: 0;",
             "overscroll-behavior: contain;",
@@ -391,7 +497,10 @@ class AssetContractTests(unittest.TestCase):
 	            "activeWrap.classList.contains(\"is-open\")",
             "function setActive(index)",
             "detailsBody.innerHTML = step.dataset.storyBodyHtml || \"\";",
-            "function initReviewNavActiveComment()",
+            "function initReviewNavActiveComment(signal, scheduleInitialUpdate)",
+            "function resetReviewNavLifecycle(scheduleInitialUpdate)",
+            "reviewNavLifecycle.abort();",
+            'document.addEventListener("agent-workspace-report-content-replaced"',
             'document.querySelectorAll(".review-comment[id][data-comment-file]")',
             ".review-nav-comments a.is-current-comment",
             "data-review-comment-link",

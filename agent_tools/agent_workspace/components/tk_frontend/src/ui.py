@@ -62,6 +62,7 @@ from ...process_runtime.api import log_agent_workspace_exception
 from ...task_sessions.api import clear_task_agent_session
 from ...task_sessions.api import clear_task_active_agent_run
 from ...settings.api import claude_model_choices_info
+from ...settings.api import AgentModelChoices
 from ...settings.api import codex_model_choices_info
 from ...task_catalog.api import discover_tasks
 from ...task_sessions.api import load_task_agent
@@ -191,6 +192,11 @@ class AgentWorkspace:
         self.theme = settings.theme
         self.default_agent = settings.default_agent
         self.default_codex_model = settings.default_codex_model
+        self.codex_models = codex_model_choices_info(use_cli=False)
+        self._codex_models_lock = threading.Lock()
+        self.codex_models_refresh_done = threading.Event()
+        self._pending_codex_model_launches: dict[Path, tuple[object, str]] = {}
+        threading.Thread(target=self._refresh_codex_models, daemon=True).start()
         self.default_codex_reasoning = settings.default_codex_reasoning
         self.default_claude_model = settings.default_claude_model
         self.default_claude_effort = settings.default_claude_effort
@@ -986,6 +992,7 @@ class AgentWorkspace:
         if codex_models is not None:
             def refresh_codex_models() -> None:
                 info = codex_model_choices_info(use_cli=True)
+                self._store_codex_models(info)
 
                 def apply_codex_models() -> None:
                     if not window.winfo_exists():
@@ -996,6 +1003,19 @@ class AgentWorkspace:
                 self.root.after(0, apply_codex_models)
 
             threading.Thread(target=refresh_codex_models, daemon=True).start()
+
+    def _refresh_codex_models(self) -> None:
+        try:
+            self._store_codex_models(codex_model_choices_info(use_cli=True))
+        finally:
+            self.codex_models_refresh_done.set()
+
+    def _store_codex_models(self, info: AgentModelChoices) -> None:
+        with self._codex_models_lock:
+            current = self.codex_models
+            if current.authoritative and not info.authoritative:
+                return
+            self.codex_models = info
 
     def _close_settings(
         self,
@@ -1258,8 +1278,43 @@ class AgentWorkspace:
             claude_effort=self.default_claude_effort,
         )
 
-    def _switch_task_agent(self, task: TaskSummary, agent: str, *, start_if_changed: bool) -> None:
+    def _switch_task_agent(
+        self,
+        task: TaskSummary,
+        agent: str,
+        *,
+        start_if_changed: bool,
+        _model_refresh_token: object | None = None,
+    ) -> None:
         agent = normalize_agent(agent)
+        task_path = task.path.resolve()
+        pending_launches = getattr(self, "_pending_codex_model_launches", None)
+        if pending_launches is None:
+            pending_launches = {}
+            self._pending_codex_model_launches = pending_launches
+        pending = pending_launches.get(task_path)
+        if _model_refresh_token is None:
+            if pending is not None:
+                self.root.after_cancel(pending[1])
+                pending_launches.pop(task_path, None)
+        elif pending is None or pending[0] is not _model_refresh_token:
+            return
+        else:
+            pending_launches.pop(task_path, None)
+        refresh_done = getattr(self, "codex_models_refresh_done", None)
+        if agent == "codex" and refresh_done is not None and not refresh_done.is_set():
+            token = _model_refresh_token or object()
+            after_id = self.root.after(
+                50,
+                lambda: self._switch_task_agent(
+                    task,
+                    agent,
+                    start_if_changed=start_if_changed,
+                    _model_refresh_token=token,
+                ),
+            )
+            pending_launches[task_path] = (token, after_id)
+            return
         current = self._running_agent_session(task)
         decision = ai_agent_switch_decision(
             agent,
@@ -1298,6 +1353,7 @@ class AgentWorkspace:
             claude_effort=self.default_claude_effort,
             codex_executable=_codex_executable(),
             claude_executable=_claude_executable(),
+            codex_models=getattr(self, "codex_models", None),
             inject_task_context=self.inject_task_context_prompt,
             system_prompt=self.system_prompt,
             model_system_prompts=self.model_system_prompts,
@@ -2478,6 +2534,9 @@ class AgentWorkspace:
     def close(self) -> None:
         if not self._confirm_close_with_running_agents():
             return
+        for _token, after_id in getattr(self, "_pending_codex_model_launches", {}).values():
+            self.root.after_cancel(after_id)
+        self._pending_codex_model_launches = {}
         self._save_settings()
         self.stop_all_consoles()
         self.root.destroy()

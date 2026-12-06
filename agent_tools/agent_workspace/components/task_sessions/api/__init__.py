@@ -42,6 +42,7 @@ from ..src.sessions import task_agent_selection_with_resumable_fallback
 from ..src.sessions import task_has_external_active_agent_run
 from ..src.sessions import task_has_valid_agent_session
 from ..src.sessions import task_needs_session_discovery
+from ..src.sessions import task_path_for_agent_session
 from ..src.sessions import task_selected_agent_has_resumable_state
 from ..src.sessions import task_state_path
 
@@ -86,6 +87,7 @@ __all__ = [
     "task_has_external_active_agent_run",
     "task_has_valid_agent_session",
     "task_needs_session_discovery",
+    "task_path_for_agent_session",
     "task_selected_agent_has_resumable_state",
     "task_state_path",
 ]

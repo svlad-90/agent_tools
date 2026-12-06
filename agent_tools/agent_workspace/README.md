@@ -79,7 +79,7 @@ Claude Code choices use configured local aliases plus `sonnet` and `opus`.
 Codex launches use `--model` and `-c model_reasoning_effort="..."`; Claude Code launches use
 `--permission-mode auto`, `--model`, and `--effort`. Empty model and effort
 values leave the agent CLI defaults in control. Initial defaults are Codex
-`gpt-5.5` with `medium` reasoning and Claude Code `sonnet` with `medium`
+`gpt-5.6-sol` with `medium` reasoning and Claude Code `sonnet` with `medium`
 effort, so new Agent Workspace installs do not silently launch Claude's
 highest-cost default model.
 Agent animations are disabled by default and can be enabled separately for
@@ -133,8 +133,12 @@ Agent Workspace can also run the local diff report feedback server used by
 HTML reports with editable draw.io diagrams. Diff reports include feedback
 probing by default; the feedback server makes the Edit control appear while it
 is available and writes saved `.drawio`/`.svg` artifacts only under
-`tasks/<task>/report/drawio/`. Render with CLI `--disable-drawio-editing` or
-MCP `enable_drawio_editing=false` for public/static artifacts that should not
+`tasks/<task>/report/drawio/`. For Codex sessions launched through Agent
+Workspace, the same local runtime mirrors pending command, file-change, and
+permission requests into the owning task's report. The report can answer the
+request while the terminal remains a fallback; only the first response is
+forwarded to Codex. Render with CLI `--disable-feedback-runtime` or
+MCP `disable_feedback_runtime=true` for public/static artifacts that should not
 probe the local feedback server.
 
 The reset-session button forgets only the selected task's selected AI-agent

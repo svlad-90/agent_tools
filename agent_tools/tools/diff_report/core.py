@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import secrets
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,7 +21,7 @@ def compact_help() -> str:
             "diff_report --repo <git_repo> --range HEAD^..HEAD --output report.html [--comments comments.json]",
             "diff_report --diff-file diff.patch --output report.html [--comments comments.json]",
             "diff_report --diff-file diff.patch --output report.html --comments comments.json --refresh-targets",
-            "diff_report --diff-file diff.patch --output report.html --comments comments.json [--disable-drawio-editing]",
+            "diff_report --diff-file diff.patch --output report.html --comments comments.json [--disable-feedback-runtime]",
             "diff_report --diff-file diff.patch --init-comments comments.json",
             "diff_report --diff-file diff.patch --findings findings.json --output-comments comments.json",
             "diff_report --diff-file diff.patch --findings findings.json --output-comments comments.json --output report.html [--compose-report diagnostics.json]",
@@ -50,7 +53,7 @@ def generate_report(
     context: int = 80,
     display_label: str | None = None,
     refresh_targets: bool = False,
-    enable_drawio_editing: bool = True,
+    enable_feedback_runtime: bool = True,
 ) -> None:
     source = load_diff_source(repo_path, rev_range, diff_file, context, display_label)
     comments = load_comments(comments_file)
@@ -68,10 +71,41 @@ def generate_report(
             base_dir=comments_output_path.parent,
             comments_file=comments_output_path,
         )
-    output_path.write_text(
-        render_html_report(title, source, rendered_comments, enable_drawio_editing=enable_drawio_editing),
-        encoding="utf-8",
+    review_feedback_token = (
+        _existing_review_feedback_token(output_path) if enable_feedback_runtime else None
     )
+    rendered_html = render_html_report(
+        title,
+        source,
+        rendered_comments,
+        enable_feedback_runtime=enable_feedback_runtime,
+        review_feedback_token=review_feedback_token,
+    )
+    _atomic_write_text(output_path, rendered_html)
+
+
+def _existing_review_feedback_token(output_path: Path) -> str | None:
+    if not output_path.is_file():
+        return None
+    match = re.search(
+        r'<meta name="agent-workspace-review-feedback-token" content="([A-Za-z0-9_-]+)">',
+        output_path.read_text(encoding="utf-8"),
+    )
+    return match.group(1) if match is not None else None
+
+
+def _atomic_write_text(output_path: Path, content: str) -> None:
+    temporary_path = output_path.with_name(
+        f".{output_path.name}.{secrets.token_hex(8)}.tmp"
+    )
+    try:
+        with temporary_path.open("x", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, output_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def generate_report_json(
@@ -80,13 +114,17 @@ def generate_report_json(
     output_path: Path,
     title: str | None = None,
     test_mode: bool = False,
-    enable_drawio_editing: bool = True,
+    enable_feedback_runtime: bool = True,
 ) -> None:
     report = load_report_json(report_file)
     if title is not None:
         report = replace(report, title=title)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        render_report_json_html(report, test_mode=test_mode, enable_drawio_editing=enable_drawio_editing),
+        render_report_json_html(
+            report,
+            test_mode=test_mode,
+            enable_feedback_runtime=enable_feedback_runtime,
+        ),
         encoding="utf-8",
     )

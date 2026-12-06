@@ -84,7 +84,7 @@ class SQLiteRuntimeTests(unittest.TestCase):
                 "--sqlite-output", str(database), "--single-html-output", str(single_html),
             ]))
 
-    def test_cli_disable_drawio_editing_omits_feedback_runtime_from_single_html(self) -> None:
+    def test_cli_disable_feedback_runtime_omits_feedback_runtime_from_single_html(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             report = root / "report.json"
@@ -96,7 +96,7 @@ class SQLiteRuntimeTests(unittest.TestCase):
             status = main([
                 "--report-json", str(report), "--output", str(html),
                 "--sqlite-output", str(database), "--single-html-output", str(single_html),
-                "--disable-drawio-editing",
+                "--disable-feedback-runtime",
             ])
 
             self.assertEqual(0, status)
