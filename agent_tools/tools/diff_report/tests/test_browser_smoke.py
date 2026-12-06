@@ -157,6 +157,17 @@ class BrowserSmokeTests(unittest.TestCase):
             }
             setup = f"""<script>
 window.__approvalPosts = [];
+window.__approval = {json.dumps(approval)};
+window.__reviewThreads = [];
+window.EventSource = class {{
+  constructor() {{
+    this.listeners = new Map();
+    window.__reviewEvents = this;
+  }}
+  addEventListener(name, callback) {{ this.listeners.set(name, callback); }}
+  close() {{}}
+  emit(name, payload) {{ this.listeners.get(name)({{data: JSON.stringify(payload)}}); }}
+}};
 window.fetch = async function (url, options) {{
   const value = String(url);
   if (value.endsWith('/api/v1/handshake')) {{
@@ -167,10 +178,10 @@ window.fetch = async function (url, options) {{
     }})}};
   }}
   if (value.includes('/api/v1/review-threads?')) {{
-    return {{ok: true, json: async () => ({{ok: true, threads: []}})}};
+    return {{ok: true, json: async () => ({{ok: true, threads: window.__reviewThreads}})}};
   }}
   if (value.includes('/api/v1/approvals?')) {{
-    return {{ok: true, json: async () => ({{ok: true, approvals: [{json.dumps(approval)}]}})}};
+    return {{ok: true, json: async () => ({{ok: true, approvals: [window.__approval]}})}};
   }}
   if (value.endsWith('/api/v1/approval/decision')) {{
     window.__approvalPosts.push(JSON.parse(options.body));
@@ -187,6 +198,34 @@ window.fetch = async function (url, options) {{
                 output,
                 r"""(async () => {
                   await new Promise(resolve => setTimeout(resolve, 80));
+                  const idlePanelHidden = !document.querySelector(".approval-request-panel");
+                  window.__reviewEvents.emit("agent-progress", {
+                    status_event: "approval-requested",
+                    approval: {...window.__approval, token: "idle-event-token", thread_id: "idle-thread"},
+                  });
+                  const idleEventHidden = !document.querySelector(".approval-request-panel, .approval-dialog");
+                  const thread = {
+                    id: "review", file: "app.py", line: 2, side: "new", status: "open",
+                    delivery_status: "delivered", destination: "codex:other-thread",
+                    processing_message_id: "comment",
+                    messages: [{id: "comment", author: "user", body: "Review this"}],
+                  };
+                  async function showThread(next) {
+                    window.__reviewThreads = [next];
+                    window.__reviewEvents.emit("review-threads");
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                  }
+                  await showThread(thread);
+                  const otherChatHidden = !document.querySelector(".approval-request-panel");
+                  await showThread({...thread, destination: "codex:thread-1", delivery_status: "queued",
+                    processing_message_id: null});
+                  const queuedOnlyHidden = !document.querySelector(".approval-request-panel");
+                  const active = {...thread, destination: "codex:thread-1"};
+                  await showThread(active);
+                  document.querySelector(".approval-details-button").click();
+                  await showThread({...active, processing_message_id: null});
+                  const finishedHidden = !document.querySelector(".approval-request-panel, .approval-dialog");
+                  await showThread(active);
                   const card = document.querySelector(".approval-card");
                   const labels = Array.from(card.querySelectorAll(".approval-action"))
                     .map(node => node.textContent);
@@ -203,6 +242,11 @@ window.fetch = async function (url, options) {{
                   dialog.querySelector(".approval-action-primary").click();
                   await new Promise(resolve => setTimeout(resolve, 0));
                   return {
+                    idlePanelHidden,
+                    idleEventHidden,
+                    otherChatHidden,
+                    queuedOnlyHidden,
+                    finishedHidden,
                     summary: summary.textContent,
                     title: title.textContent,
                     context,
@@ -218,6 +262,8 @@ window.fetch = async function (url, options) {{
             )
 
         self.assertEqual(command, result["summary"], result)
+        for key in ("idlePanelHidden", "idleEventHidden", "otherChatHidden", "queuedOnlyHidden", "finishedHidden"):
+            self.assertTrue(result[key], result)
         self.assertEqual("Command permission", result["title"], result)
         self.assertEqual(
             [["Reason", "Inspect the working tree"], ["Working directory", cwd]],

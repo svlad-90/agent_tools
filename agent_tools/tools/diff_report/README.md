@@ -218,8 +218,9 @@ source/SVG artifact paths. Saving from the embedded diagrams.net editor writes
 both the `.drawio` source and `.svg` preview back through that local feedback
 server. Use `--disable-feedback-runtime` for public/static artifacts that should
 not include local feedback-server probing. When the report belongs to a task
-with an Agent Workspace-managed Codex session, the runtime also shows pending
-command, file-change, and additional-permission requests. Decisions are scoped
+with an Agent Workspace-managed Codex session, the runtime shows pending
+command, file-change, and additional-permission requests while that session
+is processing a comment in the report. Decisions are scoped
 to the report's task and use the exact Codex JSON-RPC request; the terminal and
 report race safely, and only the first answer is accepted.
 
