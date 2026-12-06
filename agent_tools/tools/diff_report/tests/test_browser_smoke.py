@@ -140,6 +140,8 @@ class BrowserSmokeTests(unittest.TestCase):
             generate_report(output_path=output, title="Approval report", diff_file=diff_path)
             marker = "<script>\n(function () {\n  const ports = [8765, 8766, 8767, 8768, 8769];"
             document = output.read_text(encoding="utf-8")
+            cwd = "/workspace/" + "nested-task-" * 8
+            command = f"git -C  {cwd} status --short"
             approval = {
                 "token": "approval-token",
                 "method": "item/commandExecution/requestApproval",
@@ -147,8 +149,8 @@ class BrowserSmokeTests(unittest.TestCase):
                 "turn_id": "turn-1",
                 "item_id": "item-1",
                 "params": {
-                    "command": "git status --short",
-                    "cwd": "/workspace",
+                    "command": command,
+                    "cwd": cwd,
                     "reason": "Inspect the working tree",
                     "availableDecisions": ["accept", "decline", "cancel"],
                 },
@@ -189,23 +191,41 @@ window.fetch = async function (url, options) {{
                   const labels = Array.from(card.querySelectorAll(".approval-action"))
                     .map(node => node.textContent);
                   card.querySelector(".approval-details-button").click();
-                  const dialogOpen = Boolean(document.querySelector(".approval-dialog[open]"));
-                  card.querySelector(".approval-action-primary").click();
+                  const dialog = document.querySelector(".approval-dialog[open]");
+                  const title = document.getElementById(dialog.getAttribute("aria-labelledby"));
+                  const summary = dialog.querySelector("pre.approval-summary");
+                  const context = Array.from(dialog.querySelectorAll(".approval-context > div"))
+                    .map(field => [field.querySelector("dt").textContent, field.querySelector("dd").textContent]);
+                  const bounds = dialog.getBoundingClientRect();
+                  const fitsViewport = bounds.left >= 0 && bounds.right <= innerWidth
+                    && dialog.scrollWidth === dialog.clientWidth
+                    && summary.scrollWidth === summary.clientWidth;
+                  dialog.querySelector(".approval-action-primary").click();
                   await new Promise(resolve => setTimeout(resolve, 0));
                   return {
-                    summary: card.querySelector(".approval-summary").textContent,
+                    summary: summary.textContent,
+                    title: title.textContent,
+                    context,
                     labels,
-                    dialogOpen,
+                    fitsViewport,
                     posts: window.__approvalPosts,
+                    dialogClosed: !document.querySelector(".approval-dialog[open]"),
                     panelRemoved: !document.querySelector(".approval-request-panel"),
                   };
                 })()""",
                 await_promise=True,
+                viewport={"width": 360, "height": 640, "deviceScaleFactor": 1, "mobile": True},
             )
 
-        self.assertEqual("git status --short", result["summary"], result)
+        self.assertEqual(command, result["summary"], result)
+        self.assertEqual("Command permission", result["title"], result)
+        self.assertEqual(
+            [["Reason", "Inspect the working tree"], ["Working directory", cwd]],
+            result["context"],
+        )
         self.assertEqual(["Allow once", "Deny", "Deny and stop turn"], result["labels"], result)
-        self.assertTrue(result["dialogOpen"], result)
+        self.assertTrue(result["fitsViewport"], result)
+        self.assertTrue(result["dialogClosed"], result)
         self.assertTrue(result["panelRemoved"], result)
         self.assertEqual("approval-token", result["posts"][0]["approval_token"], result)
         self.assertEqual("accept", result["posts"][0]["action"], result)
@@ -601,12 +621,30 @@ window.fetch = async function (url) {
                     ".review-thread-card.is-current"
                   );
                   const renderedThread = Boolean(currentThreadNode);
+                  const threadHeader = currentThreadNode.querySelector(".review-thread-head");
+                  const activeThreadStartsExpanded = threadHeader.getAttribute("aria-expanded") === "true";
+                  threadHeader.click();
+                  const activeThreadCanCollapse = getComputedStyle(
+                    currentThreadNode.querySelector(".review-thread-messages")
+                  ).display === "none";
+                  threadHeader.click();
                   const waitingStatus = document.querySelector(
                     ".review-thread-card.is-current .review-thread-state"
                   ).textContent;
-                  const waitingStateAtConversationEnd = document.querySelector(
-                    ".review-thread-card.is-current .review-thread-messages"
-                  ).nextElementSibling.classList.contains("review-thread-state");
+                  function stateSharesActionRow(card) {
+                    const state = card.querySelector(".review-thread-actions > .review-thread-state");
+                    const button = card.querySelector(".review-thread-actions > button");
+                    if (!state || !button) {
+                      return false;
+                    }
+                    const label = state.getBoundingClientRect();
+                    const action = button.getBoundingClientRect();
+                    return label.width > 0 && label.right < action.left
+                      && label.top < action.bottom && action.top < label.bottom;
+                  }
+                  const waitingStateSharesActionRow = stateSharesActionRow(
+                    document.querySelector(".review-thread-card.is-current")
+                  );
                   const waitingStateOutsideHeader = !document.querySelector(
                     ".review-thread-card.is-current .review-thread-head .review-thread-state"
                   );
@@ -621,9 +659,9 @@ window.fetch = async function (url) {
                   const processingStatus = document.querySelector(
                     ".review-thread-card.is-current .review-thread-state"
                   ).textContent;
-                  const processingStateAtConversationEnd = document.querySelector(
-                    ".review-thread-card.is-current .review-thread-messages"
-                  ).nextElementSibling.classList.contains("review-thread-state");
+                  const processingStateSharesActionRow = stateSharesActionRow(
+                    document.querySelector(".review-thread-card.is-current")
+                  );
                   const processingSpinner = Boolean(document.querySelector(
                     ".review-thread-card.is-current .review-thread-spinner"
                   ));
@@ -648,9 +686,24 @@ window.fetch = async function (url) {
                   const answeredStatus = document.querySelector(
                     ".review-thread-card.is-current .review-thread-state"
                   ).textContent;
-                  const answeredStateAtConversationEnd = document.querySelector(
-                    ".review-thread-card.is-current .review-thread-messages"
-                  ).nextElementSibling.classList.contains("review-thread-state");
+                  const answeredCard = document.querySelector(".review-thread-card.is-current");
+                  const answeredStateSharesActionRow = stateSharesActionRow(answeredCard);
+                  const answeredHeader = answeredCard.querySelector(".review-thread-head");
+                  answeredHeader.click();
+                  const collapsedAnsweredStateHidden = getComputedStyle(
+                    answeredCard.querySelector(".review-thread-state")
+                  ).display === "none";
+                  const collapsedHeaderBounds = answeredHeader.getBoundingClientRect();
+                  const collapsedActionsBounds = answeredCard.querySelector(
+                    ".review-thread-actions"
+                  ).getBoundingClientRect();
+                  const collapsedHeaderSharesActionRow =
+                    collapsedHeaderBounds.right < collapsedActionsBounds.left
+                    && Math.abs(
+                      collapsedHeaderBounds.top + collapsedHeaderBounds.bottom
+                      - collapsedActionsBounds.top - collapsedActionsBounds.bottom
+                    ) < 2;
+                  answeredHeader.click();
                   const answeredSpinner = Boolean(document.querySelector(
                     ".review-thread-card.is-current .review-thread-spinner"
                   ));
@@ -731,12 +784,15 @@ window.fetch = async function (url) {
                   const resolvedCard = document.querySelector(
                     ".review-thread-card.is-current.is-resolved"
                   );
-                  const resolvedMessagesHidden = !resolvedCard.querySelector(
-                    ".review-thread-messages"
-                  );
-                  const resolvedStateInHeader = Boolean(resolvedCard.querySelector(
-                    ".review-thread-head .review-thread-state"
-                  ));
+                  const resolvedHeader = resolvedCard.querySelector(".review-thread-head");
+                  const resolvedMessages = resolvedCard.querySelector(".review-thread-messages");
+                  const resolvedMessagesHidden = getComputedStyle(resolvedMessages).display === "none";
+                  resolvedHeader.click();
+                  const resolvedMessagesCanExpand = resolvedHeader.getAttribute("aria-expanded") === "true"
+                    && getComputedStyle(resolvedMessages).display !== "none"
+                    && resolvedMessages.textContent.includes("Please add a regression test too.");
+                  resolvedHeader.click();
+                  const resolvedStateSharesActionRow = stateSharesActionRow(resolvedCard);
                   const resolvedActions = Array.from(resolvedCard.querySelectorAll(
                     "[data-review-action]"
                   )).map(function (item) { return item.textContent; });
@@ -827,20 +883,24 @@ window.fetch = async function (url) {
                     queuedEditorBlocked,
                     queuedStatus,
                     waitingStatus,
-                    waitingStateAtConversationEnd,
+                    waitingStateSharesActionRow,
                     waitingStateOutsideHeader,
                     waitingSpinner,
                     processingStatus,
-                    processingStateAtConversationEnd,
+                    processingStateSharesActionRow,
                     processingSpinner,
                     liveToolStatus,
                     liveProgressKeptThreadNode,
                     answeredStatus,
-                    answeredStateAtConversationEnd,
+                    answeredStateSharesActionRow,
+                    collapsedAnsweredStateHidden,
+                    collapsedHeaderSharesActionRow,
                     answeredSpinner,
                     renderedThread,
                     stableThreadNode,
                     renderedUserReply,
+                    activeThreadStartsExpanded,
+                    activeThreadCanCollapse,
                     replyCtrlJPrevented,
                     replyCtrlJInsertedLineBreak,
                     replyShiftEnterPrevented,
@@ -859,7 +919,8 @@ window.fetch = async function (url) {
                     assistantReply,
                     resolvedThread,
                     resolvedMessagesHidden,
-                    resolvedStateInHeader,
+                    resolvedMessagesCanExpand,
+                    resolvedStateSharesActionRow,
                     resolvedActions,
                     resolvedOverviewMuted,
                     missingMetadataKeepsDraft,
@@ -910,20 +971,24 @@ window.fetch = async function (url) {
         self.assertFalse(result.get("queuedEditorBlocked"), result)
         self.assertIn("automatic delivery", result.get("queuedStatus", ""))
         self.assertEqual("Waiting for agent", result.get("waitingStatus"))
-        self.assertTrue(result.get("waitingStateAtConversationEnd"), result)
+        self.assertTrue(result.get("waitingStateSharesActionRow"), result)
         self.assertTrue(result.get("waitingStateOutsideHeader"), result)
         self.assertTrue(result.get("waitingSpinner"), result)
         self.assertEqual("Agent is processing", result.get("processingStatus"))
-        self.assertTrue(result.get("processingStateAtConversationEnd"), result)
+        self.assertTrue(result.get("processingStateSharesActionRow"), result)
         self.assertTrue(result.get("processingSpinner"), result)
         self.assertEqual("Running Bash", result.get("liveToolStatus"), result)
         self.assertTrue(result.get("liveProgressKeptThreadNode"), result)
         self.assertEqual("Answered", result.get("answeredStatus"))
-        self.assertTrue(result.get("answeredStateAtConversationEnd"), result)
+        self.assertTrue(result.get("answeredStateSharesActionRow"), result)
+        self.assertTrue(result.get("collapsedAnsweredStateHidden"), result)
+        self.assertTrue(result.get("collapsedHeaderSharesActionRow"), result)
         self.assertFalse(result.get("answeredSpinner"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertFalse(result.get("stableThreadNode"), result)
         self.assertTrue(result.get("renderedUserReply"), result)
+        self.assertTrue(result.get("activeThreadStartsExpanded"), result)
+        self.assertTrue(result.get("activeThreadCanCollapse"), result)
         self.assertTrue(result.get("replyCtrlJPrevented"), result)
         self.assertTrue(result.get("replyCtrlJInsertedLineBreak"), result)
         self.assertTrue(result.get("replyShiftEnterPrevented"), result)
@@ -945,7 +1010,8 @@ window.fetch = async function (url) {
         self.assertIn("Implemented the requested guard.", result.get("assistantReply", ""))
         self.assertTrue(result.get("resolvedThread"), result)
         self.assertTrue(result.get("resolvedMessagesHidden"), result)
-        self.assertTrue(result.get("resolvedStateInHeader"), result)
+        self.assertTrue(result.get("resolvedMessagesCanExpand"), result)
+        self.assertTrue(result.get("resolvedStateSharesActionRow"), result)
         self.assertEqual(["Reopen", "Delete"], result.get("resolvedActions"), result)
         self.assertTrue(result.get("resolvedOverviewMuted"), result)
         self.assertTrue(result.get("deletedThread"), result)

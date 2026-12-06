@@ -34,6 +34,7 @@ def review_feedback_script() -> str:
   const drafts = new Map();
   const codeSuggestionDrafts = new Set();
   const threads = new Map();
+  const threadExpansion = new Map();
   const approvals = new Map();
   const agentProgress = new Map();
   const activeUserMessageByDestination = new Map();
@@ -933,19 +934,33 @@ def review_feedback_script() -> str:
     return threadTargets(thread).map(targetLabel).join(" · ");
   }
 
+  function processingThreadMessage(thread) {
+    const messages = thread.messages || [];
+    const latest = messages.length ? messages[messages.length - 1] : null;
+    if ("processing_message_id" in thread) {
+      return messages.find(message => message.id === thread.processing_message_id) || null;
+    }
+    return latest && latest.author === "user"
+      && latest.delivery_status !== "queued" && thread.delivery_status !== "queued"
+      ? latest : null;
+  }
+
   function threadProgress(thread) {
     const messages = thread.messages || [];
     const latest = messages.length ? messages[messages.length - 1] : null;
-    const queuedReply = latest
-      && latest.author === "user"
-      && latest.delivery_status === "queued";
-    if (thread.delivery_status === "queued" || queuedReply) {
+    const processing = processingThreadMessage(thread);
+    if (!processing && (thread.delivery_status === "queued" || messages.some(
+      message => message.author === "user" && message.delivery_status === "queued"
+    ))) {
       return {state: "queued", label: "Waiting for agent", busy: true};
     }
-    if (latest && latest.author === "user") {
-      const destination = latest.destination || thread.destination || "";
+    if (processing) {
+      const destination = processing.destination || thread.destination || "";
+      if (Array.from(approvals.values()).some(approval => `codex:${approval.thread_id}` === destination)) {
+        return {state: "queued", label: "Waiting for approval", busy: false};
+      }
       const activeMessageId = activeUserMessageByDestination.get(destination);
-      const live = destination && activeMessageId === latest.id
+      const live = destination && activeMessageId === processing.id
         ? agentProgress.get(destination)
         : null;
       if (live) {
@@ -963,10 +978,23 @@ def review_feedback_script() -> str:
           return {state: "processing", label: "Checking task state", busy: true};
         }
       }
+      if ((processing.delivery_status || thread.delivery_status) === "unknown") {
+        return {state: "queued", label: "Delivery unconfirmed", busy: false};
+      }
       return {state: "processing", label: "Agent is processing", busy: true};
     }
     if (latest && latest.author === "assistant") {
       return {state: "answered", label: "Answered", busy: false};
+    }
+    const delivery = latest?.delivery_status || thread.delivery_status;
+    if (delivery === "timed_out") {
+      return {state: "open", label: "Agent response timed out", busy: false};
+    }
+    if (delivery === "cancelled") {
+      return {state: "open", label: "Delivery cancelled", busy: false};
+    }
+    if (delivery === "interrupted") {
+      return {state: "open", label: "Agent session ended", busy: false};
     }
     return {state: "open", label: "Open", busy: false};
   }
@@ -1014,10 +1042,9 @@ def review_feedback_script() -> str:
 
   function refreshThreadProgress(destination) {
     for (const thread of threads.values()) {
-      const messages = thread.messages || [];
-      const latest = messages.length ? messages[messages.length - 1] : null;
-      const threadDestination = latest && latest.author === "user"
-        ? latest.destination || thread.destination || ""
+      const processing = processingThreadMessage(thread);
+      const threadDestination = processing
+        ? processing.destination || thread.destination || ""
         : "";
       if (threadDestination !== destination) {
         continue;
@@ -1045,18 +1072,17 @@ def review_feedback_script() -> str:
   function synchronizeActiveUserMessages(nextThreads) {
     const nextActive = new Map();
     for (const thread of nextThreads) {
-      const messages = thread.messages || [];
-      const latest = messages.length ? messages[messages.length - 1] : null;
-      if (!latest || latest.author !== "user") {
+      const processing = processingThreadMessage(thread);
+      if (!processing) {
         continue;
       }
-      const destination = latest.destination || thread.destination || "";
+      const destination = processing.destination || thread.destination || "";
       if (!destination) {
         continue;
       }
       const previous = nextActive.get(destination);
-      if (!previous || String(previous.created_at || "") <= String(latest.created_at || "")) {
-        nextActive.set(destination, latest);
+      if (!previous || String(previous.created_at || "") <= String(processing.created_at || "")) {
+        nextActive.set(destination, processing);
       }
     }
     for (const [destination, message] of nextActive) {
@@ -1097,7 +1123,8 @@ def review_feedback_script() -> str:
     card.dataset.reviewThreadId = thread.id;
     card.id = `review-thread-${thread.id}`;
     card.tabIndex = -1;
-    const head = document.createElement("div");
+    const head = document.createElement("button");
+    head.type = "button";
     head.className = "review-thread-head";
     const location = document.createElement("strong");
     location.textContent = `${threadPositionLabel(positionState)} · ${threadLocationLabel(thread)}`;
@@ -1109,19 +1136,44 @@ def review_feedback_script() -> str:
     head.append(location);
     const messages = document.createElement("div");
     messages.className = "review-thread-messages";
+    messages.id = `${card.id}-messages`;
+    head.setAttribute("aria-controls", messages.id);
+    const savedExpansion = threadExpansion.get(thread.id);
+    let expanded = savedExpansion?.status === thread.status
+      ? savedExpansion.expanded
+      : thread.status !== "resolved";
+    function showMessages() {
+      head.setAttribute("aria-expanded", String(expanded));
+      card.classList.toggle("is-collapsed", !expanded);
+    }
+    head.addEventListener("click", function () {
+      expanded = !expanded;
+      threadExpansion.set(thread.id, {status: thread.status, expanded});
+      showMessages();
+    });
+    showMessages();
     for (const message of thread.messages || []) {
       const item = document.createElement("div");
       item.className = `review-thread-message is-${message.author}`;
       const author = document.createElement("strong");
-      const delivery = message.author === "user" && message.delivery_status === "queued"
-        ? " · queued"
-        : "";
+      const deliveryStatus = message.delivery_status || (
+        message === thread.messages[0] && message.author === "user" ? thread.delivery_status : ""
+      );
+      const delivery = message.author === "user" ? ({
+        queued: " · queued",
+        timed_out: " · timed out",
+        cancelled: " · cancelled",
+        interrupted: " · interrupted",
+        unknown: " · delivery unconfirmed",
+      }[deliveryStatus] || "") : "";
       author.textContent = `${message.author === "assistant" ? "AI" : "You"}${delivery}`;
       const body = document.createElement("div");
       body.textContent = message.body;
       item.append(author, body);
       item._reviewMessage = message;
-      if (message.author === "user" && message.delivery_status === "queued") {
+      if (thread.status === "open" && message.author === "user"
+          && (message.delivery_status === "queued"
+            || ["timed_out", "cancelled", "interrupted"].includes(deliveryStatus))) {
         const retry = makeButton("Retry", "review-link", "retry-thread-reply");
         retry.dataset.reviewThreadId = thread.id;
         item.append(retry);
@@ -1149,15 +1201,12 @@ def review_feedback_script() -> str:
       "aria-label",
       `Delete review thread at ${thread.file}:${thread.line}`
     );
-    if (thread.status === "resolved") {
-      head.append(state);
-      actions.append(stateButton, remove);
-      card.append(head, actions);
-    } else {
-      state.classList.add("is-thread-footer");
-      actions.append(reply, stateButton, remove);
-      card.append(head, messages, state, actions);
+    actions.append(state);
+    if (thread.status !== "resolved") {
+      actions.append(reply);
     }
+    actions.append(stateButton, remove);
+    card.append(head, messages, actions);
     if (thread.status !== "resolved" && threadReplyDrafts.has(thread.id)) {
       appendThreadReplyEditor(card, thread.id);
     }
@@ -1321,6 +1370,11 @@ def review_feedback_script() -> str:
       }
       threadsPayloadSignature = nextSignature;
       synchronizeActiveUserMessages(result.threads || []);
+      for (const thread of result.threads || []) {
+        if (threadExpansion.get(thread.id)?.status !== thread.status) {
+          threadExpansion.delete(thread.id);
+        }
+      }
       threads.clear();
       for (const thread of result.threads || []) {
         threads.set(thread.id, thread);
@@ -1441,7 +1495,7 @@ def review_feedback_script() -> str:
     for (const choice of approvalChoices(approval)) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = choice === "accept" || choice === "acceptForSession"
+      button.className = choice === "accept"
         ? "approval-action approval-action-primary"
         : "approval-action";
       button.textContent = approvalChoiceLabel(choice);
@@ -1455,38 +1509,58 @@ def review_feedback_script() -> str:
   }
 
   function approvalDetails(approval, compact) {
+    const isCommand = approval.method === "item/commandExecution/requestApproval";
     const container = document.createElement("div");
     container.className = compact ? "approval-card" : "approval-dialog-content";
     const title = document.createElement(compact ? "strong" : "h2");
     title.textContent = approvalMethodLabel(approval.method);
-    const summary = document.createElement("pre");
-    summary.className = "approval-summary";
+    if (!compact) {
+      title.id = "approval-dialog-title";
+    }
+    const body = document.createElement("div");
+    body.className = "approval-body";
+    const summary = document.createElement(isCommand ? "pre" : "p");
+    summary.className = isCommand ? "approval-summary approval-code" : "approval-summary";
     summary.textContent = approvalSummary(approval);
-    container.append(title, summary);
+    if (isCommand && !compact) {
+      const label = document.createElement("div");
+      label.className = "approval-field-label";
+      label.textContent = "Command";
+      body.append(label);
+    }
+    body.append(summary);
     if (!compact) {
       const params = approval.params || {};
       const context = document.createElement("dl");
       context.className = "approval-context";
-      for (const [label, value] of [
-        ["Reason", params.reason],
-        ["Working directory", params.cwd],
-        ["Requested permissions", params.permissions],
-        ["Additional permissions", params.additionalPermissions],
+      for (const [label, value, monospace] of [
+        ["Reason", !isCommand && summary.textContent === params.reason ? null : params.reason, false],
+        ["Working directory", params.cwd, true],
+        ["Requested permissions", params.permissions, true],
+        ["Additional permissions", params.additionalPermissions, true],
       ]) {
         if (value === undefined || value === null || value === "") {
           continue;
         }
+        const field = document.createElement("div");
         const term = document.createElement("dt");
+        term.className = "approval-field-label";
         term.textContent = label;
         const detail = document.createElement("dd");
+        if (monospace) {
+          detail.className = "approval-value-code";
+        }
         detail.textContent = typeof value === "string"
           ? value
           : JSON.stringify(value, null, 2);
-        context.append(term, detail);
+        field.append(term, detail);
+        context.append(field);
       }
-      container.append(context);
+      if (context.childElementCount) {
+        body.append(context);
+      }
     }
-    container.append(approvalActions(approval));
+    container.append(title, body, approvalActions(approval));
     return container;
   }
 
@@ -1503,6 +1577,7 @@ def review_feedback_script() -> str:
     closeApprovalDialog();
     const dialog = document.createElement("dialog");
     dialog.className = "approval-dialog";
+    dialog.setAttribute("aria-labelledby", "approval-dialog-title");
     dialog.dataset.approvalToken = approval.token;
     const close = document.createElement("button");
     close.type = "button";
@@ -1522,6 +1597,9 @@ def review_feedback_script() -> str:
 
   function renderApprovals() {
     document.querySelectorAll(".approval-request-panel").forEach((node) => node.remove());
+    for (const destination of activeUserMessageByDestination.keys()) {
+      refreshThreadProgress(destination);
+    }
     if (!approvals.size) {
       return;
     }
@@ -1911,7 +1989,7 @@ def review_feedback_script() -> str:
     }
   }
 
-  async function updateThread(threadId, action) {
+  async function updateThread(threadId, action, messageId) {
     const server = feedbackServer();
     if (!server || threadMutationInFlight || reportContentSwapInFlight) {
       return;
@@ -1928,6 +2006,7 @@ def review_feedback_script() -> str:
           body: JSON.stringify({
             id: threadId,
             action,
+            message_id: messageId,
             report: window.location.href,
             report_token: tokenMeta.content,
           }),
@@ -1937,7 +2016,10 @@ def review_feedback_script() -> str:
       if (!response.ok) {
         throw new Error(result.error || `HTTP ${response.status}`);
       }
-      if (action === "delete") {
+      if (action === "retry") {
+        setStatus(result.queued ? "Review request queued" : "Review request is already being handled");
+        threadReloadRequested = true;
+      } else if (action === "delete") {
         threads.delete(threadId);
       } else {
         const thread = threads.get(threadId);
@@ -1989,14 +2071,19 @@ def review_feedback_script() -> str:
 
   function openThreadReply(button) {
     const card = button.closest(".review-thread-card");
-    if (!card || card.querySelector(".review-thread-reply")) {
+    if (!card) {
       return;
+    }
+    if (card.classList.contains("is-collapsed")) {
+      card.querySelector(".review-thread-head").click();
     }
     const threadId = button.dataset.reviewThreadId;
     if (!threadReplyDrafts.has(threadId)) {
       threadReplyDrafts.set(threadId, {id: newSubmissionId(), body: ""});
     }
-    appendThreadReplyEditor(card, threadId);
+    if (!card.querySelector(".review-thread-reply")) {
+      appendThreadReplyEditor(card, threadId);
+    }
     card.querySelector(".review-thread-reply-input").focus();
   }
 
@@ -2028,9 +2115,14 @@ def review_feedback_script() -> str:
         throw new Error(result.error || `HTTP ${response.status}`);
       }
       setStatus(
-        result.status === "delivered"
-          ? "Thread reply sent"
-          : "Agent is not safely idle. Reply queued; use Retry later.",
+        {
+          delivered: "Thread reply sent",
+          queued: "Agent is not safely idle. Reply queued; use Retry later.",
+          cancelled: "Reply delivery cancelled. Reopen the thread to retry.",
+          timed_out: "Agent response timed out. Use Retry to send again.",
+          interrupted: "Agent session ended. Use Retry to send again.",
+          unknown: "Delivery unconfirmed. Waiting for the agent to respond.",
+        }[result.status] || "Thread reply saved",
         false
       );
       const activeDraft = threadReplyDrafts.get(threadId);
@@ -2184,14 +2276,19 @@ def review_feedback_script() -> str:
       if (!response.ok) {
         throw new Error(result.error || `HTTP ${response.status}`);
       }
-      if (result.status === "delivered") {
+      if (result.status === "delivered" || result.status === "unknown") {
         drafts.clear();
         codeSuggestionDrafts.clear();
         submissionId = null;
         submissionQueued = false;
         removeRenderedDrafts();
         renderThreads();
-        setStatus("Comment sent to the agent", false);
+        setStatus(
+          result.status === "delivered"
+            ? "Comment sent to the agent"
+            : "Delivery unconfirmed. Waiting for the agent to respond.",
+          false
+        );
       } else {
         if (automaticDelivery) {
           drafts.clear();
@@ -2353,7 +2450,13 @@ def review_feedback_script() -> str:
       sendThreadReply(button.dataset.reviewThreadId, draft.id, body);
     } else if (action === "retry-thread-reply") {
       const message = button.closest(".review-thread-message")._reviewMessage;
-      sendThreadReply(button.dataset.reviewThreadId, message.id, message.body);
+      if (message.delivery_status === "queued") {
+        sendThreadReply(button.dataset.reviewThreadId, message.id, message.body);
+      } else {
+        updateThread(
+          button.dataset.reviewThreadId, "retry", message.delivery_status ? message.id : undefined,
+        );
+      }
     } else if (action === "jump-thread") {
       const card = document.getElementById(`review-thread-${button.dataset.reviewThreadId}`);
       if (card) {

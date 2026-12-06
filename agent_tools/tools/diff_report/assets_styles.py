@@ -328,9 +328,16 @@ def stylesheet() -> str:
     .review-nav-tree .review-thread-overview-item { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 7px 8px; font-size: 12px; }
     .review-nav-tree .review-thread-overview-status { justify-content: flex-start; }
     .review-nav-tree .review-thread-overview-preview { display: -webkit-box; overflow: hidden; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
-    .review-thread-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; color: var(--link); font-size: 13px; }
+    .review-thread-head { display: flex; align-items: center; gap: 8px; width: 100%; margin-bottom: 8px; padding: 2px 0; border: 0; border-radius: 4px; background: transparent; color: var(--link); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+    .review-thread-head::before { content: ""; flex: 0 0 6px; height: 6px; margin: 0 3px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); }
+    .review-thread-head[aria-expanded="true"]::before { transform: rotate(45deg); }
+    .review-thread-head:hover { background: var(--button-hover-bg); }
+    .review-thread-head:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+    .review-thread-head strong { min-width: 0; overflow-wrap: anywhere; }
+    .review-thread-card.is-collapsed .review-thread-messages, .review-thread-card.is-collapsed .review-thread-reply { display: none; }
     .review-thread-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-weight: 750; }
-    .review-thread-state.is-thread-footer { display: flex; justify-content: flex-end; margin-top: 8px; }
+    .review-thread-actions .review-thread-state { min-width: 0; margin-right: auto; overflow-wrap: anywhere; }
+    .review-thread-card.is-collapsed:not(.is-resolved) .review-thread-state { display: none; }
     .review-thread-state.is-processing { color: var(--link); }
     .review-thread-spinner { width: 11px; height: 11px; box-sizing: border-box; border: 2px solid color-mix(in srgb, currentColor 28%, transparent); border-top-color: currentColor; border-radius: 50%; animation: review-thread-spin .8s linear infinite; }
     @keyframes review-thread-spin { to { transform: rotate(360deg); } }
@@ -341,11 +348,17 @@ def stylesheet() -> str:
     .review-thread-reply { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
     .review-thread-reply-input { display: block; box-sizing: border-box; width: 100%; min-height: 72px; resize: vertical; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: 14px/1.45 var(--font-stack); }
     .review-thread-reply-input:focus { border-color: var(--link); outline: 2px solid color-mix(in srgb, var(--link) 22%, transparent); }
-    .review-thread-actions { display: flex; justify-content: flex-end; gap: 4px; margin-top: 8px; }
+    .review-thread-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; margin-top: 8px; }
+    .review-thread-card.is-collapsed { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+    .review-thread-card.is-collapsed .review-thread-head,
+    .review-thread-card.is-collapsed .review-thread-actions { margin: 0; }
     .review-outdated-panel { display: grid; gap: 8px; }
     .review-outdated-panel .review-thread-card { margin: 0; }
     .review-link { margin-left: 10px; padding: 3px; border: 0; background: transparent; color: var(--link); }
-    .review-link-danger { color: var(--danger); }
+    .review-link-danger { color: var(--stat-del); }
+    .review-thread-actions .review-link-danger { padding: 3px 8px; border: 1px solid color-mix(in srgb, var(--stat-del) 55%, var(--border)); border-radius: 6px; background: color-mix(in srgb, var(--del-bg) 55%, var(--panel)); color: color-mix(in srgb, var(--stat-del) 82%, var(--text)); }
+    .review-thread-actions .review-link-danger:hover { border-color: var(--stat-del); background: var(--del-bg); }
+    .review-thread-actions .review-link-danger:focus-visible { outline: 2px solid var(--stat-del); outline-offset: 2px; }
     .review-selection-tray { position: fixed; z-index: 1051; right: 24px; bottom: 92px; display: flex; align-items: center; gap: 8px; max-width: calc(100vw - 32px); padding: 10px 12px; border: 1px solid var(--link); border-radius: 8px; background: var(--panel); color: var(--text); box-shadow: 0 12px 36px var(--shadow); font-family: var(--font-stack); }
     .review-selection-tray[hidden] { display: none; }
     .review-selection-summary { margin-right: 4px; font-size: 13px; }
@@ -353,23 +366,37 @@ def stylesheet() -> str:
     .review-submit-tray[hidden] { display: none; }
     .review-submit-status { color: var(--muted); font-size: 13px; }
     .review-submit-status.is-error { color: var(--danger); }
-    .approval-request-panel { position: fixed; z-index: 1090; top: 20px; right: 20px; display: grid; gap: 10px; width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 40px); overflow: auto; font-family: var(--font-stack); }
-    .approval-card, .approval-dialog-content { padding: 14px; border: 2px solid var(--comment-border); border-radius: 9px; background: var(--panel); color: var(--text); box-shadow: 0 16px 42px var(--shadow); }
-    .approval-card { display: grid; gap: 9px; }
-    .approval-summary { max-height: 160px; margin: 0; padding: 9px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: 600 12px/1.45 ui-monospace, "Cascadia Mono", "Liberation Mono", monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-    .approval-actions { display: flex; flex-wrap: wrap; gap: 7px; }
-    .approval-action, .approval-details-button, .approval-dialog-close { min-height: 32px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); cursor: pointer; font: 750 12px/1.2 var(--font-stack); }
-    .approval-action-primary { border-color: var(--link); background: var(--link); color: #fff; }
+    .approval-request-panel { position: fixed; z-index: 1090; top: 16px; right: 16px; display: grid; gap: 10px; width: min(440px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; }
+    .approval-card, .approval-dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); font: 15px/1.5 var(--font-stack); }
+    .approval-card { display: grid; gap: 10px; padding: 14px; }
+    .approval-body { min-width: 0; }
+    .approval-summary, .approval-context dd { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .approval-card .approval-summary { max-height: 10em; overflow: auto; }
+    .approval-code, .approval-value-code { font: 13px/1.55 var(--code-font-stack); }
+    .approval-code { max-height: 10em; padding: 12px; overflow: auto; border: 1px solid var(--meta-border); border-radius: 8px; background: var(--code-bg); }
+    .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .approval-action, .approval-details-button, .approval-dialog-close {
+      min-height: 36px; padding: 7px 12px; border: 1px solid var(--border); border-radius: 7px;
+      background: var(--button-bg); color: var(--text); cursor: pointer; font: 600 13px/1.25 var(--font-stack);
+    }
+    .approval-action:enabled:hover, .approval-details-button:hover, .approval-dialog-close:hover { background: var(--button-hover-bg); }
+    .approval-action:focus-visible, .approval-details-button:focus-visible, .approval-dialog-close:focus-visible, .approval-code:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+    .approval-action-primary { border-color: transparent; background: color-mix(in srgb, var(--link) 76%, black); color: #fff; }
+    .approval-action-primary:enabled:hover { background: color-mix(in srgb, var(--link) 66%, black); }
     .approval-action:disabled { cursor: wait; opacity: .58; }
     .approval-details-button { justify-self: start; color: var(--link); }
-    .approval-dialog { width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; border: 0; border-radius: 10px; background: transparent; color: var(--text); }
-    .approval-dialog::backdrop { background: rgb(0 0 0 / .58); backdrop-filter: blur(2px); }
-    .approval-dialog-content { position: relative; display: grid; gap: 13px; max-height: calc(100vh - 60px); overflow: auto; padding: 20px; }
-    .approval-dialog-content h2 { margin: 0; padding-right: 36px; }
-    .approval-dialog-close { position: absolute; z-index: 1; top: 10px; right: 10px; width: 34px; padding: 0; font-size: 22px; }
-    .approval-context { display: grid; grid-template-columns: minmax(120px, auto) minmax(0, 1fr); gap: 7px 12px; margin: 0; }
-    .approval-context dt { color: var(--muted); font-weight: 800; }
-    .approval-context dd { min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .approval-dialog { width: min(640px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 0; box-shadow: 0 20px 56px var(--shadow); }
+    .approval-dialog::backdrop { background: var(--overlay-bg); backdrop-filter: blur(3px); }
+    .approval-dialog-content { --approval-gutter: clamp(14px, 4vw, 24px); }
+    .approval-dialog-content h2 { margin: 0; padding: 20px calc(var(--approval-gutter) + 42px) 16px var(--approval-gutter); font-size: 20px; font-weight: 650; }
+    .approval-dialog-close {
+      position: absolute; top: 12px; right: 12px; width: 36px; padding: 0; border-color: transparent;
+      background: transparent; color: var(--meta-label); font-size: 22px; font-weight: 400;
+    }
+    .approval-dialog-content .approval-body { padding: 0 var(--approval-gutter) 20px; }
+    .approval-field-label { margin-bottom: 4px; color: var(--meta-label); font-size: 12px; font-weight: 650; }
+    .approval-context { display: grid; gap: 12px; margin: 14px 0 0; }
+    .approval-dialog-content .approval-actions { justify-content: flex-end; padding: 12px var(--approval-gutter); border-top: 1px solid var(--border); background: var(--meta-panel); }
     .settings-scale-controls { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; gap: 8px; align-items: center; }
     .settings-scale-value { display: inline-flex; align-items: center; justify-content: center; min-width: 0; height: 34px; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--text); font: 700 14px/1 var(--code-font-stack); }
     .settings-scale-button { display: inline-flex; align-items: center; justify-content: center; width: 40px; height: 34px; padding: 0; border: 1px solid var(--border); border-radius: 6px; background: var(--button-bg); color: var(--link); cursor: pointer; font: 800 18px/1 var(--code-font-stack); }

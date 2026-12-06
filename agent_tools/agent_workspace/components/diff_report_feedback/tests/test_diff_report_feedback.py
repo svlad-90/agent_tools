@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import threading
@@ -342,7 +343,7 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
         other_report = tmp_path / "tasks" / "other" / "report" / "diff" / "review.html"
         other_report.parent.mkdir(parents=True)
         other_report.write_text(_report_html("other-secret"), encoding="utf-8")
-        other_response = _json_post(
+        _json_post(
             f"{handle.base_url}/api/v1/review-feedback",
             {
                 **payload,
@@ -351,15 +352,9 @@ def test_diff_report_feedback_server_queues_review_feedback_for_resolved_task(tm
             },
             expected_status=202,
         )
-        other_queue = tmp_path / other_response["queue"]
     finally:
         handle.stop()
 
-    for database in (queue, other_queue):
-        with sqlite3.connect(database) as connection:
-            connection.execute(
-                "UPDATE submissions SET delivery_status = 'accepted'"
-            )
     malformed = tmp_path / "tasks" / "broken" / "report" / "diff" / "review-feedback.sqlite3"
     malformed.parent.mkdir(parents=True)
     malformed.write_bytes(b"not a sqlite database")
@@ -601,6 +596,9 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             expected_status=200,
         )
         thread_id = submitted["thread_ids"][0]
+        review_feedback_module.append_review_thread_reply(
+            report.parents[2], thread_id, "The original behavior is preserved.",
+        )
         message_id = str(uuid.uuid4())
         payload = {
             "id": message_id,
@@ -644,9 +642,10 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
         messages = listed["threads"][0]["messages"]
         assert [message["body"] for message in messages] == [
             "Please preserve this behavior.",
+            "The original behavior is preserved.",
             "Can you also add a regression test?",
         ]
-        assert messages[1]["delivery_status"] == "delivered"
+        assert messages[2]["delivery_status"] == "delivered"
     finally:
         handle.stop()
 
@@ -812,6 +811,413 @@ def test_diff_report_feedback_server_persists_multiple_target_blocks(tmp_path: P
         assert "Block 2 code:" in prompt
     finally:
         handle.stop()
+
+
+def test_review_report_reload_expires_delivery_without_resending_it(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    seen = []
+
+    def deliver(request):
+        seen.append(request.submission_id)
+        return ReviewFeedbackDelivery("delivered", "codex:thread")
+
+    handle = start_diff_report_feedback_server(tmp_path, port=0, review_feedback_sink=deliver)
+    try:
+        submission_id = str(uuid.uuid4())
+        report_args = {"report": report.as_uri(), "report_token": "report-secret"}
+        _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {**report_args, "id": submission_id, "items": [
+                {"file": "app.py", "line": 1, "side": "new", "text": "Comment."},
+            ]},
+            expected_status=200,
+        )
+        with sqlite3.connect(report.parent / review_feedback_module.REVIEW_FEEDBACK_DATABASE_FILE) as db:
+            db.execute("UPDATE review_delivery_queue SET attempt_at = '2000-01-01T00:00:00+00:00'")
+        response = _json_get(f"{handle.base_url}/api/v1/review-threads?{urllib.parse.urlencode(report_args)}")
+        (thread,) = response["threads"]
+        assert thread["delivery_status"] == "timed_out"
+        assert thread["processing_message_id"] is None
+        assert seen == [submission_id]
+        result = _json_patch(
+            f"{handle.base_url}/api/v1/review-thread",
+            {**report_args, "id": thread["id"], "action": "retry"},
+            expected_status=200,
+        )
+        assert result["queued"] is True
+        _wait_until(lambda: seen == [submission_id, submission_id])
+    finally:
+        handle.stop()
+
+
+@pytest.mark.parametrize("outcome", ["timed_out", "interrupted"])
+def test_review_failure_releases_queue_and_retry_keeps_request_id(tmp_path: Path, outcome: str) -> None:
+    feedback = review_feedback_module
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission = feedback.review_feedback_submission(
+        tmp_path,
+        {
+            "id": str(uuid.uuid4()),
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [{"file": "app.py", "line": 1, "side": "new", "text": "First comment."}],
+        },
+    )
+    _, initial = feedback.accept_review_feedback_submission(submission)
+    assert initial is None
+    destination = "codex:thread"
+    feedback.complete_review_feedback_request(submission, ReviewFeedbackDelivery("delivered", destination))
+    (thread_id,) = feedback.review_feedback_thread_ids(submission)
+    followup, pending = feedback.accept_user_review_thread_reply(
+        tmp_path, report.as_uri(), "report-secret", thread_id, str(uuid.uuid4()), "Next question.",
+    )
+    assert pending is not None and pending.status == "queued"
+    now = datetime.now(timezone.utc) + timedelta(minutes=16)
+
+    def expire(*, activity=None, waiting=None, ended=None):
+        feedback.expire_review_delivery(
+            submission.task_path, submission.report, now=now,
+            activity=activity or {}, waiting_for_approval=waiting or set(), ended_sessions=ended,
+        )
+
+    expire(activity={destination: now})
+    expire(waiting={destination})
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    assert threads[0]["processing_message_id"] is not None
+    expire(ended={destination: now} if outcome == "interrupted" else None)
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    assert threads[0]["delivery_status"] == outcome
+    assert threads[0]["processing_message_id"] is None
+
+    retry = feedback.retry_review_delivery(tmp_path, report.as_uri(), "report-secret", thread_id, None)
+    assert isinstance(retry, feedback.ReviewFeedbackSubmission)
+    assert retry.submission_id == submission.submission_id
+    assert feedback.retry_review_delivery(tmp_path, report.as_uri(), "report-secret", thread_id, None) is None
+    assert feedback.claim_queued_review_feedback_request(retry).status == "queued"
+    assert feedback.claim_queued_review_feedback_request(followup) is None
+    feedback.complete_review_feedback_request(followup, ReviewFeedbackDelivery("delivered", destination))
+    feedback.append_review_thread_reply(
+        submission.task_path, thread_id, "Answered the follow-up.",
+        feedback._review_assistant_reply_id(thread_id, f"message:{followup.message_id}"),
+    )
+    assert feedback.claim_queued_review_feedback_request(retry) is None
+    assert feedback.prepare_review_feedback_for_delivery(retry) is not None
+
+
+def test_review_reply_cancelled_on_resolve_can_be_retried_after_reopen(tmp_path: Path) -> None:
+    feedback = review_feedback_module
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission = feedback.review_feedback_submission(
+        tmp_path,
+        {
+            "id": str(uuid.uuid4()),
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [
+                {"file": "app.py", "line": i, "side": "new", "text": "Comment."}
+                for i in (1, 2)
+            ],
+        },
+    )
+    feedback.accept_review_feedback_submission(submission)
+    feedback.complete_review_feedback_request(submission, ReviewFeedbackDelivery("delivered", "codex:thread"))
+    thread_id, other_id = feedback.review_feedback_thread_ids(submission)
+    followup, pending = feedback.accept_user_review_thread_reply(
+        tmp_path, report.as_uri(), "report-secret", thread_id, str(uuid.uuid4()), "Follow-up.",
+    )
+    assert pending is not None and pending.status == "queued"
+    feedback.update_review_thread(tmp_path, report.as_uri(), "report-secret", thread_id, "resolve")
+    assert feedback.claim_queued_review_feedback_request(followup).status == "cancelled"
+    with pytest.raises(feedback.ReviewThreadNotFoundError):
+        feedback.retry_review_delivery(
+            tmp_path, report.as_uri(), "report-secret", thread_id, followup.message_id,
+        )
+    feedback.update_review_thread(tmp_path, report.as_uri(), "report-secret", thread_id, "reopen")
+    retry = feedback.retry_review_delivery(
+        tmp_path, report.as_uri(), "report-secret", thread_id, followup.message_id,
+    )
+    assert isinstance(retry, feedback.ReviewThreadReply)
+    assert retry.message_id == followup.message_id
+    assert feedback.claim_queued_review_feedback_request(retry).status == "queued"
+    feedback.append_review_thread_reply(submission.task_path, thread_id, "First answer.")
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    processing = {thread["id"]: thread["processing_message_id"] for thread in threads}
+    assert processing[thread_id] is None
+    assert processing[other_id] is not None
+    feedback.append_review_thread_reply(submission.task_path, other_id, "Second answer.")
+    assert feedback.claim_queued_review_feedback_request(retry) is None
+
+
+@pytest.mark.parametrize("before_restart", ["accepted", "delivered", "unknown"])
+def test_review_feedback_does_not_replay_active_reply_on_restart(
+    tmp_path: Path,
+    before_restart: str,
+) -> None:
+    feedback = review_feedback_module
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission = feedback.review_feedback_submission(
+        tmp_path,
+        {
+            "id": str(uuid.uuid4()),
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [{"file": "app.py", "line": 1, "side": "new", "text": "First comment."}],
+        },
+    )
+    feedback.accept_review_feedback_submission(submission)
+    feedback.complete_review_feedback_submission(submission, ReviewFeedbackDelivery("delivered", "codex:thread"))
+    (thread_id,) = feedback.review_feedback_thread_ids(submission)
+    feedback.append_review_thread_reply(submission.task_path, thread_id, "First answer.")
+    reply, pending = feedback.accept_user_review_thread_reply(
+        tmp_path, report.as_uri(), "report-secret", thread_id, str(uuid.uuid4()), "Follow-up.",
+    )
+    assert pending is None
+    if before_restart != "accepted":
+        feedback.complete_review_feedback_request(reply, ReviewFeedbackDelivery(before_restart, "codex:thread"))
+
+    recovered = feedback.queued_review_feedback_requests(tmp_path, "9999")
+
+    assert not recovered
+    expected_status = "unknown" if before_restart == "accepted" else before_restart
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    assert threads[0]["processing_message_id"] == reply.message_id
+    assert threads[0]["messages"][-1]["delivery_status"] == expected_status
+    assert feedback.claim_queued_review_feedback_request(reply).status == expected_status
+    feedback.append_review_thread_reply(
+        submission.task_path, thread_id, "Follow-up answered.",
+        feedback._review_assistant_reply_id(thread_id, f"message:{reply.message_id}"),
+    )
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    assert threads[0]["processing_message_id"] is None
+
+
+@pytest.mark.parametrize("dispatch_status", ["delivered", "unknown"])
+def test_review_feedback_repeated_post_sends_only_unanswered_items_in_a_batch(
+    tmp_path: Path,
+    dispatch_status: str,
+) -> None:
+    feedback = review_feedback_module
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    payload = {
+        "id": str(uuid.uuid4()),
+        "report": report.as_uri(),
+        "report_token": "report-secret",
+        "items": [
+            {"file": "app.py", "line": 1, "side": "new", "text": "Already answered."},
+            {"file": "app.py", "line": 2, "side": "new", "text": "Still needs an answer."},
+        ],
+    }
+    submission = feedback.review_feedback_submission(tmp_path, payload)
+    _, initial = feedback.accept_review_feedback_submission(submission)
+    assert initial is None
+    delivered = ReviewFeedbackDelivery("delivered", "codex:thread")
+    feedback.complete_review_feedback_request(submission, delivered)
+    done_id, pending_id = feedback.review_feedback_thread_ids(submission)
+    feedback.append_review_thread_reply(submission.task_path, done_id, "Done.")
+
+    feedback.expire_review_delivery(
+        submission.task_path, submission.report,
+        activity={}, waiting_for_approval=set(), now=datetime.now(timezone.utc) + timedelta(minutes=16),
+    )
+    assert feedback.retry_review_delivery(
+        tmp_path, report.as_uri(), "report-secret", pending_id, None,
+    ) is not None
+    handler = object.__new__(server_module.DiffReportFeedbackRequestHandler)
+    completion = ReviewFeedbackDelivery(dispatch_status, "codex:thread")
+    sink = mock.Mock(return_value=completion)
+    handler.server = mock.Mock(workspace=tmp_path, review_feedback_sink=sink)
+    handler._review_feedback_request_is_authorized = mock.Mock(return_value=True)
+    handler._read_json_body = mock.Mock(return_value=payload)
+    handler._send_review_feedback_response = mock.Mock()
+    handler._handle_review_feedback()
+    handler._handle_review_feedback()
+
+    sink.assert_called_once()
+    prepared = sink.call_args.args[0]
+    assert handler._send_review_feedback_response.call_args.args[1] == completion
+    handler.server.review_retries.enqueue.assert_not_called()
+    assert "Already answered." not in prepared.prompt
+    assert done_id not in prepared.prompt
+    assert "Still needs an answer." in prepared.prompt
+    assert pending_id in prepared.prompt
+
+    feedback.append_review_thread_reply(submission.task_path, pending_id, "Done now.")
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    assert all(thread["processing_message_id"] is None for thread in threads)
+
+
+@pytest.mark.parametrize("kind", ["submission", "reply"])
+def test_review_retry_keeps_attempts_separate_from_later_legacy_answers(tmp_path: Path, kind: str) -> None:
+    feedback = review_feedback_module
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    submission = feedback.review_feedback_submission(
+        tmp_path,
+        {
+            "id": str(uuid.uuid4()),
+            "report": report.as_uri(),
+            "report_token": "report-secret",
+            "items": [
+                {"file": "app.py", "line": 1, "side": "new", "text": "Other item."},
+                {"file": "app.py", "line": 2, "side": "new", "text": "Initial request."},
+            ],
+        },
+    )
+    delivered = ReviewFeedbackDelivery("delivered", "codex:thread")
+    database, previous = feedback.accept_review_feedback_submission(submission)
+    assert previous is None
+    feedback.complete_review_feedback_request(submission, delivered)
+    other_thread_id, thread_id = feedback.review_feedback_thread_ids(submission)
+    feedback.append_review_thread_reply(submission.task_path, other_thread_id, "Other item answered.")
+
+    def submit_reply(body: str) -> feedback.ReviewThreadReply:
+        reply, previous = feedback.accept_user_review_thread_reply(
+            tmp_path, report.as_uri(), "report-secret", thread_id, str(uuid.uuid4()), body,
+        )
+        assert previous is None
+        feedback.complete_review_feedback_request(reply, delivered)
+        return reply
+
+    if kind == "reply":
+        feedback.append_review_thread_reply(
+            submission.task_path, thread_id, "Initial request answered.",
+            feedback._review_assistant_reply_id(thread_id, f"submission:{submission.submission_id}"),
+        )
+        original_reply = submit_reply("Original follow-up.")
+        request_id = message_id = original_reply.message_id
+    else:
+        request_id, message_id = submission.submission_id, None
+
+    old_attempt = (datetime.now(timezone.utc) - timedelta(minutes=16)).isoformat()
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "UPDATE review_delivery_queue SET attempt_at = ? WHERE request_id = ?",
+            (old_attempt, request_id),
+        )
+    feedback.expire_review_delivery(
+        submission.task_path, submission.report, activity={}, waiting_for_approval=set(),
+    )
+    submit_reply("A separate follow-up.")
+    feedback.append_review_thread_reply(submission.task_path, thread_id, "Separate follow-up answered.")
+
+    retried = feedback.retry_review_delivery(
+        tmp_path, report.as_uri(), "report-secret", thread_id, message_id,
+    )
+    assert retried is not None
+    assert feedback.claim_queued_review_feedback_request(retried) is None
+    prepared = feedback.prepare_review_feedback_for_delivery(retried)
+    assert prepared is not None
+    if kind == "submission":
+        assert "Initial request." in prepared.prompt
+        assert "Other item." not in prepared.prompt
+    else:
+        assert "Original follow-up." in prepared.prompt
+    feedback.complete_review_feedback_request(retried, delivered)
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    assert next(thread for thread in threads if thread["id"] == thread_id)["processing_message_id"] is not None
+
+
+def test_review_feedback_queue_preserves_report_order_across_recovery(tmp_path: Path) -> None:
+    feedback = review_feedback_module
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    other_report = report.with_name("other.html")
+    for path in (report, other_report):
+        path.write_text(_report_html("report-secret"), encoding="utf-8")
+
+    def submit(path: Path, text: str, *additional_items: str):
+        return feedback.review_feedback_submission(
+            tmp_path,
+            {
+                "id": str(uuid.uuid4()),
+                "report": path.as_uri(),
+                "report_token": "report-secret",
+                "items": [
+                    {"file": "app.py", "line": line, "side": "new", "text": item}
+                    for line, item in enumerate((text, *additional_items), start=1)
+                ],
+            },
+        )
+
+    first = submit(report, "First comment.", "Second item in the first batch.")
+    _, initial = feedback.accept_review_feedback_submission(first)
+    assert initial is None
+    delivered = ReviewFeedbackDelivery("delivered", "codex:thread")
+    thread_id, second_thread_id = feedback.review_feedback_thread_ids(first)
+
+    reply, pending_reply = feedback.accept_user_review_thread_reply(
+        tmp_path, report.as_uri(), "report-secret", thread_id, str(uuid.uuid4()), "First follow-up.",
+    )
+    next_submission = submit(report, "Next batch.")
+    _, pending_submission = feedback.accept_review_feedback_submission(next_submission)
+    later_reply, pending_later_reply = feedback.accept_user_review_thread_reply(
+        tmp_path, report.as_uri(), "report-secret", thread_id, str(uuid.uuid4()), "Later follow-up.",
+    )
+    assert [item.status for item in (pending_reply, pending_submission, pending_later_reply)] == [
+        "queued", "queued", "queued",
+    ]
+    feedback.complete_review_feedback_submission(first, delivered)
+
+    other = submit(other_report, "An independent report.")
+    _, other_delivery = feedback.accept_review_feedback_submission(other)
+    assert other_delivery is None
+    feedback.complete_review_feedback_submission(other, delivered)
+    (other_thread_id,) = feedback.review_feedback_thread_ids(other)
+    feedback.append_review_thread_reply(other.task_path, other_thread_id, "Answered the other report.")
+
+    feedback.append_review_thread_reply(first.task_path, thread_id, "Answered the first item.")
+    feedback.append_review_thread_reply(first.task_path, second_thread_id, "Answered the second item.")
+    recovered = feedback.queued_review_feedback_requests(tmp_path, "9999")
+    assert {request.report for request in recovered} == {first.report}
+    assert len(recovered) == 3
+    assert feedback.claim_queued_review_feedback_request(reply) is None
+    prepared = feedback.prepare_review_feedback_for_delivery(reply)
+    assert prepared is not None
+    assert "Answered the first item." in prepared.prompt
+    assert "Later follow-up." not in prepared.prompt
+    feedback.complete_review_feedback_request(reply, delivered)
+    _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
+    assert {thread["processing_message_id"] for thread in threads if thread["processing_message_id"]} == {
+        reply.message_id,
+    }
+    claim = feedback.claim_queued_review_feedback_request(next_submission)
+    assert claim is not None and claim.status == "queued"
+    _, repeated = feedback.accept_review_feedback_submission(next_submission)
+    assert repeated is not None and repeated.status == "queued"
+
+    feedback.append_review_thread_reply(first.task_path, thread_id, "Answered the follow-up.")
+    assert feedback.claim_queued_review_feedback_request(next_submission) is None
+    feedback.complete_review_feedback_request(next_submission, delivered)
+    claim = feedback.claim_queued_review_feedback_request(later_reply)
+    assert claim is not None and claim.status == "queued"
+    next_thread_id = feedback.review_feedback_thread_ids(next_submission)[0]
+    dispatched = []
+
+    def deliver(request):
+        dispatched.append(request)
+        return delivered
+
+    events = mock.Mock(wraps=server_module.ReviewEventHub())
+    worker = server_module.ReviewFeedbackRetryWorker(tmp_path, deliver, events, server_module.ApprovalRegistry())
+    try:
+        feedback.update_review_thread(tmp_path, report.as_uri(), "report-secret", next_thread_id, "resolve")
+        worker.enqueue(later_reply)
+        _wait_until(lambda: events.publish.called)
+        assert [request.message_id for request in dispatched] == [later_reply.message_id]
+        assert "Answered the follow-up." in dispatched[0].prompt
+    finally:
+        worker.close()
 
 
 def test_review_feedback_target_boundaries_and_single_target_compatibility(tmp_path: Path) -> None:

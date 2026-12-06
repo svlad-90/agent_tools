@@ -39,9 +39,12 @@ from .review_feedback import authorized_review_report
 from .review_feedback import authorized_review_report_content
 from .review_feedback import complete_review_feedback_submission
 from .review_feedback import complete_review_feedback_request
+from .review_feedback import expire_review_delivery
+from .review_feedback import retry_review_delivery
 from .review_feedback import complete_user_review_thread_reply
 from .review_feedback import claim_queued_review_feedback_request
 from .review_feedback import list_review_threads
+from .review_feedback import prepare_review_feedback_for_delivery
 from .review_feedback import review_feedback_submission
 from .review_feedback import review_feedback_thread_ids
 from .review_feedback import review_report_version
@@ -137,6 +140,7 @@ class DiffReportFeedbackServer(ThreadingHTTPServer):
             self.workspace,
             review_feedback_sink,
             self.review_events,
+            self.approvals,
         )
 
 
@@ -149,6 +153,8 @@ class ReviewEventHub:
         self._connections: set[socket.socket] = set()
         self._agent_event_id = 0
         self._agent_events: dict[str, deque[tuple[int, dict[str, object]]]] = {}
+        self._delivery_activity: dict[str, dict[str, datetime]] = {}
+        self._ended_sessions: dict[str, dict[str, datetime]] = {}
 
     def current(self, report_path: Path) -> int:
         with self._condition:
@@ -187,8 +193,30 @@ class ReviewEventHub:
             event["id"] = self._agent_event_id
             events = self._agent_events.setdefault(task_dir, deque(maxlen=100))
             events.append((self._agent_event_id, event))
+            if event.get("agent_type"):
+                destination = f"{event['agent_type']}:{event['session_id']}"
+                observed_at = datetime.now(timezone.utc)
+                updated_at = event.get("updated_at")
+                if isinstance(updated_at, str):
+                    try:
+                        timestamp = datetime.fromisoformat(updated_at)
+                        if timestamp.tzinfo is not None:
+                            observed_at = min(timestamp, observed_at)
+                    except ValueError:
+                        pass
+                events_by_task = (
+                    self._ended_sessions if event["status_event"] == "session_ended"
+                    else self._delivery_activity
+                )
+                recent = events_by_task.setdefault(task_dir, {})
+                recent[destination] = max(recent.get(destination, observed_at), observed_at)
             self._condition.notify_all()
         return True
+
+    def delivery_activity(self, task_path: Path) -> tuple[dict[str, datetime], dict[str, datetime]]:
+        with self._condition:
+            key = str(task_path)
+            return dict(self._delivery_activity.get(key, {})), dict(self._ended_sessions.get(key, {}))
 
     def current_agent_event(self, task_path: Path) -> int:
         with self._condition:
@@ -215,6 +243,9 @@ class ReviewEventHub:
                 deque(maxlen=100),
             )
             events.append((self._agent_event_id, event))
+            if approval.get("thread_id"):
+                destination = f"codex:{approval['thread_id']}"
+                self._delivery_activity.setdefault(str(task_path.resolve()), {})[destination] = datetime.now(timezone.utc)
             self._condition.notify_all()
         return True
 
@@ -314,6 +345,28 @@ class ApprovalRegistry:
             return token in self._pending_by_task.get(str(task_path.resolve()), {})
 
 
+def _deliver_claimed_request(
+    request: ReviewFeedbackRequest,
+    sink: ReviewFeedbackSink | None,
+) -> ReviewFeedbackDelivery:
+    if sink is None:
+        return ReviewFeedbackDelivery("queued")
+    try:
+        prepared = prepare_review_feedback_for_delivery(request)
+    except (OSError, RuntimeError, sqlite3.Error) as error:
+        # Preparing a prompt does not send anything to the agent.
+        return ReviewFeedbackDelivery("queued", error=str(error))
+    if prepared is None:
+        return ReviewFeedbackDelivery("delivered")
+    try:
+        delivery = sink(prepared)
+    except Exception as error:  # noqa: BLE001 - the sink may already have sent the request.
+        return ReviewFeedbackDelivery("unknown", error=str(error))
+    if delivery.status not in {"delivered", "queued", "unknown"}:
+        return ReviewFeedbackDelivery("unknown", error=f"unsupported delivery status: {delivery.status}")
+    return delivery
+
+
 class ReviewFeedbackRetryWorker:
     _INTERVAL_SECONDS = 1.0
 
@@ -322,10 +375,12 @@ class ReviewFeedbackRetryWorker:
         workspace: Path,
         sink: ReviewFeedbackSink | None,
         review_events: ReviewEventHub,
+        approvals: ApprovalRegistry,
     ) -> None:
         self._workspace = workspace
         self._sink = sink
         self._review_events = review_events
+        self._approvals = approvals
         self._condition = threading.Condition()
         self._pending: dict[tuple[str, str], ReviewFeedbackRequest] = {}
         self._completion_pending: dict[tuple[str, str], ReviewFeedbackDelivery] = {}
@@ -348,6 +403,28 @@ class ReviewFeedbackRetryWorker:
                 return
             self._pending[self._request_key(request)] = request
             self._condition.notify_all()
+
+    def defer_completion(self, request: ReviewFeedbackRequest, delivery: ReviewFeedbackDelivery) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            key = self._request_key(request)
+            self._pending[key] = request
+            self._completion_pending[key] = delivery
+            self._condition.notify_all()
+
+    def expire(self, task_path: Path, report: str) -> None:
+        activity, ended_sessions = self._review_events.delivery_activity(task_path)
+        expire_review_delivery(
+            task_path,
+            report,
+            activity=activity,
+            ended_sessions=ended_sessions,
+            waiting_for_approval={
+                f"codex:{approval['thread_id']}" for approval in self._approvals.list_pending(task_path)
+                if approval.get("thread_id")
+            },
+        )
 
     def close(self, *, wait: bool = True) -> None:
         with self._condition:
@@ -388,6 +465,7 @@ class ReviewFeedbackRetryWorker:
             self._complete(request, completion)
             return
         try:
+            self.expire(request.task_path, request.report)
             previous = claim_queued_review_feedback_request(request)
         except (OSError, RuntimeError, sqlite3.Error):
             return
@@ -395,19 +473,7 @@ class ReviewFeedbackRetryWorker:
             if previous.status != "queued":
                 self._remove(request)
             return
-        sink = self._sink
-        if sink is None:
-            return
-        try:
-            delivery = sink(request)
-        except Exception as error:  # noqa: BLE001 - the durable queue is the fallback boundary.
-            delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
-        if delivery.status not in {"delivered", "queued"}:
-            delivery = ReviewFeedbackDelivery(
-                status="queued",
-                error=f"unsupported delivery status: {delivery.status}",
-            )
-        self._complete(request, delivery)
+        self._complete(request, _deliver_claimed_request(request, self._sink))
 
     def _complete(
         self,
@@ -420,13 +486,17 @@ class ReviewFeedbackRetryWorker:
                 return
             try:
                 complete_review_feedback_request(request, delivery)
-            except (OSError, RuntimeError, sqlite3.Error):
+            except (OSError, sqlite3.Error):
                 self._completion_pending[key] = delivery
                 return
-            self._completion_pending.pop(key, None)
-            if delivery.status == "delivered":
+            except RuntimeError:
+                self._completion_pending.pop(key, None)
                 self._pending.pop(key, None)
-        if delivery.status == "delivered":
+                return
+            self._completion_pending.pop(key, None)
+            if delivery.status != "queued":
+                self._pending.pop(key, None)
+        if delivery.status != "queued":
             self._review_events.publish(request.report_path)
 
     def _remove(self, request: ReviewFeedbackRequest) -> None:
@@ -549,24 +619,18 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
         if previous_delivery is not None:
+            if previous_delivery.status == "queued":
+                self.server.review_retries.enqueue(submission)
+                self.server.review_events.publish(submission.report_path)
             self._send_review_feedback_response(submission, previous_delivery, queue_path)
             return
 
-        delivery = ReviewFeedbackDelivery(status="queued")
-        sink = self.server.review_feedback_sink
-        if sink is not None:
-            try:
-                delivery = sink(submission)
-            except Exception as error:  # noqa: BLE001 - the durable queue is the fallback boundary.
-                delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
-        if delivery.status not in {"delivered", "queued"}:
-            delivery = ReviewFeedbackDelivery(
-                status="queued",
-                error=f"unsupported delivery status: {delivery.status}",
-            )
+        delivery = _deliver_claimed_request(submission, self.server.review_feedback_sink)
         try:
             complete_review_feedback_submission(submission, delivery)
-        except (OSError, RuntimeError, sqlite3.Error) as error:
+        except (OSError, sqlite3.Error):
+            self.server.review_retries.defer_completion(submission, delivery)
+        except RuntimeError as error:
             self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
@@ -581,6 +645,12 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
             return
         try:
+            _report_path, task_path, report = authorized_review_report(
+                self.server.workspace,
+                self._single_query_value(query, "report"),
+                self._single_query_value(query, "report_token"),
+            )
+            self.server.review_retries.expire(task_path, report)
             report, threads = list_review_threads(
                 self.server.workspace,
                 self._single_query_value(query, "report"),
@@ -716,28 +786,19 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             return
 
         if previous_delivery is None:
-            delivery = ReviewFeedbackDelivery(status="queued")
-            sink = self.server.review_feedback_sink
-            if sink is not None:
-                try:
-                    delivery = sink(reply)
-                except Exception as error:  # noqa: BLE001 - durable queue is the fallback.
-                    delivery = ReviewFeedbackDelivery(status="queued", error=str(error))
-            if delivery.status not in {"delivered", "queued"}:
-                delivery = ReviewFeedbackDelivery(
-                    status="queued",
-                    error=f"unsupported delivery status: {delivery.status}",
-                )
+            delivery = _deliver_claimed_request(reply, self.server.review_feedback_sink)
             try:
                 complete_user_review_thread_reply(reply, delivery)
-            except (OSError, RuntimeError, sqlite3.Error) as error:
+            except (OSError, sqlite3.Error):
+                self.server.review_retries.defer_completion(reply, delivery)
+            except RuntimeError as error:
                 self._send_json({"error": str(error)}, HTTPStatus.INTERNAL_SERVER_ERROR)
                 return
-            if delivery.status == "queued":
-                self.server.review_retries.enqueue(reply)
         else:
             delivery = previous_delivery
 
+        if delivery.status == "queued":
+            self.server.review_retries.enqueue(reply)
         self.server.review_events.publish(reply.report_path)
         status = HTTPStatus.OK if delivery.status == "delivered" else HTTPStatus.ACCEPTED
         self._send_json(
@@ -760,6 +821,16 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             payload = self._read_json_body(_MAX_REVIEW_FEEDBACK_BYTES)
             if not isinstance(payload, dict):
                 raise ValueError("review thread payload must be an object")
+            if payload.get("action") == "retry":
+                request = retry_review_delivery(
+                    self.server.workspace, payload.get("report"), payload.get("report_token"),
+                    payload.get("id"), payload.get("message_id"),
+                )
+                if request is not None:
+                    self.server.review_retries.enqueue(request)
+                    self.server.review_events.publish(request.report_path)
+                self._send_json({"ok": True, "queued": request is not None})
+                return
             thread = update_review_thread(
                 self.server.workspace,
                 payload.get("report"),
@@ -841,6 +912,7 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                 max(0, requested_agent_event_id),
                 current_agent_event_id,
             )
+            self.server.review_retries.expire(task_path, report)
             revision = review_report_revision(task_path, report)
             last_keepalive = time.monotonic()
             self.wfile.write(b"event: ready\ndata: {}\n\n")
@@ -866,6 +938,7 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
                         self.wfile.write(b"event: report-content\ndata: {}\n\n")
                         self.wfile.flush()
                         return
+                self.server.review_retries.expire(task_path, report)
                 next_revision = review_report_revision(task_path, report)
                 changed = next_version != version or next_revision != revision
                 version = next_version

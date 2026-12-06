@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 import json
 from pathlib import Path
@@ -24,6 +25,7 @@ REVIEW_FEEDBACK_MAX_ITEMS = 50
 REVIEW_FEEDBACK_MAX_TARGETS = 20
 REVIEW_FEEDBACK_MAX_TEXT = 8_000
 REVIEW_FEEDBACK_MAX_CODE = 16_000
+REVIEW_FEEDBACK_IDLE_TIMEOUT = timedelta(minutes=15)
 
 
 @contextmanager
@@ -158,6 +160,8 @@ def format_review_feedback_prompt(
     report: str,
     submission_id: str,
     items: Iterable[ReviewFeedbackItem],
+    *,
+    pending_thread_ids: set[str] | None = None,
 ) -> str:
     materialized_items = tuple(items)
     thread_ids = [
@@ -169,6 +173,8 @@ def format_review_feedback_prompt(
         zip(thread_ids, materialized_items),
         start=1,
     ):
+        if pending_thread_ids is not None and thread_id not in pending_thread_ids:
+            continue
         lines.extend(
             [
                 "",
@@ -211,7 +217,7 @@ def accept_review_feedback_submission(
             """
             INSERT OR IGNORE INTO submissions (
                 id, submitted_at, task, report, items_json, prompt, delivery_status
-            ) VALUES (?, ?, ?, ?, ?, ?, 'accepted')
+            ) VALUES (?, ?, ?, ?, ?, ?, 'queued')
             """,
             (
                 submission.submission_id,
@@ -222,10 +228,6 @@ def accept_review_feedback_submission(
                 submission.prompt,
             ),
         ).rowcount
-        if inserted:
-            _ensure_submission_threads(connection, submission)
-            _bump_review_revision(connection, submission.report)
-            return database_path, None
         row = connection.execute(
             """
             SELECT task, report, items_json, prompt, delivery_status, destination, error
@@ -239,16 +241,11 @@ def accept_review_feedback_submission(
         if row[:3] != (submission.task, submission.report, items_json):
             raise ReviewFeedbackConflictError("feedback id was already used for different content")
         _ensure_submission_threads(connection, submission)
+        if inserted:
+            _bump_review_revision(connection, submission.report)
         if row[4] == "queued":
-            claimed = connection.execute(
-                """
-                UPDATE submissions
-                SET delivery_status = 'accepted', destination = NULL, error = NULL
-                WHERE id = ? AND delivery_status = 'queued'
-                """,
-                (submission.submission_id,),
-            ).rowcount
-            if claimed == 1:
+            _enqueue_review_request(connection, submission.report, "submission", submission.submission_id)
+            if _claim_report_queue_head(connection, submission.report, "submission", submission.submission_id):
                 return database_path, None
         status = "queued" if row[4] == "accepted" else str(row[4])
         return database_path, ReviewFeedbackDelivery(status, row[5], row[6])
@@ -274,6 +271,7 @@ def complete_review_feedback_submission(
         ).rowcount
         if updated == 1:
             _bump_review_revision(connection, submission.report)
+            _advance_report_queue(connection, submission.report)
     if updated != 1:
         raise RuntimeError("feedback delivery state could not be updated")
 
@@ -286,28 +284,13 @@ def claim_queued_review_feedback_request(
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         if isinstance(request, ReviewFeedbackSubmission):
-            updated = connection.execute(
-                """
-                UPDATE submissions
-                SET delivery_status = 'accepted', destination = NULL, error = NULL
-                WHERE id = ? AND delivery_status = 'queued'
-                """,
-                (request.submission_id,),
-            ).rowcount
+            kind, request_id = "submission", request.submission_id
             row = connection.execute(
                 "SELECT delivery_status, destination, error FROM submissions WHERE id = ?",
                 (request.submission_id,),
             ).fetchone()
         else:
-            updated = connection.execute(
-                """
-                UPDATE review_messages
-                SET delivery_status = 'accepted', destination = NULL, error = NULL
-                WHERE id = ? AND thread_id = ? AND author = 'user'
-                  AND delivery_status = 'queued' AND deleted_at IS NULL
-                """,
-                (request.message_id, request.thread_id),
-            ).rowcount
+            kind, request_id = "reply", request.message_id
             row = connection.execute(
                 """
                 SELECT delivery_status, destination, error FROM review_messages
@@ -316,10 +299,17 @@ def claim_queued_review_feedback_request(
                 """,
                 (request.message_id, request.thread_id),
             ).fetchone()
-    if updated == 1:
-        return None
-    if row is None:
-        raise RuntimeError("queued review feedback request disappeared")
+        if row is None:
+            return ReviewFeedbackDelivery("cancelled")
+        if row["delivery_status"] == "queued":
+            if _claim_report_queue_head(connection, request.report, kind, request_id):
+                return None
+            queued = connection.execute(
+                "SELECT 1 FROM review_delivery_queue WHERE kind = ? AND request_id = ?",
+                (kind, request_id),
+            ).fetchone()
+            if queued is None:
+                return ReviewFeedbackDelivery("cancelled")
     status = "queued" if row["delivery_status"] == "accepted" else str(row["delivery_status"])
     return ReviewFeedbackDelivery(status, row["destination"], row["error"])
 
@@ -332,6 +322,217 @@ def complete_review_feedback_request(
         complete_review_feedback_submission(request, delivery)
     else:
         complete_user_review_thread_reply(request, delivery)
+
+
+def _enqueue_review_request(
+    connection: sqlite3.Connection,
+    report: str,
+    kind: str,
+    request_id: str,
+) -> None:
+    connection.execute(
+        "INSERT OR IGNORE INTO review_delivery_queue (report, kind, request_id) VALUES (?, ?, ?)",
+        (report, kind, request_id),
+    )
+
+
+def _read_report_queue_head(
+    connection: sqlite3.Connection,
+    report: str,
+) -> tuple[str, str, str | None, str | None] | None:
+    row = connection.execute(
+        """
+        SELECT queue.kind, queue.request_id, coalesce(queue.attempt_at, queue.started_at),
+               coalesce(submissions.delivery_status, messages.delivery_status)
+        FROM review_delivery_queue AS queue
+        LEFT JOIN submissions ON queue.kind = 'submission' AND submissions.id = queue.request_id
+        LEFT JOIN review_messages AS messages ON queue.kind = 'reply' AND messages.id = queue.request_id
+        WHERE queue.report = ? AND queue.retired_at IS NULL
+        ORDER BY queue.sequence
+        LIMIT 1
+        """,
+        (report,),
+    ).fetchone()
+    if row is None:
+        return None
+    kind, request_id, started_at, delivery_status = row
+    return kind, request_id, started_at, delivery_status
+
+
+def _advance_report_queue(connection: sqlite3.Connection, report: str) -> None:
+    while True:
+        head = _read_report_queue_head(connection, report)
+        if head is None:
+            return
+        kind, request_id, started_at, delivery_status = head
+        if delivery_status == "accepted":
+            return
+        if kind == "submission":
+            targets = connection.execute(
+                "SELECT id FROM review_threads WHERE submission_id = ? AND deleted_at IS NULL AND status = 'open'",
+                (request_id,),
+            ).fetchall()
+        else:
+            targets = connection.execute(
+                """
+                SELECT threads.id FROM review_threads AS threads
+                JOIN review_messages AS messages ON messages.thread_id = threads.id
+                WHERE messages.id = ? AND messages.deleted_at IS NULL
+                  AND threads.deleted_at IS NULL AND threads.status = 'open'
+                """,
+                (request_id,),
+            ).fetchall()
+        if targets and delivery_status == "queued":
+            return
+        if targets and delivery_status in {"delivered", "unknown"}:
+            request_kind = "submission" if kind == "submission" else "message"
+            turn = f"{request_kind}:{request_id}"
+            if any(not _review_request_answered(connection, thread_id, turn, started_at) for (thread_id,) in targets):
+                return
+        if delivery_status == "queued":
+            table = "submissions" if kind == "submission" else "review_messages"
+            connection.execute(
+                f"UPDATE {table} SET delivery_status = 'cancelled' WHERE id = ?",
+                (request_id,),
+            )
+        connection.execute(
+            "DELETE FROM review_delivery_queue WHERE kind = ? AND request_id = ?",
+            (kind, request_id),
+        )
+
+
+def _review_request_answered(
+    connection: sqlite3.Connection,
+    thread_id: str,
+    turn: str,
+    started_at: str | None,
+    ended_at: str | None = None,
+) -> bool:
+    expected_id = _review_assistant_reply_id(thread_id, turn)
+    request_kind, request_id = turn.split(":", 1)
+    queue_kind = "reply" if request_kind == "message" else request_kind
+    replies = connection.execute(
+        """
+        SELECT id, body FROM review_messages
+        WHERE thread_id = ? AND author = 'assistant' AND deleted_at IS NULL
+          AND (id = ? OR (created_at >= ? AND (? IS NULL OR created_at <= ?))
+               OR EXISTS (
+                   SELECT 1 FROM review_delivery_attempts AS attempt
+                   WHERE attempt.kind = ? AND attempt.request_id = ?
+                     AND review_messages.created_at BETWEEN attempt.started_at AND attempt.ended_at
+               ))
+        """,
+        (thread_id, expected_id, started_at, ended_at, ended_at, queue_kind, request_id),
+    )
+    return any(reply_id in {expected_id, _default_assistant_reply_id(thread_id, body)} for reply_id, body in replies)
+
+
+def _claim_report_queue_head(
+    connection: sqlite3.Connection,
+    report: str,
+    kind: str,
+    request_id: str,
+) -> bool:
+    _advance_report_queue(connection, report)
+    head = _read_report_queue_head(connection, report)
+    if head is None or head[:2] != (kind, request_id):
+        return False
+    table = "submissions" if kind == "submission" else "review_messages"
+    claimed = connection.execute(
+        f"""
+        UPDATE {table}
+        SET delivery_status = 'accepted', destination = NULL, error = NULL
+        WHERE id = ? AND delivery_status = 'queued'
+        """,
+        (request_id,),
+    ).rowcount
+    if claimed:
+        now = datetime.now(timezone.utc).isoformat()
+        connection.execute(
+            """
+            UPDATE review_delivery_queue
+            SET started_at = coalesce(started_at, ?), attempt_at = ?
+            WHERE kind = ? AND request_id = ?
+            """,
+            (now, now, kind, request_id),
+        )
+    return claimed == 1
+
+
+def expire_review_delivery(
+    task_path: Path,
+    report: str,
+    *,
+    activity: dict[str, datetime],
+    waiting_for_approval: set[str],
+    ended_sessions: dict[str, datetime] | None = None,
+    now: datetime | None = None,
+) -> None:
+    database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    if not database_path.is_file():
+        return
+    checked_at = now or datetime.now(timezone.utc)
+    cutoff = checked_at - REVIEW_FEEDBACK_IDLE_TIMEOUT
+    with _open_database(database_path) as connection:
+        def candidate() -> tuple[str, str, str, str] | None:
+            row = connection.execute(
+                """
+                SELECT queue.kind, queue.request_id, coalesce(queue.attempt_at, queue.started_at),
+                       coalesce(submissions.delivery_status, messages.delivery_status),
+                       coalesce(submissions.destination, messages.destination)
+                FROM review_delivery_queue AS queue
+                LEFT JOIN submissions ON queue.kind = 'submission' AND submissions.id = queue.request_id
+                LEFT JOIN review_messages AS messages ON queue.kind = 'reply' AND messages.id = queue.request_id
+                WHERE queue.report = ? AND queue.retired_at IS NULL ORDER BY queue.sequence LIMIT 1
+                """,
+                (report,),
+            ).fetchone()
+            if row is None:
+                return None
+            kind, request_id, attempted_at, status, destination = row
+            if status not in {"accepted", "delivered", "unknown"} or not attempted_at:
+                return None
+            attempt = datetime.fromisoformat(attempted_at)
+            last_activity = activity.get(destination)
+            ended_at = (ended_sessions or {}).get(destination)
+            if ended_at and ended_at >= attempt and (last_activity is None or ended_at >= last_activity):
+                return kind, request_id, status, "interrupted"
+            if destination in waiting_for_approval or max(attempt, last_activity or attempt) > cutoff:
+                return None
+            return kind, request_id, status, "timed_out"
+
+        try:
+            expired = candidate()
+        except sqlite3.OperationalError:
+            _create_schema(connection)
+            expired = candidate()
+        if expired is None:
+            return
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        _create_schema(connection)
+        _advance_report_queue(connection, report)
+        if candidate() != expired:
+            return
+        kind, request_id, status, outcome = expired
+        table = "submissions" if kind == "submission" else "review_messages"
+        error = (
+            "The agent session ended before it recorded a review response."
+            if outcome == "interrupted" else "No agent response or activity before the review timeout."
+        )
+        connection.execute(
+            f"""
+            UPDATE {table} SET delivery_status = ?, error = ?
+            WHERE id = ? AND delivery_status = ?
+            """,
+            (outcome, error, request_id, status),
+        )
+        connection.execute(
+            "UPDATE review_delivery_queue SET retired_at = ? WHERE kind = ? AND request_id = ?",
+            (checked_at.isoformat(), kind, request_id),
+        )
+        _advance_report_queue(connection, report)
+        _bump_review_revision(connection, report)
 
 
 def queued_review_feedback_requests(
@@ -349,6 +550,47 @@ def queued_review_feedback_requests(
     return tuple(requests)
 
 
+def prepare_review_feedback_for_delivery(request: ReviewFeedbackRequest) -> ReviewFeedbackRequest | None:
+    database_path = request.task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    with _open_database(database_path) as connection:
+        if isinstance(request, ReviewFeedbackSubmission):
+            connection.execute("BEGIN")
+            head = _read_report_queue_head(connection, request.report)
+            if head is None or head[:2] != ("submission", request.submission_id):
+                return None
+            threads = connection.execute(
+                """
+                SELECT id FROM review_threads
+                WHERE submission_id = ? AND deleted_at IS NULL AND status = 'open'
+                """,
+                (request.submission_id,),
+            ).fetchall()
+            pending_thread_ids = {
+                thread_id for (thread_id,) in threads
+                if not _review_request_answered(
+                    connection, thread_id, f"submission:{request.submission_id}", head[2],
+                )
+            }
+            if not pending_thread_ids:
+                return None
+            prompt = format_review_feedback_prompt(
+                request.task, request.report, request.submission_id, request.items,
+                pending_thread_ids=pending_thread_ids,
+            )
+        else:
+            head = _read_report_queue_head(connection, request.report)
+            if head is None or head[:2] != ("reply", request.message_id):
+                return None
+            if _review_request_answered(
+                connection, request.thread_id, f"message:{request.message_id}", head[2],
+            ):
+                return None
+            prompt = _queued_reply_prompt(
+                connection, request.task, request.report, request.thread_id, request.message_id, request.body,
+            )
+    return replace(request, prompt=prompt)
+
+
 def _queued_requests_from_database(
     database_path: Path,
     recovery_cutoff: str,
@@ -357,21 +599,54 @@ def _queued_requests_from_database(
     task_path = database_path.parents[2]
     with _open_database(database_path) as connection:
         connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
         connection.execute(
             """
-            UPDATE submissions SET delivery_status = 'queued'
-            WHERE delivery_status = 'accepted' AND submitted_at < ?
-            """,
-            (recovery_cutoff,),
-        )
-        connection.execute(
+            INSERT OR IGNORE INTO review_delivery_queue (report, kind, request_id, started_at)
+            SELECT report, kind, request_id, CASE WHEN status = 'accepted' THEN created_at END
+            FROM (
+                SELECT report, 'submission' AS kind, id AS request_id,
+                       submitted_at AS created_at, delivery_status AS status
+                FROM submissions WHERE delivery_status IN ('queued', 'accepted')
+                UNION ALL
+                SELECT threads.report, 'reply', messages.id, messages.created_at, messages.delivery_status
+                FROM review_messages AS messages
+                JOIN review_threads AS threads ON threads.id = messages.thread_id
+                WHERE messages.author = 'user' AND messages.delivery_status IN ('queued', 'accepted')
+                  AND messages.deleted_at IS NULL AND threads.deleted_at IS NULL
+            )
+            ORDER BY created_at, kind, request_id
             """
-            UPDATE review_messages SET delivery_status = 'queued'
-            WHERE delivery_status = 'accepted' AND created_at < ?
+        )
+        # A previous sender may have reached the agent before it recorded the result.
+        # Leave known deliveries alone and never replay an unconfirmed claim at startup.
+        abandoned_claims = connection.execute(
+            """
+            SELECT queue.report, queue.kind, queue.request_id
+            FROM review_delivery_queue AS queue
+            LEFT JOIN submissions AS s ON queue.kind = 'submission' AND s.id = queue.request_id
+            LEFT JOIN review_messages AS m ON queue.kind = 'reply' AND m.id = queue.request_id
+            WHERE queue.retired_at IS NULL
+              AND coalesce(s.delivery_status, m.delivery_status) = 'accepted'
+              AND coalesce(queue.attempt_at, queue.started_at) < ?
             """,
             (recovery_cutoff,),
-        )
+        ).fetchall()
+        for report, kind, request_id in abandoned_claims:
+            table = "submissions" if kind == "submission" else "review_messages"
+            connection.execute(
+                f"""
+                UPDATE {table} SET delivery_status = 'unknown',
+                    error = 'The previous server stopped before confirming delivery.'
+                WHERE id = ?
+                """,
+                (request_id,),
+            )
+            _bump_review_revision(connection, report)
+        reports = [row[0] for row in connection.execute("SELECT DISTINCT report FROM review_delivery_queue")]
+        for report in reports:
+            _advance_report_queue(connection, report)
         for row in connection.execute(
             """
             SELECT id, submitted_at, task, report, items_json, prompt
@@ -410,14 +685,6 @@ def _queued_requests_from_database(
             """
         ).fetchall()
         for row in reply_rows:
-            messages = connection.execute(
-                """
-                SELECT author, body FROM review_messages
-                WHERE thread_id = ? AND deleted_at IS NULL
-                ORDER BY created_at, id
-                """,
-                (row["thread_id"],),
-            ).fetchall()
             task = str(row["task"])
             report = str(row["report"])
             message_id = str(row["id"])
@@ -431,15 +698,8 @@ def _queued_requests_from_database(
                     report=report,
                     report_path=task_path / report,
                     body=str(row["body"]),
-                    prompt=_format_user_review_reply_prompt(
-                        task,
-                        report,
-                        thread_id,
-                        message_id,
-                        (
-                            (str(message["author"]), str(message["body"]))
-                            for message in messages
-                        ),
+                    prompt=_queued_reply_prompt(
+                        connection, task, report, thread_id, message_id, str(row["body"]),
                     ),
                 )
             )
@@ -586,6 +846,47 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     )
     connection.execute(
         """
+        CREATE TABLE IF NOT EXISTS review_delivery_queue (
+            sequence INTEGER PRIMARY KEY,
+            report TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('submission', 'reply')),
+            request_id TEXT NOT NULL,
+            started_at TEXT,
+            attempt_at TEXT,
+            retired_at TEXT,
+            UNIQUE (kind, request_id)
+        )
+        """
+    )
+    queue_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(review_delivery_queue)")
+    }
+    for column in ("attempt_at", "retired_at"):
+        if column in queue_columns:
+            continue
+        try:
+            connection.execute(f"ALTER TABLE review_delivery_queue ADD COLUMN {column} TEXT")
+        except sqlite3.OperationalError:
+            if column not in {
+                row[1] for row in connection.execute("PRAGMA table_info(review_delivery_queue)")
+            }:
+                raise
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS review_delivery_queue_report ON review_delivery_queue(report, sequence)"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS review_delivery_attempts (
+            kind TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            started_at TEXT NOT NULL,
+            ended_at TEXT NOT NULL,
+            PRIMARY KEY (kind, request_id, started_at)
+        )
+        """
+    )
+    connection.execute(
+        """
         CREATE TABLE IF NOT EXISTS review_schema_metadata (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -626,6 +927,8 @@ def list_review_threads(
     with _open_database(database_path) as connection:
         connection.row_factory = sqlite3.Row
         _create_schema(connection)
+        head = _read_report_queue_head(connection, report)
+        processing = head[:2] if head and head[3] in {"accepted", "delivered", "unknown"} else None
         rows = connection.execute(
             """
             SELECT review_threads.id, review_threads.submission_id,
@@ -635,10 +938,14 @@ def list_review_threads(
                    review_threads.context_before_json, review_threads.context_after_json,
                    review_threads.targets_json,
                    review_threads.status, review_threads.created_at,
-                   review_threads.updated_at, submissions.delivery_status,
-                   submissions.destination AS delivery_destination
+                   review_threads.updated_at, submissions.delivery_status, submissions.submitted_at,
+                   submissions.destination AS delivery_destination,
+                   coalesce(queue.attempt_at, queue.started_at) AS submission_started_at,
+                   queue.retired_at AS submission_retired_at
             FROM review_threads
             JOIN submissions ON submissions.id = review_threads.submission_id
+            LEFT JOIN review_delivery_queue AS queue
+                ON queue.kind = 'submission' AND queue.request_id = submissions.id
             WHERE review_threads.report = ? AND review_threads.deleted_at IS NULL
             ORDER BY review_threads.created_at, review_threads.id
             """,
@@ -648,13 +955,41 @@ def list_review_threads(
         for row in rows:
             messages = connection.execute(
                 """
-                SELECT id, author, body, created_at, delivery_status, destination, error
-                FROM review_messages
+                SELECT m.id, m.author, m.body, m.created_at, m.delivery_status, m.destination, m.error,
+                       coalesce(queue.attempt_at, queue.started_at) AS started_at, queue.retired_at
+                FROM review_messages AS m
+                LEFT JOIN review_delivery_queue AS queue
+                    ON queue.kind = 'reply' AND queue.request_id = m.id
                 WHERE thread_id = ? AND deleted_at IS NULL
-                ORDER BY created_at, id
+                ORDER BY m.created_at, m.id
                 """,
                 (row["id"],),
             ).fetchall()
+            processing_message_id = None
+            submission_started_at = row["submission_started_at"]
+            if row["delivery_status"] == "delivered" and submission_started_at is None:
+                submission_started_at = row["submitted_at"]
+            submission_answered = _review_request_answered(
+                connection, row["id"], f"submission:{row['submission_id']}", submission_started_at,
+                row["submission_retired_at"],
+            )
+            if processing == ("submission", row["submission_id"]) and not submission_answered and row["status"] == "open":
+                processing_message_id = next(
+                    (
+                        message["id"] for message in messages
+                        if message["author"] == "user" and message["delivery_status"] is None
+                    ),
+                    None,
+                )
+            elif processing and processing[0] == "reply" and row["status"] == "open":
+                processing_message_id = next(
+                    (message["id"] for message in messages if message["id"] == processing[1]),
+                    None,
+                )
+                if processing_message_id and _review_request_answered(
+                    connection, row["id"], f"message:{processing_message_id}", head[2],
+                ):
+                    processing_message_id = None
             stored_targets = json.loads(row["targets_json"])
             if stored_targets:
                 targets = [_public_target_value(_stored_target(target)) for target in stored_targets]
@@ -684,14 +1019,107 @@ def list_review_threads(
                     "context_after": json.loads(row["context_after_json"]),
                     "targets": targets,
                     "status": row["status"],
-                    "delivery_status": row["delivery_status"],
+                    "delivery_status": "answered" if submission_answered else row["delivery_status"],
+                    "processing_message_id": processing_message_id,
                     "destination": row["delivery_destination"],
                     "created_at": row["created_at"],
                     "updated_at": row["updated_at"],
-                    "messages": [dict(message) for message in messages],
+                    "messages": [
+                        dict(message, delivery_status="answered")
+                        if message["delivery_status"] in {"cancelled", "timed_out", "interrupted"}
+                        and _review_request_answered(
+                            connection, row["id"], f"message:{message['id']}", message["started_at"],
+                            message["retired_at"],
+                        )
+                        else dict(message)
+                        for message in messages
+                    ],
                 }
             )
     return report, threads
+
+
+def retry_review_delivery(
+    workspace: Path,
+    raw_report: object,
+    raw_token: object,
+    raw_thread_id: object,
+    raw_message_id: object,
+) -> ReviewFeedbackRequest | None:
+    report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
+    report = report_path.relative_to(task_path).as_posix()
+    thread_id = _submission_id(raw_thread_id)
+    message_id = _submission_id(raw_message_id) if raw_message_id is not None else None
+    database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
+    if not database_path.is_file():
+        raise ReviewThreadNotFoundError("review thread was not found")
+    with _open_database(database_path) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+        _create_schema(connection)
+        row = connection.execute(
+            """
+            SELECT s.*, m.id AS message_id, m.body,
+                   m.delivery_status AS message_delivery_status
+            FROM review_threads AS t JOIN submissions AS s ON s.id = t.submission_id
+            LEFT JOIN review_messages AS m ON m.thread_id = t.id AND m.id = ?
+                AND m.author = 'user' AND m.deleted_at IS NULL
+            WHERE t.id = ? AND t.report = ? AND t.status = 'open' AND t.deleted_at IS NULL
+            """,
+            (message_id, thread_id, report),
+        ).fetchone()
+        if row is None or (message_id is not None and row["message_id"] is None):
+            raise ReviewThreadNotFoundError("open review thread or message was not found")
+        if message_id is None:
+            request_id, kind, table = row["id"], "submission", "submissions"
+            status = row["delivery_status"]
+            request = ReviewFeedbackSubmission(
+                request_id, row["submitted_at"], row["task"], task_path, report, report_path,
+                tuple(_stored_feedback_item(item) for item in json.loads(row["items_json"])),
+                row["prompt"],
+            )
+        else:
+            request_id, kind, table = message_id, "reply", "review_messages"
+            status = row["message_delivery_status"]
+            request = ReviewThreadReply(
+                message_id, thread_id, row["task"], task_path, report, report_path, row["body"], "",
+            )
+        if status not in {"timed_out", "cancelled", "interrupted"}:
+            return None
+        retired = connection.execute(
+            """
+            SELECT coalesce(attempt_at, started_at) AS started_at, retired_at
+            FROM review_delivery_queue
+            WHERE kind = ? AND request_id = ? AND retired_at IS NOT NULL
+            """,
+            (kind, request_id),
+        ).fetchone()
+        started_at = retired["started_at"] if retired else None
+        retired_at = retired["retired_at"] if retired else None
+        request_kind = "submission" if message_id is None else "message"
+        if _review_request_answered(connection, thread_id, f"{request_kind}:{request_id}", started_at, retired_at):
+            return None
+        if started_at and retired_at:
+            # Keep the completed attempt's answer window. A later turn may
+            # have used this same thread while the request was retired.
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO review_delivery_attempts (kind, request_id, started_at, ended_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (kind, request_id, started_at, retired_at),
+            )
+        connection.execute(
+            f"UPDATE {table} SET delivery_status = 'queued', error = NULL WHERE id = ?",
+            (request_id,),
+        )
+        connection.execute(
+            "DELETE FROM review_delivery_queue WHERE kind = ? AND request_id = ? AND retired_at IS NOT NULL",
+            (kind, request_id),
+        )
+        _enqueue_review_request(connection, report, kind, request_id)
+        _bump_review_revision(connection, report)
+        return request
 
 
 def authorized_review_report(
@@ -779,7 +1207,25 @@ def update_review_thread(
                 (status, now, thread_id, report),
             ).rowcount
         if updated == 1:
+            if raw_action in {"resolve", "delete"}:
+                connection.execute(
+                    """
+                    DELETE FROM review_delivery_queue
+                    WHERE kind = 'reply' AND request_id IN (
+                        SELECT id FROM review_messages WHERE thread_id = ? AND delivery_status = 'queued'
+                    )
+                    """,
+                    (thread_id,),
+                )
+                connection.execute(
+                    """
+                    UPDATE review_messages SET delivery_status = 'cancelled'
+                    WHERE thread_id = ? AND delivery_status = 'queued'
+                    """,
+                    (thread_id,),
+                )
             _bump_review_revision(connection, report)
+            _advance_report_queue(connection, report)
     if updated != 1:
         raise ReviewThreadNotFoundError("review thread was not found")
     return {"id": thread_id, "status": "deleted" if raw_action == "delete" else status}
@@ -804,7 +1250,7 @@ def append_review_thread_reply(
     message_id = (
         _submission_id(raw_reply_id)
         if raw_reply_id is not None
-        else str(uuid.uuid5(uuid.UUID(thread_id), f"assistant:{body}"))
+        else _default_assistant_reply_id(thread_id, body)
     )
     with _open_database(database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -825,6 +1271,7 @@ def append_review_thread_reply(
         ).rowcount
         if inserted == 1:
             _bump_review_revision(connection, str(thread[0]))
+            _advance_report_queue(connection, str(thread[0]))
         row = connection.execute(
             """
             SELECT id, thread_id, author, body, created_at
@@ -877,7 +1324,7 @@ def accept_user_review_thread_reply(
         _create_schema(connection)
         thread = connection.execute(
             """
-            SELECT id FROM review_threads
+            SELECT status FROM review_threads
             WHERE id = ? AND report = ? AND deleted_at IS NULL
             """,
             (thread_id, report),
@@ -888,9 +1335,9 @@ def accept_user_review_thread_reply(
             """
             INSERT OR IGNORE INTO review_messages (
                 id, thread_id, author, body, created_at, delivery_status
-            ) VALUES (?, ?, 'user', ?, ?, 'accepted')
+            ) VALUES (?, ?, 'user', ?, ?, ?)
             """,
-            (message_id, thread_id, body, now),
+            (message_id, thread_id, body, now, "queued" if thread["status"] == "open" else "cancelled"),
         ).rowcount
         row = connection.execute(
             """
@@ -906,33 +1353,13 @@ def accept_user_review_thread_reply(
             raise ReviewFeedbackConflictError(
                 "review reply id was already used for different content"
             )
-        if not inserted and row["delivery_status"] == "queued":
-            claimed = connection.execute(
-                """
-                UPDATE review_messages
-                SET delivery_status = 'accepted', destination = NULL, error = NULL
-                WHERE id = ? AND delivery_status = 'queued'
-                """,
-                (message_id,),
-            ).rowcount
-            inserted = claimed
-        messages = connection.execute(
-            """
-            SELECT author, body FROM review_messages
-            WHERE thread_id = ? AND deleted_at IS NULL
-            ORDER BY created_at, id
-            """,
-            (thread_id,),
-        ).fetchall()
+        claimed = False
+        if row["delivery_status"] == "queued":
+            _enqueue_review_request(connection, report, "reply", message_id)
+            claimed = _claim_report_queue_head(connection, report, "reply", message_id)
+        prompt = _queued_reply_prompt(connection, task, report, thread_id, message_id, body)
         if inserted:
             _bump_review_revision(connection, report)
-    prompt = _format_user_review_reply_prompt(
-        task,
-        report,
-        thread_id,
-        message_id,
-        ((str(message["author"]), str(message["body"])) for message in messages),
-    )
     reply = ReviewThreadReply(
         message_id=message_id,
         thread_id=thread_id,
@@ -943,10 +1370,32 @@ def accept_user_review_thread_reply(
         body=body,
         prompt=prompt,
     )
-    if inserted:
+    if claimed:
         return reply, None
     status = "queued" if row["delivery_status"] == "accepted" else str(row["delivery_status"])
     return reply, ReviewFeedbackDelivery(status, row["destination"], row["error"])
+
+
+def _queued_reply_prompt(
+    connection: sqlite3.Connection,
+    task: str,
+    report: str,
+    thread_id: str,
+    message_id: str,
+    body: str,
+) -> str:
+    history = connection.execute(
+        """
+        SELECT author, body FROM review_messages
+        WHERE thread_id = ? AND id <> ? AND deleted_at IS NULL
+          AND (author = 'assistant' OR rowid < (SELECT rowid FROM review_messages WHERE id = ?))
+        ORDER BY created_at, rowid
+        """,
+        (thread_id, message_id, message_id),
+    ).fetchall()
+    messages = [(str(author), str(text)) for author, text in history]
+    messages.append(("user", body))
+    return _format_user_review_reply_prompt(task, report, thread_id, message_id, messages)
 
 
 def _format_user_review_reply_prompt(
@@ -1005,6 +1454,7 @@ def complete_user_review_thread_reply(
         ).rowcount
         if updated == 1:
             _bump_review_revision(connection, reply.report)
+            _advance_report_queue(connection, reply.report)
     if updated != 1:
         raise RuntimeError("review reply delivery state could not be updated")
 
@@ -1143,6 +1593,10 @@ def _review_thread_id(submission_id: str, index: int) -> str:
 
 def _review_assistant_reply_id(thread_id: str, turn_id: str) -> str:
     return str(uuid.uuid5(uuid.UUID(thread_id), f"assistant-reply:{turn_id}"))
+
+
+def _default_assistant_reply_id(thread_id: str, body: str) -> str:
+    return str(uuid.uuid5(uuid.UUID(thread_id), f"assistant:{body}"))
 
 
 def _authorized_report(
