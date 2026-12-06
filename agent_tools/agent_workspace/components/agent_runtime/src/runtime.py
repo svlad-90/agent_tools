@@ -13,6 +13,7 @@ from agent_tools.tools.task_context import render_slots as render_task_context_s
 
 from ...settings.api import AGENT_WORKSPACE_AGENTS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_CLAUDE_PERMISSION_MODE
+from ...settings.api import AGENT_WORKSPACE_DEFAULT_CODEX_MODEL
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEAD_TOKENS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEARTBEAT_SECONDS
 from ...settings.api import AGENT_WORKSPACE_DEFAULT_LIMITED_BASH_HEARTBEAT_TOKENS
@@ -23,12 +24,10 @@ from ...settings.api import AgentModelSettings
 from ...settings.api import TASK_CONTEXT_PROMPT_INJECTION_DEFAULT
 from ...settings.api import ai_agent_model_settings
 from ...settings.api import codex_model_choices_info
-from ...settings.api import codex_model_or_default
 from ...settings.api import normalize_agent
 from ...settings.api import system_prompt_for_model
 from ...task_sessions.api import AgentSessionState
 from ...task_sessions.api import prepare_task_agent_session
-from ...task_sessions.api import clear_task_agent_session
 from ...task_sessions.api import task_agent_has_saved_resumable_state
 from ...harness_adapter.api import claude_harness_settings
 from ...harness_adapter.api import codex_workspace_mcp_config_options
@@ -171,6 +170,7 @@ def build_ai_agent_console_command(
     workspace_mcp_trusted: bool = False,
     codex_remote_url: str | None = None,
     resume_with_prompt: bool = False,
+    codex_cwd: Path | None = None,
 ) -> list[str]:
     agent = normalize_agent(agent)
     if agent == "claude":
@@ -210,12 +210,12 @@ def build_ai_agent_console_command(
     )
     append_codex_low_redraw_tui_options(command, animations_enabled=codex_animations_enabled)
     if resume and resume_session_id:
-        command.extend(["resume", "--cd", str(workspace), "--no-alt-screen"])
+        command.extend(["resume", "--cd", str(codex_cwd or workspace), "--no-alt-screen"])
         command.append(resume_session_id)
         if resume_with_prompt:
             command.append(prompt)
         return command
-    command.extend(["--cd", str(workspace), "--no-alt-screen", prompt])
+    command.extend(["--cd", str(codex_cwd or workspace), "--no-alt-screen", prompt])
     return command
 
 
@@ -320,17 +320,26 @@ def prepare_ai_agent_launch_command(
     if agent == "codex":
         model_choices = codex_models or codex_model_choices_info(use_cli=False)
         requested_model = session_state.model or model_settings.model
-        resolved_model = codex_model_or_default(
-            requested_model,
-            choices=model_choices.choices,
+        resolved_default_model = (
+            model_settings.model
+            if (
+                model_settings.model in model_choices.choices
+                or AGENT_WORKSPACE_DEFAULT_CODEX_MODEL not in model_choices.choices
+            )
+            else AGENT_WORKSPACE_DEFAULT_CODEX_MODEL
         )
-        if model_choices.authoritative and resolved_model != requested_model:
-            clear_task_agent_session(task, agent)
-            session_state = prepare_task_agent_session(
-                task,
-                workspace,
-                agent,
-                model=resolved_model,
+        if (
+            model_choices.authoritative
+            and requested_model not in model_choices.choices
+            and resolved_default_model in model_choices.choices
+        ):
+            # Keep the persisted thread ID. Resume must continue the existing
+            # conversation even when its recorded model has been retired.
+            session_state = AgentSessionState(
+                agent=session_state.agent,
+                resume=session_state.resume,
+                session_id=session_state.session_id,
+                model=resolved_default_model,
                 reasoning_effort=(
                     session_state.reasoning_effort
                     if session_state.reasoning_effort
@@ -344,10 +353,7 @@ def prepare_ai_agent_launch_command(
         )
     elif agent == "codex" and model_choices.authoritative:
         model_settings = AgentModelSettings(
-            model=codex_model_or_default(
-                model_settings.model,
-                choices=model_choices.choices,
-            ),
+            model=resolved_default_model,
             reasoning_effort=model_settings.reasoning_effort,
         )
     _ = include_task_check
@@ -377,6 +383,8 @@ def prepare_ai_agent_launch_command(
             workspace_mcp_trusted=workspace_mcp_trusted,
             codex_remote_url=codex_remote_url,
             resume_with_prompt=resume_with_prompt,
+            # Keep Codex itself in the task directory for fresh and resumed turns.
+            codex_cwd=task.path,
         ),
         session_state=session_state,
         model_settings=model_settings,

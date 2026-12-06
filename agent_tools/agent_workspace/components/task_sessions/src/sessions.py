@@ -23,7 +23,6 @@ AGENT_EXTERNAL_ACTIVE_MARKER = "×"
 CODEX_SESSION_ID_RE = re.compile(
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
 )
-CODEX_THREAD_LOCK_GRACE_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -120,6 +119,7 @@ def save_task_agent_session(
     *,
     model: str = "",
     reasoning_effort: str = "",
+    run_id: str | None = None,
 ) -> None:
     agent = normalize_agent(agent)
     data = load_task_state(task)
@@ -133,6 +133,12 @@ def save_task_agent_session(
     session: dict[str, Any] = {"resume": True}
     if isinstance(session_id, str) and CODEX_SESSION_ID_RE.fullmatch(session_id):
         session["session_id"] = session_id
+        if run_id:
+            links = data.get("agent_run_sessions")
+            if not isinstance(links, dict):
+                links = {}
+            links[run_id] = session_id
+            data["agent_run_sessions"] = links
     else:
         old_session_id = previous_session.get("session_id")
         if isinstance(old_session_id, str) and CODEX_SESSION_ID_RE.fullmatch(old_session_id):
@@ -221,6 +227,7 @@ def reconcile_task_agent_run_session(
     *,
     home: Path | None = None,
     started_after: float | None = None,
+    use_saved_session: bool = True,
 ) -> str | None:
     if not run_id:
         return None
@@ -233,7 +240,7 @@ def reconcile_task_agent_run_session(
     if (
         session_id is not None
         and normalized_agent == "codex"
-        and _codex_session_resume_is_locked(session_id, home=home)
+        and not use_saved_session
     ):
         excluded_session_id = session_id
         session_id = None
@@ -254,8 +261,7 @@ def reconcile_task_agent_run_session(
         )
     if session_id is None or session_id == run_id:
         return None
-    save_task_agent_session(task, agent, session_id=session_id)
-    save_task_agent_run_session_id(task, run_id, session_id)
+    save_task_agent_session(task, agent, session_id=session_id, run_id=run_id)
     return session_id
 
 
@@ -386,8 +392,6 @@ def find_task_agent_session_id(
     agent = normalize_agent(agent)
     session = load_task_agent_session(task, agent)
     if session.session_id is not None:
-        if agent == "codex" and _codex_session_resume_is_locked(session.session_id, home=home):
-            return None
         return session.session_id
     if agent == "codex" and session.resume:
         return find_latest_codex_session_id(task, workspace, home=home)
@@ -667,54 +671,6 @@ def _claude_session_id_from_file(path: Path) -> str | None:
     if CODEX_SESSION_ID_RE.fullmatch(path.stem):
         return path.stem
     return None
-
-
-def _codex_session_resume_is_locked(session_id: str, home: Path | None = None) -> bool:
-    lock_path = _codex_thread_lock_path(session_id, home=home)
-    if not lock_path.is_file():
-        return False
-    if _path_is_open_by_process(lock_path):
-        return True
-    try:
-        age_seconds = time.time() - lock_path.stat().st_mtime
-    except OSError:
-        return False
-    if age_seconds < CODEX_THREAD_LOCK_GRACE_SECONDS:
-        return True
-    try:
-        lock_path.unlink()
-    except OSError:
-        return True
-    return False
-
-
-def _codex_thread_lock_path(session_id: str, home: Path | None = None) -> Path:
-    return (home or Path.home()) / ".codex" / "thread-writer-locks" / f"{session_id}.lock"
-
-
-def _path_is_open_by_process(path: Path) -> bool:
-    proc = Path("/proc")
-    if not proc.is_dir():
-        return False
-    try:
-        target = path.resolve()
-    except OSError:
-        return False
-    for process_dir in proc.iterdir():
-        if not process_dir.name.isdigit():
-            continue
-        fd_dir = process_dir / "fd"
-        try:
-            descriptors = tuple(fd_dir.iterdir())
-        except OSError:
-            continue
-        for descriptor in descriptors:
-            try:
-                if descriptor.resolve() == target:
-                    return True
-            except OSError:
-                continue
-    return False
 
 
 def _process_cmdline(pid: int) -> list[str]:

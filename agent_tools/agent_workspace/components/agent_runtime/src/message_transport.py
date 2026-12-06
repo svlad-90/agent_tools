@@ -5,6 +5,7 @@ import base64
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import stat
 import struct
@@ -28,6 +29,7 @@ class AgentMessageDelivery:
     accepted: bool
     destination: str = ""
     error: str = ""
+    outcome_unknown: bool = False
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class _ServerResources:
     runtime_dir: tempfile.TemporaryDirectory[str]
     server_log: BinaryIO
     approval_proxy: CodexApprovalProxy | None = None
+    terminal_proxies: dict[str, CodexApprovalProxy] = field(default_factory=dict)
     inflight_deliveries: int = 0
     deliveries_idle: threading.Event = field(default_factory=threading.Event)
 
@@ -216,6 +219,34 @@ class CodexAppServerTransport:
                 return None
             return self._remote_url(resources.runtime_dir)
 
+    def open_terminal(self, run_id: str, on_thread: Callable[[str, str], None]) -> str | None:
+        with self._lock:
+            resources = self._resources
+            if not self._ready or resources is None or resources.process.poll() is not None:
+                return None
+            if run_id in resources.terminal_proxies:
+                return None
+            runtime_path = Path(resources.runtime_dir.name)
+            # Keep the socket name short for platforms with small sockaddr_un paths.
+            socket_path = runtime_path / f"t-{secrets.token_hex(6)}.sock"
+            proxy = CodexApprovalProxy(
+                socket_path, runtime_path / "server.sock", self.approvals, on_thread=on_thread,
+            )
+            try:
+                proxy.start()
+            except OSError as error:
+                self.last_error = f"Codex terminal proxy failed to start: {error}"
+                return None
+            resources.terminal_proxies[run_id] = proxy
+            return f"unix://{socket_path}"
+
+    def close_terminal(self, run_id: str) -> None:
+        with self._lock:
+            resources = self._resources
+            proxy = resources.terminal_proxies.pop(run_id, None) if resources is not None else None
+        if proxy is not None:
+            proxy.close()
+
     def start(self) -> bool:
         with self._lock:
             if self._closed:
@@ -346,7 +377,14 @@ class CodexAppServerTransport:
                     timeout=self.delivery_timeout,
                     check=False,
                 )
-            except (OSError, subprocess.TimeoutExpired) as error:
+            except subprocess.TimeoutExpired:
+                return AgentMessageDelivery(
+                    False,
+                    destination=f"codex:{thread_id}",
+                    error=f"Codex did not confirm delivery within {self.delivery_timeout:g} seconds.",
+                    outcome_unknown=True,
+                )
+            except OSError as error:
                 return AgentMessageDelivery(False, error=str(error))
         finally:
             with self._lock:
@@ -426,7 +464,7 @@ class CodexAppServerTransport:
             return CodexThreadCreation(True, thread_id=thread_id)
         return CodexThreadCreation(False, error="Codex app-server returned no thread ID")
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = False) -> None:
         with self._lock:
             self._closed = True
             self._generation += 1
@@ -439,11 +477,17 @@ class CodexAppServerTransport:
                 start_event.set()
         if resources is None:
             return
+        if wait:
+            self._cleanup_resources(resources)
+            return
         threading.Thread(
             target=self._cleanup_resources,
             args=(resources,),
             name="codex-app-server-reaper",
-            daemon=True,
+            # Keep the parent process alive until the child app-server has
+            # exited. A daemon reaper can be killed together with the UI and
+            # leave the app-server holding its thread-writer lock.
+            daemon=False,
         ).start()
 
     def _launch_server(self) -> tuple[_ServerResources | None, str]:
@@ -524,15 +568,17 @@ class CodexAppServerTransport:
 
     def _cleanup_resources(self, resources: _ServerResources) -> None:
         resources.deliveries_idle.wait(timeout=self.delivery_timeout + 1.0)
+        for proxy in resources.terminal_proxies.values():
+            proxy.close()
         if resources.approval_proxy is not None:
             resources.approval_proxy.close()
         process = resources.process
         if process.poll() is None:
             process.terminate()
             try:
-                process.wait(timeout=5)
+                process.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.wait(timeout=5)
+                process.wait(timeout=30)
         resources.server_log.close()
         resources.runtime_dir.cleanup()

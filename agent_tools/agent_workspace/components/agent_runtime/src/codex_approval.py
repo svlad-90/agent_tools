@@ -68,6 +68,13 @@ class CodexApprovalBroker:
         self._resolved_by_report: set[tuple[int, str]] = set()
         self._resolved_order: deque[tuple[int, str]] = deque()
         self._listeners: list[Callable[[str, CodexApprovalRequest], None]] = []
+        self._next_connection_id = 1
+
+    def allocate_connection_id(self) -> int:
+        with self._lock:
+            connection_id = self._next_connection_id
+            self._next_connection_id += 1
+            return connection_id
 
     def add_listener(
         self,
@@ -230,23 +237,25 @@ class CodexApprovalBroker:
 
 
 class CodexApprovalProxy:
-    """Transparent Unix WebSocket proxy that mirrors app-server approvals."""
+    """Transparent Unix WebSocket proxy for approvals and terminal thread binding."""
 
     def __init__(
         self,
         listen_path: Path,
         upstream_path: Path,
         broker: CodexApprovalBroker,
+        *,
+        on_thread: Callable[[str, str], None] | None = None,
     ) -> None:
         self.listen_path = listen_path
         self.upstream_path = upstream_path
         self.broker = broker
+        self.on_thread = on_thread
         self._closed = threading.Event()
         self._listener: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._connections: set[socket.socket] = set()
         self._connections_lock = threading.Lock()
-        self._next_connection_id = 1
 
     def start(self) -> None:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -273,6 +282,10 @@ class CodexApprovalProxy:
         self._closed.set()
         listener = self._listener
         if listener is not None:
+            try:
+                listener.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             listener.close()
         with self._connections_lock:
             connections = tuple(self._connections)
@@ -300,9 +313,11 @@ class CodexApprovalProxy:
                 continue
             except OSError:
                 break
+            connection_id = self.broker.allocate_connection_id()
             with self._connections_lock:
-                connection_id = self._next_connection_id
-                self._next_connection_id += 1
+                if self._closed.is_set():
+                    client.close()
+                    break
                 self._connections.add(client)
             threading.Thread(
                 target=self._handle_connection,
@@ -314,6 +329,9 @@ class CodexApprovalProxy:
     def _handle_connection(self, connection_id: int, client: socket.socket) -> None:
         upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         with self._connections_lock:
+            if self._closed.is_set():
+                upstream.close()
+                return
             self._connections.add(upstream)
         try:
             upstream.connect(str(self.upstream_path))
@@ -322,9 +340,11 @@ class CodexApprovalProxy:
             response_header = _read_http_header(upstream)
             client.sendall(response_header)
             upstream_write_lock = threading.Lock()
+            thread_requests: dict[int | str, str] = {}
+            thread_requests_lock = threading.Lock()
             downstream = threading.Thread(
                 target=self._forward_server_frames,
-                args=(connection_id, upstream, client, upstream_write_lock),
+                args=(connection_id, upstream, client, upstream_write_lock, thread_requests, thread_requests_lock),
                 name=f"codex-approval-downstream-{connection_id}",
                 daemon=True,
             )
@@ -334,6 +354,8 @@ class CodexApprovalProxy:
                 client,
                 upstream,
                 upstream_write_lock,
+                thread_requests,
+                thread_requests_lock,
             )
         except OSError:
             pass
@@ -354,10 +376,13 @@ class CodexApprovalProxy:
         upstream: socket.socket,
         client: socket.socket,
         upstream_write_lock: threading.Lock,
+        thread_requests: dict[int | str, str],
+        thread_requests_lock: threading.Lock,
     ) -> None:
         assembler = _WebSocketMessageAssembler()
         try:
             while not self._closed.is_set():
+                bound_thread: tuple[str, str] | None = None
                 frame = _read_websocket_frame(upstream)
                 message = assembler.feed(frame.opcode, frame.fin, frame.payload)
                 if message is not None:
@@ -365,6 +390,20 @@ class CodexApprovalProxy:
                     if payload is not None:
                         method = payload.get("method")
                         params = payload.get("params")
+                        request_id = payload.get("id")
+                        if (
+                            self.on_thread is not None
+                            and isinstance(request_id, (int, str))
+                            and method is None
+                            and ("result" in payload or "error" in payload)
+                        ):
+                            with thread_requests_lock:
+                                request_method = thread_requests.pop(request_id, None)
+                            result = payload.get("result")
+                            thread = result.get("thread") if isinstance(result, dict) else None
+                            thread_id = thread.get("id") if isinstance(thread, dict) else None
+                            if request_method is not None and isinstance(thread_id, str):
+                                bound_thread = request_method, thread_id
                         if (
                             isinstance(method, str)
                             and method in _APPROVAL_METHODS
@@ -407,6 +446,8 @@ class CodexApprovalProxy:
                                     thread_id,
                                 )
                 client.sendall(frame.raw)
+                if bound_thread is not None and self.on_thread is not None:
+                    self.on_thread(*bound_thread)
         except OSError:
             pass
         finally:
@@ -421,6 +462,8 @@ class CodexApprovalProxy:
         client: socket.socket,
         upstream: socket.socket,
         upstream_write_lock: threading.Lock,
+        thread_requests: dict[int | str, str],
+        thread_requests_lock: threading.Lock,
     ) -> None:
         assembler = _WebSocketMessageAssembler()
         pending_text_frames: list[bytes] = []
@@ -441,6 +484,16 @@ class CodexApprovalProxy:
             should_forward = True
             if message is not None:
                 payload = _json_object(message)
+                if payload is not None and self.on_thread is not None:
+                    method = payload.get("method")
+                    request_id = payload.get("id")
+                    if (
+                        isinstance(method, str)
+                        and method in {"thread/start", "thread/resume"}
+                        and isinstance(request_id, (int, str))
+                    ):
+                        with thread_requests_lock:
+                            thread_requests[request_id] = method
                 if (
                     payload is not None
                     and "id" in payload

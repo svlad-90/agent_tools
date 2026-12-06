@@ -21,14 +21,12 @@ with the desktop settings:
 by harness hooks, task context injection, status tracking, and task-local log
 placement.
 
-`CodexAppServerTransport` owns a private app-server used by both the embedded
-Codex TUI and non-interactive message delivery. Callers pass its `remote_url`
-to the Codex launch builder and deliver messages by thread ID; the transport
-uses the Codex CLI's app-server-aware `queue --remote --resume` command rather
-than writing terminal input. Agent Workspace enables the hook feature and
-harness definitions when it starts the private app-server. Before the first TUI
-launch for a task, it creates an empty thread through the app-server and
-persists that thread ID; the TUI then resumes it with the initial task prompt.
-Consequently the first `SessionStart` hook can resolve the task by session ID.
-Like the equivalent dangerous CLI flag, the thread override trusts every loaded
-hook, including project and user hooks.
+`CodexAppServerTransport` owns one private app-server shared by the embedded
+Codex windows and report delivery. Each window connects through its own Unix
+socket. The proxy matches the response to that window's `thread/start` or
+`thread/resume` request, and Agent Workspace saves the returned thread ID with
+the local window run ID. A resumed window must confirm the saved thread ID.
+Report delivery waits for this confirmation and uses Codex's
+`queue --remote --resume` command with the confirmed ID. Agent Workspace starts
+Codex in the task directory, so the first `SessionStart` hook can resolve the
+task even before the thread ID is saved.

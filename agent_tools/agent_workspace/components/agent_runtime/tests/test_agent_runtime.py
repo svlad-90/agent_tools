@@ -6,6 +6,8 @@ import sys
 import threading
 import time
 
+import pytest
+
 from agent_tools.agent_workspace.components.test_support.src.helpers import *
 from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessageDelivery
 from agent_tools.agent_workspace.components.agent_runtime.api import CodexAppServerTransport
@@ -328,8 +330,10 @@ def test_codex_app_server_transport_does_not_lock_status_during_delivery(
     assert deliveries == [AgentMessageDelivery(True, destination="codex:thread-123")]
 
 
-def test_codex_app_server_transport_does_not_retry_accepted_queue_warning(
+@pytest.mark.parametrize("queue_timeout", [False, True])
+def test_codex_app_server_transport_distinguishes_accepted_and_unknown_delivery(
     monkeypatch: pytest.MonkeyPatch,
+    queue_timeout: bool,
 ) -> None:
     class FakeProcess:
         returncode: int | None = None
@@ -357,6 +361,8 @@ def test_codex_app_server_transport_does_not_retry_accepted_queue_warning(
         command: list[str],
         **_kwargs: object,
     ) -> subprocess.CompletedProcess[str]:
+        if queue_timeout:
+            raise subprocess.TimeoutExpired(command, timeout=1)
         return subprocess.CompletedProcess(
             command,
             0,
@@ -373,7 +379,8 @@ def test_codex_app_server_transport_does_not_retry_accepted_queue_warning(
     delivery = transport.deliver("thread-123", "Review feedback")
     transport.close()
 
-    assert delivery.accepted
+    assert delivery.accepted is not queue_timeout
+    assert delivery.outcome_unknown is queue_timeout
     assert delivery.destination == "codex:thread-123"
 
 
@@ -731,7 +738,7 @@ def test_resumed_ai_launch_uses_harness_adapter_prompt_instead_of_task_check_dum
     )
 
     assert launch.session_state.resume
-    assert launch.command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+    assert launch.command[-5:] == ["resume", "--cd", str(task), "--no-alt-screen", session_id]
     _assert_codex_low_redraw_tui_options(launch.command)
     assert all("Workspace policy is delivered by harness hooks" not in part for part in launch.command)
     assert all("front_door_bell.py" not in part for part in launch.command)
@@ -821,29 +828,37 @@ def test_codex_resume_command_does_not_override_recorded_session_model(tmp_path:
     assert command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
 
 
-def test_codex_precreated_thread_resumes_with_initial_prompt(tmp_path: Path) -> None:
-    session_id = "019feba2-e25e-76e1-9468-aa399758268f"
-
-    command = build_ai_agent_console_command(
-        tmp_path,
-        "initial task prompt",
-        "codex",
-        codex_executable="codex-bin",
-        claude_executable="claude-bin",
-        resume=True,
-        resume_session_id=session_id,
-        codex_remote_url="unix:///tmp/agent-workspace.sock",
-        resume_with_prompt=True,
+def test_prepare_fresh_remote_codex_launch_uses_task_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    monkeypatch.setattr(
+        "agent_tools.agent_workspace.components.task_sessions.src.sessions.find_latest_codex_session_id",
+        lambda *_args, **_kwargs: None,
     )
 
-    assert command[-6:] == [
-        "resume",
-        "--cd",
-        str(tmp_path),
-        "--no-alt-screen",
-        session_id,
-        "initial task prompt",
-    ]
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model="gpt-5.6-sol",
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(("gpt-5.6-sol",), "test", authoritative=True),
+        codex_remote_url="unix:///tmp/agent-workspace.sock",
+    )
+
+    assert launch.session_state.session_id is None
+    assert launch.command[:3] == ["codex-bin", "--remote", "unix:///tmp/agent-workspace.sock"]
+    assert launch.command[-4:-1] == ["--cd", str(task), "--no-alt-screen"]
+    assert "workspace task `sample-task`" in launch.command[-1]
+    assert f'-c mcp_servers.agent_tools_workspace.env.PYTHONPATH="{tmp_path}"' in _joined_pairs(launch.command)
 
 
 def test_prepare_ai_agent_launch_command_builds_command_from_session_and_model_settings(
@@ -881,7 +896,7 @@ def test_prepare_ai_agent_launch_command_builds_command_from_session_and_model_s
     assert "--model" not in launch.command
     assert 'model_reasoning_effort="medium"' not in launch.command
     assert "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex" in " ".join(launch.command)
-    assert launch.command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+    assert launch.command[-5:] == ["resume", "--cd", str(task), "--no-alt-screen", session_id]
     _assert_codex_low_redraw_tui_options(launch.command)
     assert all("Workspace policy is delivered by harness hooks" not in part for part in launch.command)
     assert all("front_door_bell.py" not in part for part in launch.command)
@@ -926,12 +941,14 @@ def test_prepare_ai_agent_launch_command_restores_saved_model_settings(
     assert launch.model_settings.reasoning_effort == "high"
     assert "--model" not in launch.command
     assert 'model_reasoning_effort="high"' not in launch.command
-    assert launch.command[-5:] == ["resume", "--cd", str(tmp_path), "--no-alt-screen", session_id]
+    assert launch.command[-5:] == ["resume", "--cd", str(task), "--no-alt-screen", session_id]
 
 
-def test_prepare_ai_agent_launch_command_falls_back_when_saved_codex_model_is_unavailable(
+@pytest.mark.parametrize("configured_model", ["gpt-5.6-sol", "gpt-5.6-luna"])
+def test_prepare_ai_agent_launch_command_keeps_session_when_saved_codex_model_is_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    configured_model: str,
 ) -> None:
     task = tmp_path / "tasks" / "sample-task"
     task.mkdir(parents=True)
@@ -947,29 +964,28 @@ def test_prepare_ai_agent_launch_command_falls_back_when_saved_codex_model_is_un
         summary,
         tmp_path,
         "codex",
-        codex_model="gpt-5.5",
+        codex_model=configured_model,
         codex_reasoning="medium",
         claude_model="sonnet",
         claude_effort="low",
         codex_executable="codex-bin",
         claude_executable="claude-bin",
         codex_models=AgentModelChoices(
-            ("gpt-5.6-sol",),
+            ("gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.6-luna"),
             "test",
             authoritative=True,
         ),
     )
 
-    assert not launch.session_state.resume
-    assert launch.session_state.session_id is None
-    assert launch.model_settings.model == "gpt-5.6-sol"
-    assert launch.command[-2] == "--no-alt-screen"
-    assert "--model" in launch.command
-    assert launch.command[launch.command.index("--model") + 1] == "gpt-5.6-sol"
+    assert launch.session_state.resume
+    assert launch.session_state.session_id == session_id
+    assert launch.model_settings.model == configured_model
+    assert launch.command[-1] == session_id
+    assert "--model" not in launch.command
     saved_session = load_task_agent_session(summary, "codex")
     assert saved_session.resume
-    assert saved_session.session_id is None
-    assert saved_session.model == "gpt-5.6-sol"
+    assert saved_session.session_id == session_id
+    assert saved_session.model == "gpt-5.5"
 
 
 def test_prepare_ai_agent_launch_command_keeps_saved_codex_model_without_authoritative_catalog(
@@ -1003,6 +1019,30 @@ def test_prepare_ai_agent_launch_command_keeps_saved_codex_model_without_authori
     assert launch.session_state.session_id == session_id
     assert launch.model_settings.model == "gpt-5.5"
     assert "--model" not in launch.command
+
+
+def test_prepare_fresh_codex_launch_does_not_replace_configured_model_with_catalog_head(
+    tmp_path: Path,
+) -> None:
+    task = tmp_path / "tasks" / "sample-task"
+    task.mkdir(parents=True)
+    summary = discover_tasks_with_context(task, tmp_path)
+    launch = prepare_ai_agent_launch_command(
+        summary,
+        tmp_path,
+        "codex",
+        codex_model="gpt-5.6-sol",
+        codex_reasoning="medium",
+        claude_model="sonnet",
+        claude_effort="low",
+        codex_executable="codex-bin",
+        claude_executable="claude-bin",
+        codex_models=AgentModelChoices(("gpt-6.2-sol",), "test", authoritative=True),
+    )
+
+    assert launch.model_settings.model == "gpt-5.6-sol"
+    assert launch.command[launch.command.index("--model") + 1] == "gpt-5.6-sol"
+    assert load_task_agent_session(summary, "codex").model == "gpt-5.6-sol"
 
 
 def test_codex_console_command_can_resume_session(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import ExitStack
 from pathlib import Path
 import socket
 import threading
@@ -35,6 +36,73 @@ def _register(
         send_response=responses.append,
     )
     return broker.list_pending()[0].token
+
+
+def test_terminal_proxies_correlate_thread_responses_per_window(tmp_path: Path) -> None:
+    broker = CodexApprovalBroker()
+    bound: list[tuple[str, str, str]] = []
+    signals = {run_id: threading.Event() for run_id in ("fresh", "restored")}
+    upstream_path = tmp_path / "server.sock"
+
+    def observe(run_id: str, method: str, thread_id: str) -> None:
+        bound.append((run_id, method, thread_id))
+        signals[run_id].set()
+
+    def send(connection: socket.socket, payload: dict[str, object], *, masked: bool = False) -> None:
+        connection.sendall(_encode_websocket_frame(json.dumps(payload).encode(), masked=masked))
+
+    with ExitStack() as stack:
+        listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        listener.settimeout(3)
+        listener.bind(str(upstream_path))
+        listener.listen()
+        connections = {}
+        for run_id in signals:
+            path = tmp_path / f"{run_id}.sock"
+            proxy = CodexApprovalProxy(
+                path, upstream_path, broker,
+                on_thread=lambda method, thread_id, run_id=run_id: observe(run_id, method, thread_id),
+            )
+            proxy.start()
+            stack.callback(proxy.close)
+            client = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            client.settimeout(3)
+            client.connect(str(path))
+            client.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n")
+            upstream, _address = listener.accept()
+            stack.enter_context(upstream)
+            upstream.settimeout(3)
+            _read_http_header(upstream)
+            upstream.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")
+            _read_http_header(client)
+            connections[run_id] = client, upstream
+
+        fresh_client, fresh_upstream = connections["fresh"]
+        restored_client, restored_upstream = connections["restored"]
+        for client, upstream, method in (
+            (fresh_client, fresh_upstream, "thread/start"),
+            (restored_client, restored_upstream, "thread/resume"),
+        ):
+            send(client, {"id": 2, "method": method, "params": {}}, masked=True)
+            assert json.loads(_read_websocket_frame(upstream).payload)["method"] == method
+        send(restored_upstream, {"id": 9, "result": {"thread": {"id": "unrelated"}}})
+        _read_websocket_frame(restored_client)
+        send(restored_upstream, {"id": 2, "result": {"thread": {"id": "existing-thread"}}})
+        _read_websocket_frame(restored_client)
+        assert signals["restored"].wait(2)
+        assert bound == [("restored", "thread/resume", "existing-thread")]
+        send(fresh_upstream, {"id": 2, "result": {"thread": {"id": "new-thread"}}})
+        _read_websocket_frame(fresh_client)
+        assert signals["fresh"].wait(2)
+        assert bound[-1] == ("fresh", "thread/start", "new-thread")
+
+        for client, upstream in connections.values():
+            send(upstream, {
+                "id": 7, "method": "item/commandExecution/requestApproval",
+                "params": {"threadId": "thread", "turnId": "turn", "itemId": "item"},
+            })
+            _read_websocket_frame(client)
+        assert len(broker.list_pending()) == 2
 
 
 def test_broker_resolves_exact_pending_command_request_once() -> None:

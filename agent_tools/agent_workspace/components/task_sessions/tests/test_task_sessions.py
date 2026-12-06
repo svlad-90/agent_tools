@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
+
 from agent_tools.agent_workspace.components.task_catalog.api import discover_tasks
 from agent_tools.agent_workspace.components.task_sessions.api import AGENT_WORKSPACE_TASK_STATE_FILE
 from agent_tools.agent_workspace.components.task_sessions.api import task_path_for_agent_session
@@ -146,9 +148,10 @@ def test_reconcile_task_agent_run_session_scans_once_and_ignores_older_sessions(
     assert calls == [123.0]
 
 
-def test_reconcile_task_agent_run_session_replaces_locked_cached_session(
+@pytest.mark.parametrize("use_saved_session", [True, False])
+def test_reconcile_task_agent_run_session_keeps_resumed_session(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    use_saved_session: bool,
 ) -> None:
     workspace = tmp_path
     task = workspace / "tasks" / "sample-task"
@@ -166,11 +169,9 @@ def test_reconcile_task_agent_run_session_replaces_locked_cached_session(
     new_file.write_text(json.dumps({"message": {"content": prompt}}), encoding="utf-8")
     os.utime(old_file, (250.0, 250.0))
     os.utime(new_file, (200.0, 200.0))
-    monkeypatch.setattr(
-        "agent_tools.agent_workspace.components.task_sessions.src.sessions._codex_session_resume_is_locked",
-        lambda _session_id, *, home=None: True,
-    )
-
+    lock_path = workspace / ".codex" / "thread-writer-locks" / f"{old_id}.lock"
+    lock_path.parent.mkdir(parents=True)
+    lock_path.touch()
     assert reconcile_task_agent_run_session(
         summary,
         workspace,
@@ -178,8 +179,9 @@ def test_reconcile_task_agent_run_session_replaces_locked_cached_session(
         "run-1",
         home=workspace,
         started_after=150.0,
-    ) == new_id
-    assert load_task_agent_run_session_id(summary, "run-1") == new_id
+        use_saved_session=use_saved_session,
+    ) == (old_id if use_saved_session else new_id)
+    assert load_task_agent_run_session_id(summary, "run-1") == (old_id if use_saved_session else new_id)
 
 
 def test_find_latest_codex_session_id_filters_sessions_before_current_launch(tmp_path: Path) -> None:
@@ -748,7 +750,7 @@ def test_task_agent_selection_with_resumable_fallback_prefers_saved_session_agen
     assert task_agent_selection_with_resumable_fallback(summary, workspace, "claude", home=home) == "codex"
 
 
-def test_codex_resume_removes_stale_thread_writer_lock(
+def test_codex_resume_keeps_saved_session_when_lock_is_stale(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -766,14 +768,13 @@ def test_codex_resume_removes_stale_thread_writer_lock(
     lock_path.write_text("", encoding="utf-8")
     stale_time = time.time() - 60
     os.utime(lock_path, (stale_time, stale_time))
-    monkeypatch.setattr("agent_tools.agent_workspace.components.task_sessions.src.sessions._path_is_open_by_process", lambda _path: False)
     save_task_agent_session(summary, "codex", session_id=session_id)
 
     assert find_task_agent_session_id(summary, workspace, "codex", home=home) == session_id
-    assert not lock_path.exists()
+    assert lock_path.exists()
 
 
-def test_codex_resume_skips_live_thread_writer_lock(
+def test_codex_resume_keeps_saved_session_when_writer_is_live(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -789,10 +790,9 @@ def test_codex_resume_skips_live_thread_writer_lock(
     lock_path = home / ".codex" / "thread-writer-locks" / f"{session_id}.lock"
     lock_path.parent.mkdir(parents=True)
     lock_path.write_text("", encoding="utf-8")
-    monkeypatch.setattr("agent_tools.agent_workspace.components.task_sessions.src.sessions._path_is_open_by_process", lambda _path: True)
     save_task_agent_session(summary, "codex", session_id=session_id)
 
-    assert find_task_agent_session_id(summary, workspace, "codex", home=home) is None
+    assert find_task_agent_session_id(summary, workspace, "codex", home=home) == session_id
     assert lock_path.exists()
 
 
