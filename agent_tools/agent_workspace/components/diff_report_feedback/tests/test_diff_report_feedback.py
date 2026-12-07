@@ -596,7 +596,7 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             expected_status=200,
         )
         thread_id = submitted["thread_ids"][0]
-        review_feedback_module.append_review_thread_reply(
+        previous_answer = review_feedback_module.append_review_thread_reply(
             report.parents[2], thread_id, "The original behavior is preserved.",
         )
         message_id = str(uuid.uuid4())
@@ -613,7 +613,17 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             payload,
             expected_status=202,
         )
-        _wait_until(lambda: len(delivered) == 3)
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+        threads_url = f"{handle.base_url}/api/v1/review-threads?{query}"
+        _wait_until(
+            lambda: any(
+                message["id"] == message_id and message["delivery_status"] == "delivered"
+                for thread in _json_get(threads_url)["threads"]
+                for message in thread["messages"]
+            )
+        )
         repeated = _json_post(
             f"{handle.base_url}/api/v1/review-thread/reply",
             payload,
@@ -624,10 +634,7 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             {**payload, "body": "Different content."},
             expected_status=409,
         )
-        query = urllib.parse.urlencode(
-            {"report": report.as_uri(), "report_token": "report-secret"}
-        )
-        listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+        listed = _json_get(threads_url)
 
         assert replied["status"] == "queued"
         assert replied["error"] == "agent is busy"
@@ -636,9 +643,16 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
         assert conflict["error"] == "review reply id was already used for different content"
         assert len(delivered) == 3
         assert delivered[1].thread_id == thread_id
-        assert "User: Please preserve this behavior." in delivered[1].prompt
-        assert "User: Can you also add a regression test?" in delivered[1].prompt
-        assert "regenerate this same HTML report" in delivered[1].prompt
+        prompt = delivered[1].prompt
+        assert "Please preserve this behavior." not in prompt
+        assert "The original behavior is preserved." not in prompt
+        assert "User: Can you also add a regression test?" in prompt
+        assert f"User Message ID: {message_id}" in prompt
+        assert f"Previous Assistant Message ID when submitted: {previous_answer['id']}" in prompt
+        assert f"Answer the user message with ID {message_id}" in prompt
+        assert "diff_report_review_get" in prompt
+        assert "regenerate this same HTML report" in prompt
+        assert delivered[2].prompt == prompt
         messages = listed["threads"][0]["messages"]
         assert [message["body"] for message in messages] == [
             "Please preserve this behavior.",
@@ -646,6 +660,14 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             "Can you also add a regression test?",
         ]
         assert messages[2]["delivery_status"] == "delivered"
+
+        review_feedback_module.append_review_thread_reply(
+            report.parents[2], thread_id, "A later answer arrived.",
+        )
+        repeated_request, _ = review_feedback_module.accept_user_review_thread_reply(
+            tmp_path, report.as_uri(), "report-secret", thread_id, message_id, payload["body"],
+        )
+        assert repeated_request.prompt == prompt
     finally:
         handle.stop()
 
@@ -1184,8 +1206,11 @@ def test_review_feedback_queue_preserves_report_order_across_recovery(tmp_path: 
     assert feedback.claim_queued_review_feedback_request(reply) is None
     prepared = feedback.prepare_review_feedback_for_delivery(reply)
     assert prepared is not None
-    assert "Answered the first item." in prepared.prompt
+    assert "Answered the first item." not in prepared.prompt
     assert "Later follow-up." not in prepared.prompt
+    assert "User: First follow-up." in prepared.prompt
+    assert "No earlier assistant message existed" in prepared.prompt
+    assert prepared.prompt == reply.prompt
     feedback.complete_review_feedback_request(reply, delivered)
     _, threads = feedback.list_review_threads(tmp_path, report.as_uri(), "report-secret")
     assert {thread["processing_message_id"] for thread in threads if thread["processing_message_id"]} == {
@@ -1215,7 +1240,9 @@ def test_review_feedback_queue_preserves_report_order_across_recovery(tmp_path: 
         worker.enqueue(later_reply)
         _wait_until(lambda: events.publish.called)
         assert [request.message_id for request in dispatched] == [later_reply.message_id]
-        assert "Answered the follow-up." in dispatched[0].prompt
+        assert "Answered the follow-up." not in dispatched[0].prompt
+        assert "User: Later follow-up." in dispatched[0].prompt
+        assert dispatched[0].prompt == later_reply.prompt
     finally:
         worker.close()
 

@@ -58,6 +58,7 @@ def review_feedback_script() -> str:
   let reportReloadPending = false;
   let reportContentSwapInFlight = false;
   let approvalLoadInFlight = false;
+  let approvalReloadRequested = false;
   let approvalDecisionInFlight = false;
   let approvalDialog = null;
 
@@ -945,6 +946,25 @@ def review_feedback_script() -> str:
       ? latest : null;
   }
 
+  function approvalMatchesProcessingThread(approval, thread) {
+    if (!approval.thread_id || thread.status !== "open") {
+      return false;
+    }
+    const message = processingThreadMessage(thread);
+    if (!message) {
+      return false;
+    }
+    const delivery = message.delivery_status ? message : thread;
+    return delivery.delivery_status === "delivered"
+      && delivery.destination === `codex:${approval.thread_id}`;
+  }
+
+  function reportShowsApproval(approval) {
+    return Array.from(threads.values()).some(
+      thread => approvalMatchesProcessingThread(approval, thread)
+    );
+  }
+
   function threadProgress(thread) {
     const messages = thread.messages || [];
     const latest = messages.length ? messages[messages.length - 1] : null;
@@ -956,7 +976,7 @@ def review_feedback_script() -> str:
     }
     if (processing) {
       const destination = processing.destination || thread.destination || "";
-      if (Array.from(approvals.values()).some(approval => `codex:${approval.thread_id}` === destination)) {
+      if (Array.from(approvals.values()).some(approval => approvalMatchesProcessingThread(approval, thread))) {
         return {state: "queued", label: "Waiting for approval", busy: false};
       }
       const activeMessageId = activeUserMessageByDestination.get(destination);
@@ -1325,6 +1345,9 @@ def review_feedback_script() -> str:
     overviewEntries.sort(compareThreadOverviewEntries);
     renderThreadOverview(overviewEntries);
     renderDrafts();
+    if (approvals.size || approvalDialog) {
+      renderApprovals(false);
+    }
     if (focusedReply) {
       const card = document.querySelector(
         `.review-thread-card[data-review-thread-id="${cssEscape(focusedReply)}"]`
@@ -1455,7 +1478,7 @@ def review_feedback_script() -> str:
 
   async function submitApprovalDecision(approval, action) {
     const server = feedbackServer();
-    if (!server || approvalDecisionInFlight) {
+    if (!server || approvalDecisionInFlight || !reportShowsApproval(approval)) {
       return;
     }
     approvalDecisionInFlight = true;
@@ -1574,6 +1597,9 @@ def review_feedback_script() -> str:
   }
 
   function showApprovalDialog(approval) {
+    if (!reportShowsApproval(approval)) {
+      return;
+    }
     closeApprovalDialog();
     const dialog = document.createElement("dialog");
     dialog.className = "approval-dialog";
@@ -1595,18 +1621,24 @@ def review_feedback_script() -> str:
     dialog.showModal();
   }
 
-  function renderApprovals() {
+  function renderApprovals(refreshProgress = true) {
     document.querySelectorAll(".approval-request-panel").forEach((node) => node.remove());
-    for (const destination of activeUserMessageByDestination.keys()) {
-      refreshThreadProgress(destination);
+    if (refreshProgress) {
+      for (const destination of activeUserMessageByDestination.keys()) {
+        refreshThreadProgress(destination);
+      }
     }
-    if (!approvals.size) {
+    const visibleApprovals = Array.from(approvals.values()).filter(reportShowsApproval);
+    if (approvalDialog && !visibleApprovals.some(approval => approval.token === approvalDialog.dataset.approvalToken)) {
+      closeApprovalDialog();
+    }
+    if (!visibleApprovals.length) {
       return;
     }
     const panel = document.createElement("aside");
     panel.className = "approval-request-panel";
     panel.setAttribute("aria-live", "assertive");
-    for (const approval of approvals.values()) {
+    for (const approval of visibleApprovals) {
       const card = approvalDetails(approval, true);
       const details = document.createElement("button");
       details.type = "button";
@@ -1623,11 +1655,11 @@ def review_feedback_script() -> str:
 
   async function loadApprovals() {
     const server = feedbackServer();
-    if (
-      !server
-      || !server.data.capabilities.includes("approval_requests")
-      || approvalLoadInFlight
-    ) {
+    if (!server || !server.data.capabilities.includes("approval_requests")) {
+      return;
+    }
+    if (approvalLoadInFlight) {
+      approvalReloadRequested = true;
       return;
     }
     approvalLoadInFlight = true;
@@ -1655,17 +1687,40 @@ def review_feedback_script() -> str:
       setStatus(`Could not load permission requests: ${error.message || error}`, true);
     } finally {
       approvalLoadInFlight = false;
+      if (approvalReloadRequested) {
+        approvalReloadRequested = false;
+        loadApprovals();
+      }
+    }
+  }
+
+  function disconnectThreadEvents() {
+    if (reviewEventSource) {
+      reviewEventSource.close();
+    }
+    reviewEventSource = null;
+    reviewEventSourcePort = null;
+    const destinations = Array.from(agentProgress.keys());
+    agentProgress.clear();
+    for (const destination of destinations) {
+      refreshThreadProgress(destination);
     }
   }
 
   function connectThreadEvents() {
+    if (document.hidden || reportReloadPending) {
+      disconnectThreadEvents();
+      return;
+    }
     const server = feedbackServer();
+    if (!server) {
+      return;
+    }
     if (
-      reportReloadPending
-      || !server
-      || !server.data.capabilities.includes("review_feedback_events")
+      !server.data.capabilities.includes("review_feedback_events")
       || typeof window.EventSource !== "function"
     ) {
+      disconnectThreadEvents();
       return;
     }
     if (
@@ -1675,9 +1730,7 @@ def review_feedback_script() -> str:
     ) {
       return;
     }
-    if (reviewEventSource) {
-      reviewEventSource.close();
-    }
+    disconnectThreadEvents();
     const query = new URLSearchParams({
       report: window.location.href,
       report_token: tokenMeta.content,
@@ -1739,9 +1792,7 @@ def review_feedback_script() -> str:
       }
     });
     reviewEventSource.addEventListener("report-content", function () {
-      reviewEventSource.close();
-      reviewEventSource = null;
-      reviewEventSourcePort = null;
+      disconnectThreadEvents();
       reloadUpdatedReport();
     });
   }
@@ -2319,10 +2370,13 @@ def review_feedback_script() -> str:
   });
 
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") {
-      loadThreads(true);
-      connectThreadEvents();
+    if (document.hidden) {
+      disconnectThreadEvents();
+      return;
     }
+    loadThreads(true);
+    loadApprovals();
+    connectThreadEvents();
   });
 
   document.addEventListener("input", function (event) {

@@ -12,6 +12,7 @@ from ..src.review_feedback import ReviewFeedbackSubmission
 from ..src.review_feedback import ReviewFeedbackRequest
 from ..src.review_feedback import ReviewThreadReply
 from ..src.review_feedback import append_review_thread_reply
+from ..src.review_feedback import read_review_thread
 from ..src.review_feedback import review_report_token
 from ..src.review_feedback import review_report_revision
 
@@ -28,6 +29,7 @@ __all__ = [
     "ReviewFeedbackRequest",
     "ReviewThreadReply",
     "append_review_thread_reply",
+    "read_review_thread",
     "review_report_token",
     "review_report_revision",
 ]

@@ -39,24 +39,23 @@ def feedback_script() -> str:
     }
   }
 
-  function withTimeout(promise, timeoutMs) {
-    const timeout = new Promise((_, reject) => {
-      window.setTimeout(() => reject(new Error("timeout")), timeoutMs);
-    });
-    return Promise.race([promise, timeout]);
-  }
-
   async function handshake(port) {
     const url = `http://127.0.0.1:${port}/api/v1/handshake`;
-    const response = await withTimeout(fetch(url, { method: "GET", mode: "cors" }), timeoutMs);
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetch(url, { method: "GET", mode: "cors", signal: controller.signal });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const data = await response.json();
+      if (!data || data.ok !== true || !Array.isArray(data.capabilities)) {
+        throw new Error("invalid handshake");
+      }
+      return { port, data };
+    } finally {
+      window.clearTimeout(timer);
     }
-    const data = await response.json();
-    if (!data || data.ok !== true || !Array.isArray(data.capabilities)) {
-      throw new Error("invalid handshake");
-    }
-    return { port, data };
   }
 
   function reviewFeedbackServerMatchesReport(data) {

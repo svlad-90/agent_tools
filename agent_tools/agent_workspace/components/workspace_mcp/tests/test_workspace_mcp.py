@@ -75,6 +75,7 @@ def test_workspace_mcp_lists_agent_search_tools(tmp_path: Path) -> None:
         "diff_report_init_comments",
         "diff_report_render",
         "diff_report_render_json",
+        "diff_report_review_get",
         "diff_report_review_reply",
         "java_code_map_batch",
         "java_code_map_call_graph",
@@ -600,6 +601,7 @@ with tempfile.TemporaryDirectory() as workspace_text:
         "diff_report_init_comments",
         "diff_report_render",
         "diff_report_render_json",
+        "diff_report_review_get",
         "diff_report_review_reply",
         "java_code_map_batch",
         "java_code_map_call_graph",
@@ -1753,6 +1755,18 @@ def test_workspace_mcp_diff_report_records_agent_review_reply(tmp_path: Path) ->
     assert conflict["result"]["isError"] is True
     assert "already used for different content" in conflict["result"]["content"][0]["text"]
     assert next_turn["result"]["isError"] is False
+    lookup = {"task": "tasks/sample", "thread_id": thread_id}
+    result = _mcp_call(server, "diff_report_review_get", lookup)["result"]
+    assert result["isError"] is False
+    thread = result["structuredContent"]["thread"]
+    assert thread["id"] == thread_id
+    assert thread["report"] == "report/diff/review.html"
+    assert thread["file"] == "app.py"
+    assert [message["author"] for message in thread["messages"]] == ["user", "assistant", "assistant"]
+    assert [message["id"] for message in thread["messages"][1:]] == [
+        arguments["reply_id"], "20000000-0000-4000-8000-000000000002",
+    ]
+    assert "Handle the empty value." in result["content"][0]["text"]
     database = report.parent / "review-feedback.sqlite3"
     with sqlite3.connect(database) as connection:
         messages = connection.execute(
@@ -1775,6 +1789,9 @@ def test_workspace_mcp_diff_report_records_agent_review_reply(tmp_path: Path) ->
     )
     assert rejected["result"]["isError"] is True
     assert "review thread was not found" in rejected["result"]["content"][0]["text"]
+    missing = _mcp_call(server, "diff_report_review_get", lookup)["result"]
+    assert missing["isError"] is True
+    assert "review thread was not found" in missing["content"][0]["text"]
 
 
 def test_workspace_mcp_yocto_diag_builds_command_and_analyzes_graphs(tmp_path: Path) -> None:
