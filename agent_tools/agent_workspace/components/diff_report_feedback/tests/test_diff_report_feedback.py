@@ -613,7 +613,17 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             payload,
             expected_status=202,
         )
-        _wait_until(lambda: len(delivered) == 3)
+        query = urllib.parse.urlencode(
+            {"report": report.as_uri(), "report_token": "report-secret"}
+        )
+        threads_url = f"{handle.base_url}/api/v1/review-threads?{query}"
+        _wait_until(
+            lambda: any(
+                message["id"] == message_id and message["delivery_status"] == "delivered"
+                for thread in _json_get(threads_url)["threads"]
+                for message in thread["messages"]
+            )
+        )
         repeated = _json_post(
             f"{handle.base_url}/api/v1/review-thread/reply",
             payload,
@@ -624,10 +634,7 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
             {**payload, "body": "Different content."},
             expected_status=409,
         )
-        query = urllib.parse.urlencode(
-            {"report": report.as_uri(), "report_token": "report-secret"}
-        )
-        listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+        listed = _json_get(threads_url)
 
         assert replied["status"] == "queued"
         assert replied["error"] == "agent is busy"
