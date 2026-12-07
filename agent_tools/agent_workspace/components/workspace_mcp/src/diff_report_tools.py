@@ -13,6 +13,7 @@ from agent_tools.tools.diff_report.diff_source import load_diff_source
 from agent_tools.tools.diff_report.models import DiffReportError
 from agent_tools.agent_workspace.components.diff_report_feedback.api import DIFF_REPORT_FEEDBACK_PORTS
 from agent_tools.agent_workspace.components.diff_report_feedback.api import append_review_thread_reply
+from agent_tools.agent_workspace.components.diff_report_feedback.api import read_review_thread
 from agent_tools.agent_workspace.components.diff_report_feedback.api import review_report_token
 
 from .registry import JsonObject, McpTool, ToolContext, ToolResult
@@ -66,6 +67,16 @@ def diff_report_tools() -> list[McpTool]:
             handler=_diff_report_compose_findings,
         ),
         McpTool(
+            name="diff_report_review_get",
+            title="Diff Report Review Get",
+            description=(
+                "Read one diff report review thread by task and thread ID. Returns "
+                "the full discussion with message IDs and the reviewed code anchors."
+            ),
+            input_schema=_review_thread_input_schema(),
+            handler=_diff_report_review_get,
+        ),
+        McpTool(
             name="diff_report_review_reply",
             title="Diff Report Review Reply",
             description=(
@@ -79,15 +90,27 @@ def diff_report_tools() -> list[McpTool]:
     ]
 
 
-def _diff_report_review_reply(context: ToolContext, arguments: JsonObject) -> ToolResult:
+def _review_task_path(context: ToolContext, arguments: JsonObject) -> Path:
     task_path = resolve_workspace_path(context.workspace, string_arg(arguments, "task"))
-    try:
-        relative = task_path.relative_to(context.workspace)
-    except ValueError as error:
-        return _error_result(error)
+    relative = task_path.relative_to(context.workspace)
     if len(relative.parts) != 2 or relative.parts[0] != "tasks" or not task_path.is_dir():
-        return _error_result(ValueError("task must reference an existing tasks/<task> directory"))
+        raise ValueError("task must reference an existing tasks/<task> directory")
+    return task_path
+
+
+def _diff_report_review_get(context: ToolContext, arguments: JsonObject) -> ToolResult:
     try:
+        task_path = _review_task_path(context, arguments)
+        thread = read_review_thread(task_path, string_arg(arguments, "thread_id"))
+    except (OSError, RuntimeError, sqlite3.Error, ValueError) as error:
+        return _error_result(error)
+    payload: JsonObject = {"task": task_path.relative_to(context.workspace).as_posix(), "thread": thread}
+    return _json_result(payload, json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _diff_report_review_reply(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    try:
+        task_path = _review_task_path(context, arguments)
         message = append_review_thread_reply(
             task_path,
             string_arg(arguments, "thread_id"),
@@ -102,7 +125,7 @@ def _diff_report_review_reply(context: ToolContext, arguments: JsonObject) -> To
         str(message["report"]),
     )
     payload: JsonObject = {
-        "task": relative.as_posix(),
+        "task": task_path.relative_to(context.workspace).as_posix(),
         "message": message,
         "notified": notified,
     }
@@ -435,7 +458,7 @@ def _compose_findings_input_schema() -> JsonObject:
     }
 
 
-def _review_reply_input_schema() -> JsonObject:
+def _review_thread_input_schema() -> JsonObject:
     return {
         "type": "object",
         "properties": {
@@ -447,18 +470,26 @@ def _review_reply_input_schema() -> JsonObject:
                 "type": "string",
                 "description": "Review Thread ID from the delivered feedback item.",
             },
-            "body": {
-                "type": "string",
-                "description": "Concise explanation of how this feedback item was addressed.",
-            },
-            "reply_id": {
-                "type": "string",
-                "description": (
-                    "Assistant Reply ID from the delivered review prompt. Reuse it when "
-                    "retrying the same answer so delivery remains idempotent."
-                ),
-            },
         },
-        "required": ["task", "thread_id", "body"],
+        "required": ["task", "thread_id"],
         "additionalProperties": False,
     }
+
+
+def _review_reply_input_schema() -> JsonObject:
+    schema = _review_thread_input_schema()
+    schema["properties"].update({
+        "body": {
+            "type": "string",
+            "description": "Concise explanation of how this feedback item was addressed.",
+        },
+        "reply_id": {
+            "type": "string",
+            "description": (
+                "Assistant Reply ID from the delivered review prompt. Reuse it when "
+                "retrying the same answer so delivery remains idempotent."
+            ),
+        },
+    })
+    schema["required"].append("body")
+    return schema

@@ -921,12 +921,36 @@ def list_review_threads(
 ) -> tuple[str, list[dict[str, object]]]:
     report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
     report = report_path.relative_to(task_path).as_posix()
+    return report, _list_review_threads(task_path, report)
+
+
+def read_review_thread(task_path: Path, raw_thread_id: object) -> dict[str, object]:
+    thread_id = _submission_id(raw_thread_id)
+    threads = _list_review_threads(task_path, None, thread_id)
+    if not threads:
+        raise ReviewThreadNotFoundError("review thread was not found")
+    return threads[0]
+
+
+def _list_review_threads(
+    task_path: Path,
+    report: str | None,
+    thread_id: str | None = None,
+) -> list[dict[str, object]]:
     database_path = task_path / "report" / "diff" / REVIEW_FEEDBACK_DATABASE_FILE
-    if not database_path.exists():
-        return report, []
+    if not database_path.is_file():
+        return []
     with _open_database(database_path) as connection:
         connection.row_factory = sqlite3.Row
         _create_schema(connection)
+        if report is None:
+            thread = connection.execute(
+                "SELECT report FROM review_threads WHERE id = ? AND deleted_at IS NULL",
+                (thread_id,),
+            ).fetchone()
+            if thread is None:
+                return []
+            report = str(thread["report"])
         head = _read_report_queue_head(connection, report)
         processing = head[:2] if head and head[3] in {"accepted", "delivered", "unknown"} else None
         rows = connection.execute(
@@ -947,9 +971,10 @@ def list_review_threads(
             LEFT JOIN review_delivery_queue AS queue
                 ON queue.kind = 'submission' AND queue.request_id = submissions.id
             WHERE review_threads.report = ? AND review_threads.deleted_at IS NULL
+              AND (? IS NULL OR review_threads.id = ?)
             ORDER BY review_threads.created_at, review_threads.id
             """,
-            (report,),
+            (report, thread_id, thread_id),
         ).fetchall()
         threads: list[dict[str, object]] = []
         for row in rows:
@@ -1009,6 +1034,7 @@ def list_review_threads(
             threads.append(
                 {
                     "id": row["id"],
+                    "report": report,
                     "submission_id": row["submission_id"],
                     "file": row["file_path"],
                     "line": row["original_line"],
@@ -1036,7 +1062,7 @@ def list_review_threads(
                     ],
                 }
             )
-    return report, threads
+    return threads
 
 
 def retry_review_delivery(
@@ -1384,18 +1410,18 @@ def _queued_reply_prompt(
     message_id: str,
     body: str,
 ) -> str:
-    history = connection.execute(
+    parent = connection.execute(
         """
-        SELECT author, body FROM review_messages
-        WHERE thread_id = ? AND id <> ? AND deleted_at IS NULL
-          AND (author = 'assistant' OR rowid < (SELECT rowid FROM review_messages WHERE id = ?))
-        ORDER BY created_at, rowid
+        SELECT id FROM review_messages
+        WHERE thread_id = ? AND author = 'assistant' AND deleted_at IS NULL
+          AND rowid < (SELECT rowid FROM review_messages WHERE id = ?)
+        ORDER BY rowid DESC
+        LIMIT 1
         """,
-        (thread_id, message_id, message_id),
-    ).fetchall()
-    messages = [(str(author), str(text)) for author, text in history]
-    messages.append(("user", body))
-    return _format_user_review_reply_prompt(task, report, thread_id, message_id, messages)
+        (thread_id, message_id),
+    ).fetchone()
+    parent_id = str(parent[0]) if parent else None
+    return _format_user_review_reply_prompt(task, report, thread_id, message_id, parent_id, body)
 
 
 def _format_user_review_reply_prompt(
@@ -1403,20 +1429,26 @@ def _format_user_review_reply_prompt(
     report: str,
     thread_id: str,
     message_id: str,
-    messages: Iterable[tuple[str, str]],
+    parent_id: str | None,
+    body: str,
 ) -> str:
     prompt_lines = [
         f"Follow-up in diff report review thread {thread_id} ({report}):",
-        "",
-        "Conversation:",
+        f"User Message ID: {message_id}",
     ]
-    for author, message_body in messages:
-        label = "Assistant" if author == "assistant" else "User"
-        prompt_lines.append(f"{label}: {message_body}")
+    if parent_id:
+        prompt_lines.append(f"Previous Assistant Message ID when submitted: {parent_id}")
+    else:
+        prompt_lines.append("No earlier assistant message existed when this follow-up was submitted.")
     prompt_lines.extend(
         [
             "",
-            "Please address the latest user reply.",
+            f"User: {body}",
+            "",
+            f"Answer the user message with ID {message_id} shown above.",
+            "If you need earlier context, call Workspace MCP diff_report_review_get "
+            f"with task {task} and thread_id {thread_id}. Leave later user messages for "
+            "their own delivery.",
             "If the reply changes reviewed code, synchronize the report's existing diff or source "
             "artifacts and regenerate this same HTML report first. Reuse its existing generation "
             "inputs; do not hand-edit generated HTML.",
