@@ -58,6 +58,7 @@ def review_feedback_script() -> str:
   let reportReloadPending = false;
   let reportContentSwapInFlight = false;
   let approvalLoadInFlight = false;
+  let approvalReloadRequested = false;
   let approvalDecisionInFlight = false;
   let approvalDialog = null;
 
@@ -1654,11 +1655,11 @@ def review_feedback_script() -> str:
 
   async function loadApprovals() {
     const server = feedbackServer();
-    if (
-      !server
-      || !server.data.capabilities.includes("approval_requests")
-      || approvalLoadInFlight
-    ) {
+    if (!server || !server.data.capabilities.includes("approval_requests")) {
+      return;
+    }
+    if (approvalLoadInFlight) {
+      approvalReloadRequested = true;
       return;
     }
     approvalLoadInFlight = true;
@@ -1686,17 +1687,40 @@ def review_feedback_script() -> str:
       setStatus(`Could not load permission requests: ${error.message || error}`, true);
     } finally {
       approvalLoadInFlight = false;
+      if (approvalReloadRequested) {
+        approvalReloadRequested = false;
+        loadApprovals();
+      }
+    }
+  }
+
+  function disconnectThreadEvents() {
+    if (reviewEventSource) {
+      reviewEventSource.close();
+    }
+    reviewEventSource = null;
+    reviewEventSourcePort = null;
+    const destinations = Array.from(agentProgress.keys());
+    agentProgress.clear();
+    for (const destination of destinations) {
+      refreshThreadProgress(destination);
     }
   }
 
   function connectThreadEvents() {
+    if (document.hidden || reportReloadPending) {
+      disconnectThreadEvents();
+      return;
+    }
     const server = feedbackServer();
+    if (!server) {
+      return;
+    }
     if (
-      reportReloadPending
-      || !server
-      || !server.data.capabilities.includes("review_feedback_events")
+      !server.data.capabilities.includes("review_feedback_events")
       || typeof window.EventSource !== "function"
     ) {
+      disconnectThreadEvents();
       return;
     }
     if (
@@ -1706,9 +1730,7 @@ def review_feedback_script() -> str:
     ) {
       return;
     }
-    if (reviewEventSource) {
-      reviewEventSource.close();
-    }
+    disconnectThreadEvents();
     const query = new URLSearchParams({
       report: window.location.href,
       report_token: tokenMeta.content,
@@ -1770,9 +1792,7 @@ def review_feedback_script() -> str:
       }
     });
     reviewEventSource.addEventListener("report-content", function () {
-      reviewEventSource.close();
-      reviewEventSource = null;
-      reviewEventSourcePort = null;
+      disconnectThreadEvents();
       reloadUpdatedReport();
     });
   }
@@ -2350,10 +2370,13 @@ def review_feedback_script() -> str:
   });
 
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "visible") {
-      loadThreads(true);
-      connectThreadEvents();
+    if (document.hidden) {
+      disconnectThreadEvents();
+      return;
     }
+    loadThreads(true);
+    loadApprovals();
+    connectThreadEvents();
   });
 
   document.addEventListener("input", function (event) {

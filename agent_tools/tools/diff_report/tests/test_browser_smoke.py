@@ -118,6 +118,152 @@ class BrowserSmokeTests(unittest.TestCase):
         self.assertTrue(result["after"]["tray"], result)
         self.assertEqual("function", result["after"]["diagramEditor"], result)
 
+    def test_feedback_recovers_after_stall_and_reconnects_when_tab_returns(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "change.patch"
+            output = root / "report.html"
+            source.write_text(
+                "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old()\n+new()\n",
+                encoding="utf-8",
+            )
+            generate_report(output_path=output, title="Feedback reconnect", diff_file=source)
+            marker = "<script>\n(function () {\n  const ports = [8765, 8766, 8767, 8768, 8769];"
+            document = output.read_text(encoding="utf-8")
+            self.assertIn(marker, document)
+            setup = """<script>
+window.__handshakeAttempts = 0;
+window.__handshakeAborted = false;
+window.__streams = [];
+window.__tabHidden = false;
+window.__reviewThreads = [{
+  id: "review", file: "app.py", line: 1, side: "new", status: "open",
+  delivery_status: "delivered", processing_message_id: "comment",
+  destination: "codex:thread", messages: [{id: "comment", author: "user", body: "Review this"}],
+}];
+window.__approvalReads = 0;
+Object.defineProperty(document, "hidden", {get: () => window.__tabHidden});
+window.EventSource = class extends EventTarget {
+  static CLOSED = 2;
+  constructor() {
+    super();
+    this.readyState = 1;
+    window.__streams.push(this);
+  }
+  close() { this.readyState = 2; }
+};
+window.fetch = async function (url, options) {
+  const parsed = new URL(url);
+  if (parsed.pathname === "/api/v1/review-threads") {
+    return {ok: true, json: async () => ({threads: window.__reviewThreads})};
+  }
+  if (parsed.pathname === "/api/v1/approvals") {
+    window.__approvalReads += 1;
+    if (window.__approvalReads === 1) {
+      await new Promise(resolve => { window.__finishApprovalRead = resolve; });
+    }
+    return {ok: true, json: async () => ({approvals: []})};
+  }
+  if (parsed.port !== "8765" || parsed.pathname !== "/api/v1/handshake") {
+    throw new Error("offline");
+  }
+  window.__handshakeAttempts += 1;
+  if (window.__handshakeAttempts === 1) {
+    return {ok: true, json: () => new Promise((resolve, reject) => {
+      options.signal?.addEventListener("abort", () => {
+        window.__handshakeAborted = true;
+        reject(options.signal.reason);
+      }, {once: true});
+    })};
+  }
+  return {ok: true, json: async () => ({
+    ok: true, capabilities: ["review_feedback", "review_feedback_events", "approval_requests"],
+  })};
+};
+</script>
+"""
+            output.write_text(document.replace(marker, setup + marker, 1), encoding="utf-8")
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  for (let attempt = 0; attempt < 80 && !window.agentWorkspaceDiffFeedbackServer; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                  }
+                  const first = window.__streams[0];
+                  first.dispatchEvent(new Event("ready"));
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  first.dispatchEvent(new MessageEvent("agent-progress", {data: JSON.stringify({
+                    agent_type: "codex", session_id: "thread", status_event: "tool_started", tool_name: "test-tool",
+                  })}));
+                  const progress = () => document.querySelector(".review-thread-state")?.textContent || "";
+                  const showedLiveProgress = progress().includes("Running test-tool");
+                  const server = window.agentWorkspaceDiffFeedbackServer;
+                  window.agentWorkspaceDiffFeedbackServer = null;
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  const streamSurvivedProbeFailure = first.readyState !== EventSource.CLOSED;
+                  window.agentWorkspaceDiffFeedbackServer = server;
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  window.__tabHidden = true;
+                  document.dispatchEvent(new Event("visibilitychange"));
+                  const closedWhenHidden = first?.readyState === EventSource.CLOSED;
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
+                    detail: window.agentWorkspaceDiffFeedbackServer,
+                  }));
+                  const stayedClosed = window.__streams.length === 1;
+                  window.__tabHidden = false;
+                  document.dispatchEvent(new Event("visibilitychange"));
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const clearedOldProgress = progress().includes("Agent is processing");
+                  const priorApprovalReads = window.__approvalReads;
+                  window.__finishApprovalRead();
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  const approvalsRefreshed = window.__approvalReads > priorApprovalReads;
+                  const reopenedWhenVisible = window.__streams.length === 2
+                    && window.__streams[1].readyState !== EventSource.CLOSED;
+                  window.__tabHidden = true;
+                  document.dispatchEvent(new Event("visibilitychange"));
+                  window.__reviewThreads = [{
+                    id: "review", file: "app.py", line: 1, side: "new", status: "open",
+                    delivery_status: "answered", processing_message_id: null,
+                    messages: [{id: "answer", author: "assistant", body: "Finished while hidden."}],
+                  }];
+                  window.__tabHidden = false;
+                  document.dispatchEvent(new Event("visibilitychange"));
+                  await new Promise(resolve => setTimeout(resolve, 0));
+                  return {
+                    aborted: window.__handshakeAborted,
+                    port: window.agentWorkspaceDiffFeedbackServer?.port,
+                    attempts: window.__handshakeAttempts,
+                    closedWhenHidden,
+                    stayedClosed,
+                    showedLiveProgress,
+                    streamSurvivedProbeFailure,
+                    clearedOldProgress,
+                    reopenedWhenVisible,
+                    caughtUp: document.querySelector(".review-thread-message.is-assistant")?.textContent
+                      .includes("Finished while hidden."),
+                    approvalsRefreshed,
+                  };
+                })()""",
+                await_promise=True,
+            )
+
+        self.assertTrue(result["aborted"], result)
+        self.assertEqual(8765, result["port"], result)
+        self.assertGreaterEqual(result["attempts"], 2, result)
+        for key in (
+            "closedWhenHidden",
+            "stayedClosed",
+            "showedLiveProgress",
+            "streamSurvivedProbeFailure",
+            "clearedOldProgress",
+            "reopenedWhenVisible",
+            "caughtUp",
+            "approvalsRefreshed",
+        ):
+            self.assertTrue(result[key], result)
+
     def test_report_renders_and_submits_scoped_codex_approval(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -2049,9 +2195,10 @@ window.fetch = async function (url) {
                       created_at: "2026-12-05T08:00:00+00:00",
                     }],
                   };
-                  window.agentWorkspaceDiffFeedbackServer = {
+                  const server = {
                     port: 8765,
                     data: {
+                      ok: true,
                       capabilities: [
                         "review_feedback",
                         "review_feedback_events",
@@ -2059,7 +2206,15 @@ window.fetch = async function (url) {
                       ],
                     },
                   };
+                  // An earlier native probe may finish during this mocked swap.
+                  Object.defineProperty(window, "agentWorkspaceDiffFeedbackServer", {
+                    get: () => server,
+                    set: () => {},
+                  });
                   window.fetch = async function (url) {
+                    if (String(url).endsWith("/api/v1/handshake")) {
+                      return {ok: true, json: async () => server.data};
+                    }
                     if (String(url).includes("/api/v1/review-threads?")) {
                       return {
                         ok: true,
