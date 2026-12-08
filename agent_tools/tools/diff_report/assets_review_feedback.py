@@ -89,14 +89,9 @@ def review_feedback_script() -> str:
 
   function rowTarget(row, requestedSide) {
     const file = row.dataset.file;
-    const newLine = Number(row.dataset.newLine || 0);
-    const oldLine = Number(row.dataset.oldLine || 0);
-    if (!file || (!newLine && !oldLine)) {
-      return null;
-    }
-    const side = requestedSide || (newLine ? "new" : "old");
-    const line = side === "new" ? newLine : oldLine;
-    if (!line) {
+    const side = requestedSide || reviewSide(row);
+    const line = side ? lineNumber(row, side) : 0;
+    if (!file || !line) {
       return null;
     }
     const target = {
@@ -142,6 +137,13 @@ def review_feedback_script() -> str:
 
   function lineNumber(row, side) {
     return Number(side === "new" ? row.dataset.newLine : row.dataset.oldLine) || 0;
+  }
+
+  function reviewSide(row) {
+    if (lineNumber(row, "new")) {
+      return "new";
+    }
+    return lineNumber(row, "old") ? "old" : null;
   }
 
   function gutterPoint(cell) {
@@ -191,7 +193,7 @@ def review_feedback_script() -> str:
     }
     const rows = Array.from(document.querySelectorAll(
       `tr[data-file="${cssEscape(first.file)}"]`
-    )).filter(function (row) { return rowTarget(row); });
+    )).filter(reviewSide);
     const firstIndex = rows.indexOf(first.row);
     const lastIndex = rows.indexOf(last.row);
     if (firstIndex < 0 || lastIndex < 0) {
@@ -222,17 +224,14 @@ def review_feedback_script() -> str:
     const rows = rowsBetweenPoints(first, last);
     const runs = [];
     for (const row of rows) {
-      const target = rowTarget(row);
+      const side = reviewSide(row);
+      const line = lineNumber(row, side);
       const previous = runs[runs.length - 1];
-      if (
-        previous
-        && previous.side === target.side
-        && lineNumber(row, target.side) === previous.lastLine + 1
-      ) {
+      if (previous && previous.side === side && line === previous.lastLine + 1) {
         previous.rows.push(row);
-        previous.lastLine += 1;
+        previous.lastLine = line;
       } else {
-        runs.push({side: target.side, lastLine: target.line, rows: [row]});
+        runs.push({side, lastLine: line, rows: [row]});
       }
     }
     return runs.map(function (run) { return targetFromRows(run.rows, run.side); });
@@ -295,7 +294,7 @@ def review_feedback_script() -> str:
     if (!range.rows) {
       range.rows = Array.from(document.querySelectorAll(
         `tr[data-file="${cssEscape(range.start.file)}"]`
-      )).filter(function (row) { return rowTarget(row); });
+      )).filter(reviewSide);
       range.rowIndexes = new Map(range.rows.map(function (row, index) {
         return [row, index];
       }));
@@ -606,17 +605,16 @@ def review_feedback_script() -> str:
     }
   }
 
-  function renderEditorTargets() {
+  function renderEditorTargets(anchorRows) {
     for (const row of document.querySelectorAll("tr.is-review-editor-target")) {
       row.classList.remove("is-review-editor-target");
     }
     if (!activeEditor) {
       return;
     }
-    for (const target of activeEditor._reviewTargets) {
-      for (const row of targetRows(target)) {
-        row.classList.add("is-review-editor-target");
-      }
+    const rows = anchorRows || activeEditor._reviewTargets.flatMap(targetRows);
+    for (const row of rows) {
+      row.classList.add("is-review-editor-target");
     }
   }
 
@@ -663,8 +661,10 @@ def review_feedback_script() -> str:
     editorRow._reviewTargets = targets;
     row.after(editorRow);
     activeEditor = editorRow;
-    renderEditorTargets();
-    resizeEditorInput(textarea);
+    renderEditorTargets(requestedTargets ? null : [row]);
+    if (textarea.value) {
+      resizeEditorInput(textarea);
+    }
     textarea.focus();
   }
 

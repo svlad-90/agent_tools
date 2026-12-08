@@ -1646,7 +1646,11 @@ window.fetch = async function (url) {
                     document
                   );
                   let visualRowDiscoveryQueries = 0;
+                  let previewContextQueries = 0;
                   document.querySelectorAll = function (selector) {
+                    if (/\[data-(new|old)-line\]$/.test(String(selector))) {
+                      previewContextQueries += 1;
+                    }
                     if (/^tr\[data-file="[^"]+"\]$/.test(String(selector))) {
                       visualRowDiscoveryQueries += 1;
                     }
@@ -1680,6 +1684,7 @@ window.fetch = async function (url) {
                   return {
                     previewCells,
                     visualRowDiscoveryQueries,
+                    previewContextQueries,
                     additionActionsInLeftGutter,
                     additionKeyboardSelectionWorks,
                     selectedCells,
@@ -1702,6 +1707,7 @@ window.fetch = async function (url) {
 
         self.assertEqual(10, result.get("previewCells"), result)
         self.assertEqual(1, result.get("visualRowDiscoveryQueries"), result)
+        self.assertEqual(0, result.get("previewContextQueries"), result)
         self.assertTrue(result.get("additionActionsInLeftGutter"), result)
         self.assertTrue(result.get("additionKeyboardSelectionWorks"), result)
         self.assertEqual(10, result.get("selectedCells"), result)
