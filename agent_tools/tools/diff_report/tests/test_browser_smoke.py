@@ -87,6 +87,7 @@ class BrowserSmokeTests(unittest.TestCase):
                   await new Promise(resolve => setTimeout(resolve, 25));
                   const before = {
                     lineActions: document.querySelectorAll(".review-line-actions").length,
+                    tabStops: document.querySelectorAll('.diff .num[tabindex="0"]').length,
                     tray: Boolean(document.querySelector(".review-submit-tray")),
                     diagramEditor: typeof window.codexOpenDiagramEditor,
                   };
@@ -94,13 +95,51 @@ class BrowserSmokeTests(unittest.TestCase):
                     port: 8765,
                     data: {capabilities: ["review_feedback", "drawio"]},
                   };
+                  const threadRequests = [];
+                  window.fetch = async function (url) {
+                    if (!String(url).includes("/api/v1/review-threads?")) {
+                      throw new Error("offline");
+                    }
+                    threadRequests.push(document.querySelectorAll(".review-line-actions").length);
+                    return {ok: true, json: async () => ({threads: [{
+                      id: "review", file: "app.py", line: 1, side: "new", status: "open",
+                      messages: [{id: "comment", author: "user", body: "Review this"}],
+                    }]})};
+                  };
                   window.agentWorkspaceDiffFeedbackServer = backend;
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
                     detail: backend,
                   }));
                   await new Promise(resolve => setTimeout(resolve, 0));
+                  const idleLineActions = document.querySelectorAll(".review-line-actions").length;
+                  const gutters = [...document.querySelectorAll('.diff .num[tabindex="0"]')];
+                  gutters[0].focus();
+                  const firstActions = gutters[0].querySelector(".review-line-actions");
+                  const keyboardFocusOpened = Boolean(firstActions);
+                  firstActions.querySelector("button").focus();
+                  gutters[1].dispatchEvent(new PointerEvent("pointerover", {bubbles: true}));
+                  const hoverKeptFocusedActions = firstActions.parentElement === gutters[0];
+                  gutters[1].focus();
+                  const actionsReused = gutters[1].querySelector(".review-line-actions") === firstActions;
+                  gutters[1].blur();
+                  gutters[1].dispatchEvent(new PointerEvent("pointerout", {
+                    bubbles: true, pointerType: "mouse", relatedTarget: document.body,
+                  }));
+                  const pointerExitHidActions = !document.querySelector(".review-line-actions");
+                  gutters[1].dispatchEvent(new PointerEvent("pointerover", {bubbles: true}));
+                  window.agentWorkspaceDiffFeedbackServer = null;
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  const disconnectedTabStops = document.querySelectorAll('.diff .num[tabindex="0"]').length;
                   return {
                     before,
+                    threadRequests,
+                    idleLineActions,
+                    keyboardFocusOpened,
+                    hoverKeptFocusedActions,
+                    actionsReused,
+                    pointerExitHidActions,
+                    disconnectedTabStops,
+                    threadRendered: Boolean(document.querySelector(".review-thread-card")),
                     after: {
                       lineActions: document.querySelectorAll(".review-line-actions").length,
                       tray: Boolean(document.querySelector(".review-submit-tray")),
@@ -109,12 +148,22 @@ class BrowserSmokeTests(unittest.TestCase):
                   };
                 })()""",
                 await_promise=True,
+                focus_emulation=True,
             )
 
         self.assertEqual(0, result["before"]["lineActions"], result)
+        self.assertEqual(0, result["before"]["tabStops"], result)
+        self.assertEqual(0, result["disconnectedTabStops"], result)
+        self.assertTrue(result["pointerExitHidActions"], result)
         self.assertFalse(result["before"]["tray"], result)
         self.assertEqual("undefined", result["before"]["diagramEditor"], result)
-        self.assertGreater(result["after"]["lineActions"], 0, result)
+        self.assertEqual([0], result["threadRequests"], result)
+        self.assertTrue(result["threadRendered"], result)
+        self.assertEqual(0, result["idleLineActions"], result)
+        self.assertTrue(result["keyboardFocusOpened"], result)
+        self.assertTrue(result["hoverKeptFocusedActions"], result)
+        self.assertTrue(result["actionsReused"], result)
+        self.assertEqual(1, result["after"]["lineActions"], result)
         self.assertTrue(result["after"]["tray"], result)
         self.assertEqual("function", result["after"]["diagramEditor"], result)
 
@@ -204,6 +253,16 @@ window.fetch = async function (url, options) {
                   const streamSurvivedProbeFailure = first.readyState !== EventSource.CLOSED;
                   window.agentWorkspaceDiffFeedbackServer = server;
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  let lineControlScans = 0;
+                  const queryAll = document.querySelectorAll;
+                  document.querySelectorAll = function (selector) {
+                    if (selector === ".review-add-button, .review-edit-button") {
+                      lineControlScans += 1;
+                    }
+                    return queryAll.call(this, selector);
+                  };
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  document.querySelectorAll = queryAll;
                   window.__tabHidden = true;
                   document.dispatchEvent(new Event("visibilitychange"));
                   const closedWhenHidden = first?.readyState === EventSource.CLOSED;
@@ -239,6 +298,7 @@ window.fetch = async function (url, options) {
                     stayedClosed,
                     showedLiveProgress,
                     streamSurvivedProbeFailure,
+                    unchangedProbeSkippedLineControls: lineControlScans === 0,
                     clearedOldProgress,
                     reopenedWhenVisible,
                     caughtUp: document.querySelector(".review-thread-message.is-assistant")?.textContent
@@ -257,6 +317,7 @@ window.fetch = async function (url, options) {
             "stayedClosed",
             "showedLiveProgress",
             "streamSurvivedProbeFailure",
+            "unchangedProbeSkippedLineControls",
             "clearedOldProgress",
             "reopenedWhenVisible",
             "caughtUp",
@@ -761,11 +822,16 @@ window.fetch = async function (url) {
                     document.querySelector(".file-header")
                   ).position === "sticky";
                   const row = document.querySelector("tr[data-file='src/demo.py'][data-new-line='1']");
+                  row?.querySelector(".num")?.focus({preventScroll: true});
                   const add = row && row.querySelector(".review-add-button");
+                  const clickAdd = () => {
+                    row.querySelector(".num").dispatchEvent(new PointerEvent("pointerdown", {bubbles: true}));
+                    row.querySelector(".review-add-button").click();
+                  };
                   if (!add) {
                     return {pass: false, reason: "line review button missing"};
                   }
-                  add.click();
+                  clickAdd();
                   const input = document.querySelector(".review-editor-input");
                   const focusedBeforeServerRefresh = document.activeElement === input;
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
@@ -807,7 +873,7 @@ window.fetch = async function (url) {
                   await new Promise(resolve => setTimeout(resolve, 0));
                   const lockedDuringSend = add.disabled
                     && document.querySelector("[data-review-action='retry-draft']").disabled;
-                  add.click();
+                  clickAdd();
                   const editorOpenedDuringSend = Boolean(document.querySelector(".review-editor-row"));
                   resolveSubmit();
                   await new Promise(resolve => setTimeout(resolve, 0));
@@ -828,7 +894,7 @@ window.fetch = async function (url) {
                   ));
                   const queuedCreationLocked = add.disabled;
                   const queuedStatus = document.querySelector(".review-submit-status").textContent;
-                  add.click();
+                  clickAdd();
                   const queuedEditorBlocked = !document.querySelector(".review-editor-row");
                   document.querySelector("[data-review-action='cancel']").click();
                   const submitted = submissions[0];
@@ -1051,7 +1117,7 @@ window.fetch = async function (url) {
                   document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server", {
                     detail: window.agentWorkspaceDiffFeedbackServer,
                   }));
-                  add.click();
+                  clickAdd();
                   const legacyInput = document.querySelector(".review-editor-input");
                   if (!legacyInput) return {pass: false, reason: "legacy editor did not open"};
                   legacyInput.value = "Legacy backend comment";
@@ -1069,7 +1135,7 @@ window.fetch = async function (url) {
                   legacyRemove.click();
 
                   window.agentWorkspaceDiffFeedbackServer.data.review_feedback = {delivery: "queue"};
-                  add.click();
+                  clickAdd();
                   const queueInput = document.querySelector(".review-editor-input");
                   if (!queueInput) return {pass: false, reason: "queue editor did not open"};
                   queueInput.value = "Queue-only comment";
@@ -1170,6 +1236,7 @@ window.fetch = async function (url) {
                   };
                 })()""",
                 await_promise=True,
+                focus_emulation=True,
             )
 
         self.assertTrue(result.get("pass"), result)
@@ -1222,27 +1289,6 @@ window.fetch = async function (url) {
         self.assertEqual(result["defaultThreadSizes"], result["resetThreadSizes"])
         for default_size, scaled_size in zip(result["defaultThreadSizes"], result["scaledThreadSizes"]):
             self.assertAlmostEqual(default_size * 1.1, scaled_size, places=2)
-        self.assertTrue(result.get("renderedThread"), result)
-        self.assertFalse(result.get("stableThreadNode"), result)
-        self.assertTrue(result.get("renderedUserReply"), result)
-        self.assertTrue(result.get("activeThreadStartsExpanded"), result)
-        self.assertTrue(result.get("activeThreadCanCollapse"), result)
-        self.assertTrue(result.get("replyCtrlJPrevented"), result)
-        self.assertTrue(result.get("replyCtrlJInsertedLineBreak"), result)
-        self.assertTrue(result.get("replyShiftEnterPrevented"), result)
-        self.assertTrue(result.get("replyShiftEnterInsertedLineBreak"), result)
-        self.assertTrue(result.get("replyEnterSubmitted"), result)
-        self.assertTrue(result.get("threadReplyLockedDuringSend"), result)
-        self.assertTrue(result.get("reloadDeferredForDraft"), result)
-        self.assertTrue(result.get("reloadReleasedAfterCancel"), result)
-        self.assertTrue(result.get("reportStreamClosed"), result)
-        self.assertTrue(result.get("noReconnectWhileReloadPending"), result)
-        self.assertEqual(
-            "Please add a regression test too.",
-            result.get("threadReply", {}).get("body"),
-        )
-        self.assertTrue(result.get("eventTriggeredLoad"), result)
-        self.assertTrue(result.get("reportContentListenerInstalled"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertFalse(result.get("stableThreadNode"), result)
         self.assertTrue(result.get("renderedUserReply"), result)
@@ -1404,7 +1450,12 @@ window.fetch = async function (url) {
                   const plainClickCleared = document.querySelector(
                     ".review-selection-tray"
                   ).hidden;
-                  const plainAction = oldNumber(3).querySelector(".review-add-button");
+                  const lineControl = function (line, selector = ".review-add-button") {
+                    const number = oldNumber(line);
+                    number.dispatchEvent(new PointerEvent("pointerdown", {bubbles: true}));
+                    return number.querySelector(selector);
+                  };
+                  const plainAction = lineControl(3);
                   mouse(plainAction, "mousedown", {buttons: 1});
                   mouse(plainAction, "mouseup", {buttons: 0});
                   mouse(plainAction, "click", {buttons: 0});
@@ -1413,12 +1464,12 @@ window.fetch = async function (url) {
                   ));
                   document.querySelector("[data-review-action='cancel']").click();
                   key(
-                    oldNumber(1).querySelector(".review-add-button"),
+                    oldNumber(1),
                     " ",
                     {ctrlKey: true}
                   );
                   key(
-                    oldNumber(2).querySelector(".review-add-button"),
+                    oldNumber(2),
                     " ",
                     {ctrlKey: true}
                   );
@@ -1442,7 +1493,7 @@ window.fetch = async function (url) {
                   const mouseleaveClearedPreview = !document.querySelector(
                     ".is-review-range-preview"
                   );
-                  oldNumber(3).querySelector(".review-edit-button").click();
+                  lineControl(3, ".review-edit-button").click();
                   const singleLineSuggestion = document.querySelector(
                     ".review-editor-input"
                   ).value;
@@ -1451,7 +1502,7 @@ window.fetch = async function (url) {
                   mouse(oldNumber(1), "mouseup", {ctrlKey: true, buttons: 0});
                   mouse(newNumber(2), "mousedown", {ctrlKey: true, buttons: 1});
                   mouse(newNumber(2), "mouseup", {ctrlKey: true, buttons: 0});
-                  const draggedAction = oldNumber(4).querySelector(".review-add-button");
+                  const draggedAction = lineControl(4);
                   draggedAction.focus();
                   mouse(draggedAction, "mousedown", {buttons: 1});
                   mouse(newNumber(5), "mouseover", {buttons: 1});
@@ -1504,7 +1555,7 @@ window.fetch = async function (url) {
                   mouse(newNumber(4), "mousedown", {buttons: 1});
                   mouse(newNumber(5), "mouseover", {buttons: 1});
                   mouse(newNumber(5), "mouseup", {buttons: 0});
-                  oldNumber(5).querySelector(".review-add-button").click();
+                  lineControl(5).click();
                   const editorLocation = document.querySelector(
                     ".review-editor-location"
                   ).textContent;
@@ -1687,7 +1738,8 @@ window.fetch = async function (url) {
                   const newEnd = document.querySelector(
                     "tr[data-new-line='4'] > .num:nth-child(2)"
                   );
-                  const startButton = oldStart.querySelector(".review-add-button");
+                  const additionGutter = firstAddition.querySelector(":scope > .num");
+                  additionGutter.focus({preventScroll: true});
                   const additionButton = firstAddition.querySelector(".review-add-button");
                   const mouse = function (node, type, init) {
                     node.dispatchEvent(new MouseEvent(type, {
@@ -1723,6 +1775,8 @@ window.fetch = async function (url) {
                     }
                     return nativeDocumentQuerySelectorAll(selector);
                   };
+                  oldStart.dispatchEvent(new PointerEvent("pointerdown", {bubbles: true}));
+                  const startButton = oldStart.querySelector(".review-add-button");
                   mouse(startButton, "mousedown", {buttons: 1});
                   mouse(firstAddition.querySelector(":scope > .num:nth-child(2)"), "mouseover", {
                     buttons: 1,
@@ -1770,6 +1824,7 @@ window.fetch = async function (url) {
                   };
                 })()""",
                 await_promise=True,
+                focus_emulation=True,
             )
 
         self.assertEqual(10, result.get("previewCells"), result)
@@ -2337,6 +2392,7 @@ window.fetch = async function (url) {
                   currentNav.querySelector(".review-nav-file").classList.add("is-open");
                   currentNav.scrollTop = 12;
                   let expectedNavScrollTop = currentNav.scrollTop;
+                  document.querySelector('.diff .num[tabindex="0"]').focus({preventScroll: true});
                   const focusedButton = document.querySelector(".review-add-button");
                   focusedButton.focus();
                   const focusEstablished = document.activeElement === focusedButton;
@@ -2405,6 +2461,7 @@ window.fetch = async function (url) {
                   };
                 })()""",
                 await_promise=True,
+                focus_emulation=True,
             )
 
         self.assertEqual(0, result.get("reloadEvents"), result)
@@ -3642,6 +3699,7 @@ def _evaluate_in_browser(
     await_promise: bool = False,
     viewport: dict[str, object] | None = None,
     cdp_timeout: float = 5,
+    focus_emulation: bool = False,
 ) -> object:
     browser = _browser()
     if not browser:
@@ -3677,6 +3735,8 @@ def _evaluate_in_browser(
                     "Emulation.setDeviceMetricsOverride",
                     viewport or {"width": 1440, "height": 1000, "deviceScaleFactor": 1, "mobile": False},
                 )
+                if focus_emulation:
+                    cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True})
                 cdp.call("Page.navigate", {"url": html.resolve().as_uri()})
                 _wait_for_page_ready(cdp)
                 result = cdp.call(

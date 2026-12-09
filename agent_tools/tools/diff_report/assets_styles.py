@@ -273,10 +273,11 @@ def stylesheet() -> str:
     .diff .num.is-review-range-start { box-shadow: inset 0 0 0 2px var(--link); }
     .diff tr.is-review-editor-target > .code { box-shadow: inset 4px 0 0 color-mix(in srgb, var(--link) 78%, transparent); }
     .diff .code.has-review-thread-target { box-shadow: inset 3px 0 0 color-mix(in srgb, var(--link) 70%, transparent); }
-    .review-line-actions { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; gap: 3px; transform: translateY(-50%); opacity: 0; pointer-events: none; }
+    .review-line-actions { position: absolute; z-index: 4; top: 50%; left: 2px; display: inline-flex; gap: 3px; transform: translateY(-50%); }
     .review-add-button, .review-edit-button { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid var(--link); border-radius: 5px; background: var(--link); color: #fff; cursor: pointer; font: 900 17px/1 var(--font-stack); box-shadow: 0 2px 8px var(--shadow); }
     .review-edit-button { background: var(--button-bg); color: var(--link); }
-    .review-feedback-available tr[data-file] > .num:hover .review-line-actions, .review-line-actions:focus-within { opacity: 1; pointer-events: auto; }
+    :root:not(.review-feedback-available) .review-line-actions { visibility: hidden; }
+    .review-feedback-available .diff .num:focus-visible { outline: 2px solid var(--link); outline-offset: -2px; }
     .review-range-drag-moved .review-line-actions { opacity: 0 !important; pointer-events: none !important; }
     .review-editor-row > td, .review-draft-row > td, .review-thread-row > td { padding: 0; background: var(--panel); }
     .review-editor { margin: 8px 12px 12px; }

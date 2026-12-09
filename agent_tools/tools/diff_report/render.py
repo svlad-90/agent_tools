@@ -107,6 +107,7 @@ def render_html_report(
                 comment.diagram_notes,
             ),
             file_order=tree_file_order,
+            focusable_review_gutters=enable_feedback_runtime,
         )
     )
     parts.append("  </div>\n")

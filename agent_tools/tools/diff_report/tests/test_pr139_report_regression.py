@@ -603,7 +603,7 @@ class Pr139ReportRegressionTests(unittest.TestCase):
         self.assertRegex(
             html,
             r'<tr class="del comment-target" data-diff-kind="del"[^>]*data-old-line="126">'
-            r'<td class="num">126</td><td class="num"></td><td class="code">-',
+            r'<td class="num"[^>]*>126</td><td class="num"></td><td class="code">-',
         )
         self.assertIn('<tr class="comment-row comment-row-add"><td colspan="3">', html)
 

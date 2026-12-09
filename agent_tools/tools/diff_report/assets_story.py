@@ -32,6 +32,7 @@ def story_script() -> str:
   let userScrollIntent = false;
   let topStateRaf = 0;
   let storyOffsetRaf = 0;
+  let commentFlashRows = new WeakMap();
   const storySentinel = story ? document.createElement("div") : null;
   if (story && storySentinel) {
     storySentinel.className = "story-sentinel";
@@ -1596,11 +1597,16 @@ def story_script() -> str:
   }
 
   function commentFlashTargets(comment) {
+    const cachedRows = commentFlashRows.get(comment);
+    if (cachedRows) {
+      return cachedRows;
+    }
     const rows = commentRangeRows(comment);
     const commentRow = comment.closest ? comment.closest("tr.comment-row") : null;
     if (commentRow) {
       rows.push(commentRow);
     }
+    commentFlashRows.set(comment, rows);
     return rows;
   }
 
@@ -1923,6 +1929,7 @@ def story_script() -> str:
 
   resetReviewNavLifecycle(true);
   document.addEventListener("agent-workspace-report-content-replaced", function () {
+    commentFlashRows = new WeakMap();
     resetReviewNavLifecycle(false);
     scheduleStoryOffsetUpdate();
     scheduleStoryPagerUpdate(false, "auto");

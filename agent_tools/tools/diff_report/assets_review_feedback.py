@@ -48,6 +48,8 @@ def review_feedback_script() -> str:
   let submissionQueued = false;
   let statusTimer = null;
   let sendInFlight = false;
+  let lineActions = null;
+  let lineButtonsDisabled = false;
   let threadLoadInFlight = false;
   let threadMutationInFlight = false;
   let threadReloadRequested = false;
@@ -457,32 +459,71 @@ def review_feedback_script() -> str:
     return button;
   }
 
-  function installLineButtons() {
-    for (const row of document.querySelectorAll(
-      "tr[data-file][data-new-line], tr[data-file][data-old-line]"
-    )) {
-      const target = rowTarget(row);
-      if (row.querySelector(".review-add-button") || !target) {
-        continue;
+  function setLineGuttersFocusable(container, available) {
+    for (const cell of container.querySelectorAll(".num[data-review-gutter]")) {
+      if (available) {
+        cell.tabIndex = 0;
+      } else {
+        cell.removeAttribute("tabindex");
       }
-      const numberCell = row.querySelector(":scope > .num");
-      if (!numberCell) {
-        continue;
-      }
-      const button = makeButton("+", "review-add-button", "open");
-      button.title = "Add review comment";
-      button.setAttribute("aria-label", "Add review comment on this line");
-      button.setAttribute("aria-keyshortcuts", "Control+Space");
+    }
+  }
+
+  function showLineActions(row) {
+    const numberCell = row && row.cells[0];
+    if (!numberCell || !row.dataset.file || !reviewSide(row) || !feedbackServer()) {
+      return null;
+    }
+    if (!lineActions) {
+      const add = makeButton("+", "review-add-button", "open");
+      add.title = "Add review comment";
+      add.setAttribute("aria-label", "Add review comment on this line");
+      add.setAttribute("aria-keyshortcuts", "Control+Space");
       const edit = makeButton("✎", "review-edit-button", "suggest");
       edit.title = "Suggest an edit";
       edit.setAttribute("aria-label", "Suggest an edit on this line");
       edit.setAttribute("aria-keyshortcuts", "Control+Space");
-      button.disabled = !feedbackServer();
-      edit.disabled = !feedbackServer();
-      const actions = document.createElement("span");
-      actions.className = "review-line-actions";
-      actions.append(button, edit);
-      numberCell.prepend(actions);
+      lineActions = document.createElement("span");
+      lineActions.className = "review-line-actions";
+      lineActions.append(add, edit);
+      for (const button of lineActions.children) {
+        button.disabled = lineButtonsDisabled;
+      }
+    }
+    if (lineActions.parentElement !== numberCell) {
+      numberCell.prepend(lineActions);
+    }
+    return lineActions;
+  }
+
+  function activateLineActions(event) {
+    const point = gutterPoint(event.target.closest(".num"));
+    const gutterFocused = lineActions?.parentElement?.contains(document.activeElement);
+    if (point && !dragRange && (event.type !== "pointerover" || !gutterFocused)) {
+      showLineActions(point.row);
+    }
+  }
+
+  function deactivateHoveredLineActions(event) {
+    const cell = lineActions?.parentElement;
+    if (!cell || event.pointerType !== "mouse" || dragRange || cell.contains(document.activeElement)) {
+      return;
+    }
+    const last = gutterPoint(event.target.closest(".num"));
+    const next = gutterPoint(event.relatedTarget?.closest?.(".num"));
+    if (last?.row === cell.parentElement && next?.row !== last.row) {
+      lineActions.remove();
+    }
+  }
+
+  function deactivateFocusedLineActions(event) {
+    const cell = lineActions?.parentElement;
+    if (
+      cell && !reportContentSwapInFlight && !dragRange
+      && cell.contains(event.target) && !cell.contains(event.relatedTarget)
+      && !cell.parentElement.querySelector(":scope > .num:hover")
+    ) {
+      lineActions.remove();
     }
   }
 
@@ -491,7 +532,7 @@ def review_feedback_script() -> str:
       if (
         !(event.ctrlKey || event.metaKey)
         || event.key !== " "
-        || !event.target.closest(".review-line-actions")
+        || !event.target.closest('.review-line-actions, .num[tabindex="0"]')
         || !multiTargetFeedbackServer()
         || unresolvedSubmissionPending()
         || reportContentSwapInFlight
@@ -564,9 +605,16 @@ def review_feedback_script() -> str:
         completed.end = releasePoint;
         completed.moved = completed.moved || releasePoint.row !== completed.start.row;
       }
+      const actionCell = lineActions?.parentElement;
+      if (
+        actionCell && releasePoint?.row !== actionCell.parentElement
+        && !actionCell.contains(document.activeElement)
+      ) {
+        lineActions.remove();
+      }
       if (completed.moved) {
         event.preventDefault();
-        if (completed.startedOnAction) {
+        if (completed.startedOnAction && lineActions?.isConnected) {
           suppressNextLineActionClick = true;
           window.setTimeout(function () { suppressNextLineActionClick = false; }, 0);
         }
@@ -1854,12 +1902,13 @@ def review_feedback_script() -> str:
           : null;
     } else if (active && typeof active.closest === "function") {
       const action = active.closest("[data-review-action]");
-      const row = action ? action.closest("tr[data-file]") : null;
+      const gutter = active.closest('.num[tabindex="0"]');
+      const row = (action || gutter)?.closest("tr[data-file]");
       const target = row ? rowTarget(row) : null;
-      if (action && target) {
+      if (target) {
         focus = {
           kind: "line-action",
-          action: action.dataset.reviewAction || "",
+          action: action?.dataset.reviewAction || "",
           file: target.file,
           line: target.line,
           side: target.side,
@@ -1897,20 +1946,14 @@ def review_feedback_script() -> str:
     } else if (state.focus.kind === "nav-resizer" && nav) {
       control = nav.querySelector(".review-nav-resizer");
     } else if (state.focus.kind === "line-action") {
-      for (const row of document.querySelectorAll("tr[data-file]")) {
-        const target = rowTarget(row);
-        if (
-          target
-          && target.file === state.focus.file
-          && target.line === state.focus.line
-          && target.side === state.focus.side
-        ) {
-          control = Array.from(row.querySelectorAll("[data-review-action]")).find(function (item) {
-            return (item.dataset.reviewAction || "") === state.focus.action;
-          }) || null;
-          break;
-        }
-      }
+      const selector = state.focus.side === "new"
+        ? `[data-new-line="${state.focus.line}"]`
+        : `[data-old-line="${state.focus.line}"]:not([data-new-line])`;
+      const row = document.querySelector(`tr[data-file="${cssEscape(state.focus.file)}"]${selector}`);
+      const actions = showLineActions(row);
+      control = state.focus.action && actions
+        ? actions.querySelector(`[data-review-action="${cssEscape(state.focus.action)}"]`)
+        : row?.cells[0];
     }
     if (control) {
       control.focus({preventScroll: true});
@@ -1935,6 +1978,7 @@ def review_feedback_script() -> str:
   async function swapUpdatedReportContent(server) {
     const initialFocus = captureReportViewState().focus;
     let userInteractedDuringFetch = false;
+    let restoredViewState = null;
     const interactionController = new AbortController();
     const markInteraction = function () {
       userInteractedDuringFetch = true;
@@ -1981,6 +2025,8 @@ def review_feedback_script() -> str:
         || !nextVersion
         || !currentFiles
         || !nextFiles
+        || (nextFiles.querySelector("tr[data-file]")
+          && !nextFiles.querySelector("tr[data-file] > .num[data-review-gutter]"))
         || !reportFragmentsAreCompatible(nextDocument, optionalSelectors)
       ) {
         throw new Error("updated report has an incompatible structure");
@@ -1993,16 +2039,18 @@ def review_feedback_script() -> str:
       for (const selector of optionalSelectors) {
         replaceOptionalReportFragment(nextDocument, selector);
       }
-      currentFiles.replaceWith(document.importNode(nextFiles, true));
+      const importedFiles = document.importNode(nextFiles, true);
+      setLineGuttersFocusable(importedFiles, Boolean(feedbackServer()));
+      currentFiles.replaceWith(importedFiles);
       if (versionMeta) {
         versionMeta.content = nextVersion.content;
       }
-      installLineButtons();
+      lineActions?.remove();
       renderThreads();
       renderSelection();
       reportReloadPending = false;
       document.dispatchEvent(new CustomEvent("agent-workspace-report-content-replaced"));
-      restoreReportViewState(viewState, true);
+      restoredViewState = viewState;
       connectThreadEvents();
     } catch (error) {
       setStatus(`Live report update failed: ${error.message || error}. Reloading...`, true);
@@ -2011,6 +2059,9 @@ def review_feedback_script() -> str:
       interactionController.abort();
       reportContentSwapInFlight = false;
       updateReviewControls();
+      if (restoredViewState) {
+        restoreReportViewState(restoredViewState, true);
+      }
       if (reportReloadPending) {
         maybeReloadUpdatedReport();
       }
@@ -2228,14 +2279,22 @@ def review_feedback_script() -> str:
   function updateReviewControls() {
     const available = Boolean(feedbackServer());
     const unresolved = unresolvedSubmissionPending();
-    document.documentElement.classList.toggle("review-feedback-available", available);
-    document.documentElement.classList.toggle(
+    const classes = document.documentElement.classList;
+    if (classes.contains("review-feedback-available") !== available) {
+      classes.toggle("review-feedback-available", available);
+      setLineGuttersFocusable(document, available);
+    }
+    classes.toggle(
       "review-feedback-multi-target-available", Boolean(multiTargetFeedbackServer())
     );
-    for (const button of document.querySelectorAll(
-      ".review-add-button, .review-edit-button"
-    )) {
-      button.disabled = !available || sendInFlight || unresolved || reportContentSwapInFlight;
+    const disableLineButtons = !available || sendInFlight || unresolved || reportContentSwapInFlight;
+    if (lineButtonsDisabled !== disableLineButtons) {
+      lineButtonsDisabled = disableLineButtons;
+      if (lineActions) {
+        for (const button of lineActions.children) {
+          button.disabled = disableLineButtons;
+        }
+      }
     }
     for (const control of document.querySelectorAll(
       ".review-editor [data-review-action], .review-editor-input, "
@@ -2372,7 +2431,13 @@ def review_feedback_script() -> str:
   }
 
   document.addEventListener("agent-workspace-feedback-server", function () {
-    updateReviewControls();
+    const classes = document.documentElement.classList;
+    if (
+      classes.contains("review-feedback-available") !== Boolean(feedbackServer())
+      || classes.contains("review-feedback-multi-target-available") !== Boolean(multiTargetFeedbackServer())
+    ) {
+      updateReviewControls();
+    }
     loadThreads(false);
     connectThreadEvents();
   });
@@ -2528,12 +2593,16 @@ def review_feedback_script() -> str:
     }
   });
 
-  installLineButtons();
+  loadThreads(false);
+  document.addEventListener("pointerover", activateLineActions);
+  document.addEventListener("pointerout", deactivateHoveredLineActions);
+  document.addEventListener("pointerdown", activateLineActions);
+  document.addEventListener("focusin", activateLineActions);
+  document.addEventListener("focusout", deactivateFocusedLineActions);
   installRangeSelection();
   ensureSelectionTray();
   ensureTray();
   updateReviewControls();
-  loadThreads(false);
   loadApprovals();
   connectThreadEvents();
   }
