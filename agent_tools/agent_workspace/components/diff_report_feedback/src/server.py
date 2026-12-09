@@ -43,7 +43,8 @@ from .review_feedback import expire_review_delivery
 from .review_feedback import retry_review_delivery
 from .review_feedback import complete_user_review_thread_reply
 from .review_feedback import claim_queued_review_feedback_request
-from .review_feedback import list_review_threads
+from .review_feedback import read_report_threads
+from .review_feedback import resolve_review_report_path
 from .review_feedback import prepare_review_feedback_for_delivery
 from .review_feedback import review_feedback_submission
 from .review_feedback import review_feedback_thread_ids
@@ -645,21 +646,22 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "review feedback request is not authorized"}, HTTPStatus.FORBIDDEN)
             return
         try:
-            _report_path, task_path, report = authorized_review_report(
-                self.server.workspace,
-                self._single_query_value(query, "report"),
-                self._single_query_value(query, "report_token"),
-            )
+            raw_report = self._single_query_value(query, "report")
+            raw_token = self._single_query_value(query, "report_token")
+            initial_path, _ = resolve_review_report_path(self.server.workspace, raw_report)
+            signature = _report_file_signature(initial_path)
+            report_path, task_path, report = authorized_review_report(self.server.workspace, raw_report, raw_token)
             self.server.review_retries.expire(task_path, report)
-            report, threads = list_review_threads(
-                self.server.workspace,
-                self._single_query_value(query, "report"),
-                self._single_query_value(query, "report_token"),
-            )
+            current_path, _ = resolve_review_report_path(self.server.workspace, raw_report)
+            if report_path != initial_path or current_path != initial_path or _report_file_signature(current_path) != signature:
+                _, task_path, report = authorized_review_report(self.server.workspace, raw_report, raw_token)
+            threads = read_report_threads(task_path, report)
         except (OSError, ValueError, sqlite3.Error) as error:
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             return
-        self._send_json({"ok": True, "report": report, "threads": threads})
+        payload = {"ok": True, "report": report, "threads": threads}
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        self._send_bytes(data.encode("utf-8"), _JSON_CONTENT_TYPE)
 
     def _handle_get_review_report_content(self, query: dict[str, list[str]]) -> None:
         if not self._review_feedback_request_is_authorized():
@@ -1408,12 +1410,12 @@ def _single_query_value(query: dict[str, list[str]], key: str) -> str | None:
     return values[0]
 
 
-def _report_file_signature(report_path: Path) -> tuple[int, int, int, int]:
+def _report_file_signature(report_path: Path) -> tuple[int, int, int, int, int]:
     stat = report_path.stat()
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
-def _stable_report_version(report_path: Path) -> tuple[tuple[int, int, int, int], str]:
+def _stable_report_version(report_path: Path) -> tuple[tuple[int, int, int, int, int], str]:
     for _attempt in range(3):
         before = _report_file_signature(report_path)
         version = review_report_version(report_path)
