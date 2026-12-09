@@ -345,6 +345,8 @@ window.fetch = async function (url, options) {{
                 r"""(async () => {
                   await new Promise(resolve => setTimeout(resolve, 80));
                   const idlePanelHidden = !document.querySelector(".approval-request-panel");
+                  const announcement = document.querySelector(".approval-announcement");
+                  const idleAnnouncement = announcement?.textContent;
                   window.__reviewEvents.emit("agent-progress", {
                     status_event: "approval-requested",
                     approval: {...window.__approval, token: "idle-event-token", thread_id: "idle-thread"},
@@ -368,6 +370,21 @@ window.fetch = async function (url, options) {{
                   const queuedOnlyHidden = !document.querySelector(".approval-request-panel");
                   const active = {...thread, destination: "codex:thread-1"};
                   await showThread(active);
+                  const snapshotUsesCardOnly = Boolean(document.querySelector(".approval-request-panel"))
+                    && !document.querySelector(".approval-dialog[open]");
+                  window.__reviewEvents.emit("agent-progress", {
+                    status_event: "approval-resolved",
+                    approval: window.__approval,
+                  });
+                  window.__reviewEvents.emit("agent-progress", {
+                    status_event: "approval-requested",
+                    approval: window.__approval,
+                  });
+                  const liveEventUsesCardOnly = Boolean(document.querySelector(".approval-request-panel"))
+                    && !document.querySelector(".approval-dialog[open]");
+                  const stableAnnouncement = !idleAnnouncement
+                    && announcement === document.querySelector(".approval-announcement")
+                    && announcement.textContent === "Permission request available.";
                   document.querySelector(".approval-details-button").click();
                   await showThread({...active, processing_message_id: null});
                   const finishedHidden = !document.querySelector(".approval-request-panel, .approval-dialog");
@@ -392,6 +409,9 @@ window.fetch = async function (url, options) {{
                     idleEventHidden,
                     otherChatHidden,
                     queuedOnlyHidden,
+                    snapshotUsesCardOnly,
+                    liveEventUsesCardOnly,
+                    stableAnnouncement,
                     finishedHidden,
                     summary: summary.textContent,
                     title: title.textContent,
@@ -410,6 +430,9 @@ window.fetch = async function (url, options) {{
         self.assertEqual(command, result["summary"], result)
         for key in ("idlePanelHidden", "idleEventHidden", "otherChatHidden", "queuedOnlyHidden", "finishedHidden"):
             self.assertTrue(result[key], result)
+        self.assertTrue(result["snapshotUsesCardOnly"], result)
+        self.assertTrue(result["liveEventUsesCardOnly"], result)
+        self.assertTrue(result["stableAnnouncement"], result)
         self.assertEqual("Command permission", result["title"], result)
         self.assertEqual(
             [["Reason", "Inspect the working tree"], ["Working directory", cwd]],
@@ -922,6 +945,23 @@ window.fetch = async function (url) {
                   document.querySelector(
                     ".review-thread-card.is-current [data-review-action='open-thread-reply']"
                   ).click();
+                  const threadFontSizes = () => [
+                    ".review-thread-card.is-current .review-thread-head",
+                    ".review-thread-card.is-current .review-thread-message.is-assistant",
+                    ".review-thread-card.is-current .review-thread-state",
+                    ".review-thread-card.is-current .review-thread-reply-input",
+                    ".review-thread-card.is-current [data-review-action='open-thread-reply']",
+                    ".review-thread-overview-preview",
+                  ].map(selector => parseFloat(getComputedStyle(document.querySelector(selector)).fontSize));
+                  document.querySelector("[data-text-scale-reset]").click();
+                  await new Promise(resolve => requestAnimationFrame(resolve));
+                  const defaultThreadSizes = threadFontSizes();
+                  document.querySelector('[data-text-scale-step="0.1"]').click();
+                  await new Promise(resolve => requestAnimationFrame(resolve));
+                  const scaledThreadSizes = threadFontSizes();
+                  document.querySelector("[data-text-scale-reset]").click();
+                  await new Promise(resolve => requestAnimationFrame(resolve));
+                  const resetThreadSizes = threadFontSizes();
                   document.querySelector(".review-thread-reply-input").value = "Unsaved reply";
                   eventSources[0].emit("report-content");
                   const reloadDeferredForDraft = reportReloads === 0
@@ -1109,6 +1149,9 @@ window.fetch = async function (url) {
                     readyTriggeredLoad,
                     eventSourceUrl: eventSources[0] && eventSources[0].url,
                     assistantReply,
+                    defaultThreadSizes,
+                    scaledThreadSizes,
+                    resetThreadSizes,
                     resolvedThread,
                     resolvedMessagesHidden,
                     resolvedMessagesCanExpand,
@@ -1176,6 +1219,30 @@ window.fetch = async function (url) {
         self.assertTrue(result.get("collapsedAnsweredStateHidden"), result)
         self.assertTrue(result.get("collapsedHeaderSharesActionRow"), result)
         self.assertFalse(result.get("answeredSpinner"), result)
+        self.assertEqual(result["defaultThreadSizes"], result["resetThreadSizes"])
+        for default_size, scaled_size in zip(result["defaultThreadSizes"], result["scaledThreadSizes"]):
+            self.assertAlmostEqual(default_size * 1.1, scaled_size, places=2)
+        self.assertTrue(result.get("renderedThread"), result)
+        self.assertFalse(result.get("stableThreadNode"), result)
+        self.assertTrue(result.get("renderedUserReply"), result)
+        self.assertTrue(result.get("activeThreadStartsExpanded"), result)
+        self.assertTrue(result.get("activeThreadCanCollapse"), result)
+        self.assertTrue(result.get("replyCtrlJPrevented"), result)
+        self.assertTrue(result.get("replyCtrlJInsertedLineBreak"), result)
+        self.assertTrue(result.get("replyShiftEnterPrevented"), result)
+        self.assertTrue(result.get("replyShiftEnterInsertedLineBreak"), result)
+        self.assertTrue(result.get("replyEnterSubmitted"), result)
+        self.assertTrue(result.get("threadReplyLockedDuringSend"), result)
+        self.assertTrue(result.get("reloadDeferredForDraft"), result)
+        self.assertTrue(result.get("reloadReleasedAfterCancel"), result)
+        self.assertTrue(result.get("reportStreamClosed"), result)
+        self.assertTrue(result.get("noReconnectWhileReloadPending"), result)
+        self.assertEqual(
+            "Please add a regression test too.",
+            result.get("threadReply", {}).get("body"),
+        )
+        self.assertTrue(result.get("eventTriggeredLoad"), result)
+        self.assertTrue(result.get("reportContentListenerInstalled"), result)
         self.assertTrue(result.get("renderedThread"), result)
         self.assertFalse(result.get("stableThreadNode"), result)
         self.assertTrue(result.get("renderedUserReply"), result)

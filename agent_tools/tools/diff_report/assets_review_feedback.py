@@ -61,6 +61,12 @@ def review_feedback_script() -> str:
   let approvalReloadRequested = false;
   let approvalDecisionInFlight = false;
   let approvalDialog = null;
+  let announcedApprovalTokens = new Set();
+  const approvalAnnouncement = document.createElement("span");
+  approvalAnnouncement.className = "approval-announcement";
+  approvalAnnouncement.setAttribute("role", "status");
+  approvalAnnouncement.setAttribute("aria-live", "assertive");
+  document.body.append(approvalAnnouncement);
 
   function feedbackServer() {
     const server = window.agentWorkspaceDiffFeedbackServer;
@@ -1629,6 +1635,12 @@ def review_feedback_script() -> str:
       }
     }
     const visibleApprovals = Array.from(approvals.values()).filter(reportShowsApproval);
+    if (visibleApprovals.some(approval => !announcedApprovalTokens.has(approval.token))) {
+      approvalAnnouncement.textContent = "Permission request available.";
+    } else if (!visibleApprovals.length) {
+      approvalAnnouncement.textContent = "";
+    }
+    announcedApprovalTokens = new Set(visibleApprovals.map(approval => approval.token));
     if (approvalDialog && !visibleApprovals.some(approval => approval.token === approvalDialog.dataset.approvalToken)) {
       closeApprovalDialog();
     }
@@ -1637,7 +1649,6 @@ def review_feedback_script() -> str:
     }
     const panel = document.createElement("aside");
     panel.className = "approval-request-panel";
-    panel.setAttribute("aria-live", "assertive");
     for (const approval of visibleApprovals) {
       const card = approvalDetails(approval, true);
       const details = document.createElement("button");
@@ -1759,9 +1770,6 @@ def review_feedback_script() -> str:
           if (payload.status_event === "approval-requested") {
             approvals.set(payload.approval.token, payload.approval);
             renderApprovals();
-            if (document.visibilityState === "visible" && !approvalDialog) {
-              showApprovalDialog(payload.approval);
-            }
           } else if (
             payload.status_event === "approval-resolved"
             || payload.status_event === "approval-unavailable"
