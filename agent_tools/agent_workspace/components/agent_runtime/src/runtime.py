@@ -95,19 +95,6 @@ def codex_harness_hook_server_config_options() -> tuple[str, ...]:
     )
 
 
-def codex_harness_hook_config_options(
-    *,
-    remote: bool = False,
-) -> tuple[str, ...]:
-    if remote:
-        return ("bypass_hook_trust=true",)
-    return (
-        "features.hooks=true",
-        "bypass_hook_trust=true",
-        *codex_harness_hook_definition_config_options(),
-    )
-
-
 def append_ai_agent_hook_options(
     command: list[str],
     agent: str,
@@ -133,10 +120,9 @@ def append_ai_agent_hook_options(
         command.extend(["--settings", json.dumps(settings, ensure_ascii=False)])
         return
     command.append("--dangerously-bypass-hook-trust")
-    for option in codex_harness_hook_config_options(
-        remote=codex_remote,
-    ):
-        command.extend(["-c", option])
+    if not codex_remote:
+        for option in codex_harness_hook_server_config_options():
+            command.extend(["-c", option])
     if workspace_mcp_enabled and workspace is not None:
         for option in codex_workspace_mcp_config_options(
             workspace,
@@ -149,7 +135,6 @@ def append_ai_agent_hook_options(
 def append_codex_low_redraw_tui_options(command: list[str], *, animations_enabled: bool = False) -> None:
     if not animations_enabled:
         command.extend(["-c", "tui.animations=false"])
-    command.extend(["-c", "tui.disable_mouse_capture=true"])
 
 
 def build_ai_agent_console_command(

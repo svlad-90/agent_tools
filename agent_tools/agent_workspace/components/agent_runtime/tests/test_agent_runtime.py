@@ -13,7 +13,6 @@ from agent_tools.agent_workspace.components.agent_runtime.api import AgentMessag
 from agent_tools.agent_workspace.components.agent_runtime.api import CodexAppServerTransport
 from agent_tools.agent_workspace.components.agent_runtime.src import message_transport
 from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_definition_config_options
-from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_config_options
 from agent_tools.agent_workspace.components.agent_runtime.src.runtime import codex_harness_hook_server_config_options
 from agent_tools.agent_workspace.components.settings.api import AgentModelChoices
 
@@ -30,7 +29,7 @@ def _claude_settings(command: list[str]) -> dict[str, object]:
 def _assert_codex_low_redraw_tui_options(command: list[str]) -> None:
     joined_pairs = _joined_pairs(command)
     assert "-c tui.animations=false" in joined_pairs
-    assert "-c tui.disable_mouse_capture=true" in joined_pairs
+    assert not any(option.startswith("-c tui.disable_mouse_capture=") for option in joined_pairs)
 
 
 def test_codex_command_registers_workspace_mcp_server(tmp_path: Path) -> None:
@@ -43,6 +42,10 @@ def test_codex_command_registers_workspace_mcp_server(tmp_path: Path) -> None:
     )
 
     joined_pairs = _joined_pairs(command)
+    assert "--dangerously-bypass-hook-trust" in command
+    assert "-c bypass_hook_trust=true" not in joined_pairs
+    assert "-c features.hooks=true" in joined_pairs
+    assert all(f"-c {option}" in joined_pairs for option in codex_harness_hook_definition_config_options())
     assert f'-c mcp_servers.agent_tools_workspace.command="{sys.executable}"' in joined_pairs
     assert '-c mcp_servers.agent_tools_workspace.enabled=true' in joined_pairs
     assert '-c mcp_servers.agent_tools_workspace.default_tools_approval_mode="prompt"' in joined_pairs
@@ -69,7 +72,7 @@ def test_codex_command_connects_to_requested_app_server(tmp_path: Path) -> None:
     ]
     assert "--dangerously-bypass-hook-trust" in command
     assert "-c features.hooks=true" not in _joined_pairs(command)
-    assert "-c bypass_hook_trust=true" in _joined_pairs(command)
+    assert "-c bypass_hook_trust=true" not in _joined_pairs(command)
     assert not any("hooks.SessionStart=" in item for item in command)
 
 
@@ -96,14 +99,6 @@ def test_codex_harness_hook_config_covers_every_supported_lifecycle_event() -> N
     assert codex_harness_hook_server_config_options() == (
         "features.hooks=true",
         *definitions,
-    )
-    assert codex_harness_hook_config_options() == (
-        "features.hooks=true",
-        "bypass_hook_trust=true",
-        *definitions,
-    )
-    assert codex_harness_hook_config_options(remote=True) == (
-        "bypass_hook_trust=true",
     )
 
 
@@ -470,7 +465,7 @@ def test_codex_tui_animations_can_be_enabled(tmp_path: Path) -> None:
 
     joined_pairs = _joined_pairs(command)
     assert "-c tui.animations=false" not in joined_pairs
-    assert "-c tui.disable_mouse_capture=true" in joined_pairs
+    assert not any(option.startswith("-c tui.disable_mouse_capture=") for option in joined_pairs)
 
 
 def test_claude_tui_animations_can_be_enabled(tmp_path: Path) -> None:

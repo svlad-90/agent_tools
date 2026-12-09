@@ -83,10 +83,8 @@ values leave the agent CLI defaults in control. Initial defaults are Codex
 effort, so new Agent Workspace installs do not silently launch Claude's
 highest-cost default model.
 Agent animations are disabled by default and can be enabled separately for
-Codex and Claude Code. Codex launches always keep `tui.disable_mouse_capture`
-enabled; Claude Code keeps its normal mouse support so terminal scrollback
-continues to work. Both Codex and Claude Code terminals use the same GTK mouse
-proxy around the embedded VTE widget to reduce passive pointer redraw overhead.
+Codex and Claude Code. Both agents' terminals use the same GTK mouse proxy
+around the embedded VTE widget to reduce passive pointer redraw overhead.
 The Bash output guard settings control hook-driven command output for both
 agents. By default, Agent Workspace streams up to a 2000-token head budget,
 keeps a 2000-token tail budget for the final summary, and uses a separate
