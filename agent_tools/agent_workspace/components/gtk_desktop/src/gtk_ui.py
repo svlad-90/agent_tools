@@ -5866,7 +5866,7 @@ class WorkspaceGtkGui:
         self._open_task_restore_waiting_session_id = None
         self._schedule_next_open_task_restoration()
 
-    def _on_terminal_child_exited(self, terminal: Vte.Terminal, _status: int) -> None:
+    def _on_terminal_child_exited(self, terminal: Vte.Terminal, status: int) -> None:
         session = self._session_for_terminal(terminal)
         if session is None:
             return
@@ -5885,7 +5885,8 @@ class WorkspaceGtkGui:
                 run_id=session.run_id,
                 agent=session.kind,
             )
-            self._forget_open_task_if_closed(self._task_for_path(session.task_path))
+            if session.kind != "codex" or status == 0:
+                self._forget_open_task_if_closed(self._task_for_path(session.task_path))
         self._finish_open_task_restore_wait(session)
         self._update_codex_button_state()
         self._refresh_task_row_style_for_task(session.task_path)
@@ -6257,6 +6258,7 @@ class WorkspaceGtkGui:
         *,
         confirm: bool = True,
         ensure_default: bool = True,
+        preserve_open_task: bool = False,
     ) -> bool:
         if confirm and not self._confirm_close_console():
             return False
@@ -6289,7 +6291,8 @@ class WorkspaceGtkGui:
                 run_id=session.run_id,
                 agent=session.kind,
             )
-            self._forget_open_task_if_closed(task)
+            if not preserve_open_task:
+                self._forget_open_task_if_closed(task)
         self._finish_open_task_restore_wait(session)
         session.page.destroy()
         if ensure_default and self.selected_task is not None and self.selected_task.path == task.path:
@@ -6508,7 +6511,12 @@ class WorkspaceGtkGui:
                 task=task.name,
             )
         )
-        self._close_console_session(session, confirm=False, ensure_default=False)
+        self._close_console_session(
+            session,
+            confirm=False,
+            ensure_default=False,
+            preserve_open_task=session.kind == "codex",
+        )
         self._update_codex_button_state()
         self._refresh_task_row_style_for_task(task.path)
 

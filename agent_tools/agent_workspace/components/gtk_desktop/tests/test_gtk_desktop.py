@@ -3481,6 +3481,54 @@ def test_gtk_close_task_sessions_releases_open_task_restore_wait(tmp_path: Path)
     assert gui.terminal_sessions == {}
 
 
+@pytest.mark.parametrize("exit_status", [0, 256])
+def test_gtk_codex_failed_exit_preserves_open_task(tmp_path: Path, exit_status: int) -> None:
+    task_path = tmp_path / "tasks" / "sample-task"
+    task_path.mkdir(parents=True)
+    summary = discover_tasks_with_context(task_path, tmp_path)
+    session = TerminalSession(1, summary.path, "codex", object(), FakeFrame(), run_id="run-1")
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.open_task_paths = {summary.path}
+    gui.terminal_sessions = {session.session_id: session}
+    gui._task_for_path = mock.Mock(return_value=summary)
+    gui._save_settings = mock.Mock()
+    gui._detach_hidden_exited_agent_terminal_pages = mock.Mock()
+    gui._update_codex_button_state = mock.Mock()
+    gui._refresh_task_row_style_for_task = mock.Mock()
+
+    gui._on_terminal_child_exited(session.terminal, exit_status)
+
+    assert session.exited
+    assert (summary.path in gui.open_task_paths) == bool(exit_status)
+    assert gui._save_settings.call_count == (0 if exit_status else 1)
+
+
+def test_gtk_codex_failed_resume_preserves_open_task(tmp_path: Path) -> None:
+    task_path = tmp_path / "tasks" / "sample-task"
+    task_path.mkdir(parents=True)
+    summary = discover_tasks_with_context(task_path, tmp_path)
+    session = TerminalSession(1, summary.path, "codex", object(), FakeFrame(), run_id="run-1")
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.open_task_paths = {summary.path}
+    gui.terminal_sessions = {session.session_id: session}
+    gui.last_active_terminal_by_task = {}
+    gui.selected_task = None
+    gui.console_notebook = mock.Mock()
+    gui.console_notebook.page_num.return_value = -1
+    gui._task_for_path = mock.Mock(return_value=summary)
+    gui._save_settings = mock.Mock()
+    gui._tr = mock.Mock(return_value="Restore failed for {task}")
+    gui._set_status_message = mock.Mock()
+    gui._update_codex_button_state = mock.Mock()
+    gui._refresh_task_row_style_for_task = mock.Mock()
+
+    gui._handle_agent_restore_failed(session)
+
+    assert gui.open_task_paths == {summary.path}
+    assert not gui.terminal_sessions
+    gui._save_settings.assert_not_called()
+
+
 def test_gtk_open_task_tracking_persists_agent_terminal_state(tmp_path: Path) -> None:
     task_path = tmp_path / "tasks" / "sample-task"
     task_path.mkdir(parents=True)

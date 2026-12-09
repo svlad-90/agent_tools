@@ -9,8 +9,7 @@ Runtime command builders keep Codex and Claude Code launch behavior aligned
 with the desktop settings:
 
 - default model and reasoning/effort values are passed only when configured;
-- Codex receives low-redraw TUI options, including disabled animations by
-  default and `tui.disable_mouse_capture=true`;
+- Codex receives `tui.animations=false` when animations are disabled;
 - Claude Code receives hook settings with `prefersReducedMotion` enabled by
   default, but Agent Workspace does not export `CLAUDE_CODE_DISABLE_MOUSE` so
   Claude's terminal scrollback behavior remains intact;

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from io import StringIO
 import json
 import sqlite3
 import threading
@@ -265,6 +267,23 @@ def test_diff_report_feedback_server_scopes_and_delivers_approval_decisions(
         assert _json_get(f"{handle.base_url}/api/v1/approvals?{query}")["approvals"] == []
     finally:
         handle.stop()
+
+
+def test_review_report_metadata_stops_at_head_of_large_reports() -> None:
+    html = (
+        '<head><meta name="agent-workspace-review-feedback-token" content="head-token">'
+        + "<style>" + " " * 70_000 + "</style>"
+        + '<meta name="agent-workspace-review-feedback-version" content="v2"></head><body>'
+        + '<meta name="agent-workspace-review-feedback-token" content="body-token">'
+        + "<p>report rows</p>" * 10_000
+        + "</body>"
+    )
+    with StringIO(html) as source:
+        assert review_feedback_module._read_report_metadata(source) == ("head-token", "v2")
+        assert source.tell() < len(html)
+
+    with StringIO('<meta name="agent-workspace-review-feedback-token" content="legacy-token">') as source:
+        assert review_feedback_module._read_report_metadata(source) == ("legacy-token", "")
 
 
 def test_review_report_content_is_bounded_before_token_parsing(tmp_path: Path) -> None:
@@ -672,6 +691,45 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
         handle.stop()
 
 
+def test_read_report_threads_keeps_messages_when_thread_is_deleted_concurrently(tmp_path: Path) -> None:
+    workspace = tmp_path
+    task = workspace / "tasks" / "sample"
+    report = task / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    feedback = review_feedback_module
+    submission = feedback.review_feedback_submission(workspace, {
+        "id": str(uuid.uuid4()),
+        "report": report.as_uri(),
+        "report_token": "report-secret",
+        "items": [{"file": "src/service.py", "line": 42, "side": "new", "text": "Keep this message."}],
+    })
+    feedback.accept_review_feedback_submission(submission)
+    database = report.parent / "review-feedback.sqlite3"
+    with sqlite3.connect(database) as writer:
+        assert writer.execute("PRAGMA journal_mode = WAL").fetchone()[0] == "wal"
+    deleted = threading.Event()
+    real_open = feedback._open_database
+
+    @contextmanager
+    def delete_before_messages(path: Path):
+        with real_open(path) as reader:
+            def delete_thread(query: str) -> None:
+                if "FROM review_messages AS m" in query and not deleted.is_set():
+                    with sqlite3.connect(path) as writer:
+                        writer.execute("UPDATE review_threads SET deleted_at = 'deleted'")
+                    deleted.set()
+
+            reader.set_trace_callback(delete_thread)
+            yield reader
+
+    with mock.patch.object(feedback, "_open_database", delete_before_messages):
+        _, threads = feedback.list_review_threads(workspace, report.as_uri(), "report-secret")
+    assert deleted.is_set()
+    assert [message["body"] for message in threads[0]["messages"]] == ["Keep this message."]
+    assert feedback.list_review_threads(workspace, report.as_uri(), "report-secret")[1] == []
+
+
 def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_path: Path) -> None:
     report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
     report.parent.mkdir(parents=True)
@@ -690,7 +748,7 @@ def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_pat
                         "file": "src/service.py",
                         "line": 42,
                         "side": "new",
-                        "text": "Handle the empty value here.",
+                        "text": "Проверь пустое значение.",
                         "code": "value = parse(raw)",
                         "anchor_format": "source-v1",
                         "context_before": ["if raw:"],
@@ -705,7 +763,18 @@ def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_pat
             {"report": report.as_uri(), "report_token": "report-secret"}
         )
 
-        listed = _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+        with mock.patch.object(
+            review_feedback_module,
+            "review_report_token",
+            wraps=review_feedback_module.review_report_token,
+        ) as read_token:
+            with urllib.request.urlopen(f"{handle.base_url}/api/v1/review-threads?{query}", timeout=5) as response:
+                assert response.headers.get_content_charset() == "utf-8"
+                body = response.read()
+        read_token.assert_called_once_with(report)
+        assert "Проверь пустое значение.".encode("utf-8") in body
+        listed = json.loads(body)
+        assert body == json.dumps(listed, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
         thread = listed["threads"][0]
         assert thread["id"] == thread_id
         assert thread["status"] == "open"
@@ -714,7 +783,24 @@ def test_diff_report_feedback_server_persists_and_manages_review_threads(tmp_pat
         assert thread["context_after"] == ["return value"]
         assert thread["anchor_format"] == "source-v1"
         assert thread["messages"][0]["author"] == "user"
-        assert thread["messages"][0]["body"] == "Handle the empty value here."
+        assert thread["messages"][0]["body"] == "Проверь пустое значение."
+
+        original_reader = review_feedback_module.review_report_token
+        replacement = report.with_suffix(".replacement")
+        replacement.write_text(_report_html("rotated-secret"), encoding="utf-8")
+
+        def rotate_after_read(path: Path) -> str:
+            token = original_reader(path)
+            if replacement.exists():
+                replacement.replace(path)
+            return token
+
+        with mock.patch.object(review_feedback_module, "review_report_token", rotate_after_read):
+            with pytest.raises(urllib.error.HTTPError) as error:
+                _json_get(f"{handle.base_url}/api/v1/review-threads?{query}")
+        assert error.value.code == 400
+        assert "report token does not match" in error.value.read().decode("utf-8")
+        report.write_text(_report_html("report-secret"), encoding="utf-8")
 
         resolved = _json_patch(
             f"{handle.base_url}/api/v1/review-thread",

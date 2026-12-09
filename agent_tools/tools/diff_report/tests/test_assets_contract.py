@@ -137,7 +137,8 @@ class AssetContractTests(unittest.TestCase):
         self.assertIn('"offline"', feedback)
 
         styles = stylesheet()
-        self.assertIn('tr[data-file] > .num:hover .review-line-actions', styles)
+        self.assertIn(".review-feedback-available .diff .num:focus-visible", styles)
+        self.assertIn('document.addEventListener("pointerover", activateLineActions)', script)
         self.assertIn("review-edit-button", script)
         self.assertIn("suggestionText", script)
         self.assertIn('"aria-label", "Comment on selected blocks"', script)

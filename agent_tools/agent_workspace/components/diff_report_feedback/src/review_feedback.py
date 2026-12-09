@@ -5,13 +5,14 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+from io import StringIO
 import json
 from pathlib import Path
 import secrets
 import sqlite3
 from typing import Callable
 from typing import Iterable
-from typing import Iterator
+from typing import Iterator, TextIO
 import uuid
 from urllib.parse import unquote
 from urllib.parse import urlparse
@@ -115,15 +116,33 @@ class _ReviewFeedbackTokenParser(HTMLParser):
         super().__init__()
         self.token: str | None = None
         self.version: str | None = None
+        self.finished = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag != "meta":
+        if self.finished or tag != "meta":
             return
         values = dict(attrs)
         if values.get("name") == REVIEW_FEEDBACK_TOKEN_META_NAME:
             self.token = values.get("content")
         elif values.get("name") == REVIEW_FEEDBACK_VERSION_META_NAME:
             self.version = values.get("content")
+
+    def handle_endtag(self, tag: str) -> None:
+        # Keep reading legacy reports that do not have both fields in the head.
+        if tag == "head" and self.token is not None and self.version is not None:
+            self.finished = True
+
+
+def _read_report_metadata(source: TextIO) -> tuple[str, str]:
+    parser = _ReviewFeedbackTokenParser()
+    while not parser.finished:
+        chunk = source.read(64 * 1024)
+        if not chunk:
+            break
+        parser.feed(chunk)
+    if parser.token is None:
+        raise ValueError("diff report does not contain a review feedback token")
+    return parser.token, parser.version or ""
 
 
 def review_feedback_submission(
@@ -133,7 +152,7 @@ def review_feedback_submission(
     if not isinstance(payload, dict):
         raise ValueError("feedback payload must be an object")
     submission_id = _submission_id(payload.get("id"))
-    report_path, task_path = _resolve_report_path(workspace, payload.get("report"))
+    report_path, task_path = resolve_review_report_path(workspace, payload.get("report"))
     _verify_report_token(report_path, payload.get("report_token"))
     raw_items = payload.get("items")
     if not isinstance(raw_items, list) or not raw_items:
@@ -921,7 +940,12 @@ def list_review_threads(
 ) -> tuple[str, list[dict[str, object]]]:
     report_path, task_path = _authorized_report(workspace, raw_report, raw_token)
     report = report_path.relative_to(task_path).as_posix()
-    return report, _list_review_threads(task_path, report)
+    return report, read_report_threads(task_path, report)
+
+
+def read_report_threads(task_path: Path, report: str) -> list[dict[str, object]]:
+    """Read the threads of an already authorized report."""
+    return _list_review_threads(task_path, report)
 
 
 def read_review_thread(task_path: Path, raw_thread_id: object) -> dict[str, object]:
@@ -943,6 +967,8 @@ def _list_review_threads(
     with _open_database(database_path) as connection:
         connection.row_factory = sqlite3.Row
         _create_schema(connection)
+        if not connection.in_transaction:
+            connection.execute("BEGIN")
         if report is None:
             thread = connection.execute(
                 "SELECT report FROM review_threads WHERE id = ? AND deleted_at IS NULL",
@@ -976,20 +1002,28 @@ def _list_review_threads(
             """,
             (report, thread_id, thread_id),
         ).fetchall()
+        if not rows:
+            return []
+        messages_by_thread: dict[str, list[dict[str, object]]] = {}
+        for message_row in connection.execute(
+            """
+            SELECT m.thread_id, m.id, m.author, m.body, m.created_at, m.delivery_status, m.destination, m.error,
+                   coalesce(queue.attempt_at, queue.started_at) AS started_at, queue.retired_at
+            FROM review_messages AS m
+            JOIN review_threads AS t ON t.id = m.thread_id
+            LEFT JOIN review_delivery_queue AS queue
+                ON queue.kind = 'reply' AND queue.request_id = m.id
+            WHERE t.report = ? AND t.deleted_at IS NULL AND m.deleted_at IS NULL
+              AND (? IS NULL OR t.id = ?)
+            ORDER BY m.thread_id, m.created_at, m.id
+            """,
+            (report, thread_id, thread_id),
+        ):
+            message = dict(message_row)
+            messages_by_thread.setdefault(message.pop("thread_id"), []).append(message)
         threads: list[dict[str, object]] = []
         for row in rows:
-            messages = connection.execute(
-                """
-                SELECT m.id, m.author, m.body, m.created_at, m.delivery_status, m.destination, m.error,
-                       coalesce(queue.attempt_at, queue.started_at) AS started_at, queue.retired_at
-                FROM review_messages AS m
-                LEFT JOIN review_delivery_queue AS queue
-                    ON queue.kind = 'reply' AND queue.request_id = m.id
-                WHERE thread_id = ? AND deleted_at IS NULL
-                ORDER BY m.created_at, m.id
-                """,
-                (row["id"],),
-            ).fetchall()
+            messages = messages_by_thread.get(row["id"], [])
             processing_message_id = None
             submission_started_at = row["submission_started_at"]
             if row["delivery_status"] == "delivered" and submission_started_at is None:
@@ -1165,34 +1199,28 @@ def authorized_review_report_content(
 ) -> bytes:
     if not isinstance(raw_token, str) or not raw_token:
         raise ValueError("report token is required")
-    report_path, _task_path = _resolve_report_path(workspace, raw_report)
+    report_path, _task_path = resolve_review_report_path(workspace, raw_report)
     with report_path.open("rb") as report_file:
         content = report_file.read(max_bytes + 1)
     if len(content) > max_bytes:
         raise ReviewReportTooLargeError("review report is too large")
-    parser = _ReviewFeedbackTokenParser()
-    parser.feed(content.decode("utf-8"))
-    if parser.token is None:
-        raise ValueError("diff report does not contain a review feedback token")
-    if not secrets.compare_digest(raw_token, parser.token):
+    with StringIO(content.decode("utf-8")) as source:
+        token, _ = _read_report_metadata(source)
+    if not secrets.compare_digest(raw_token, token):
         raise ValueError("report token does not match the diff report")
     return content
 
 
 def review_report_token(report_path: Path) -> str:
-    parser = _ReviewFeedbackTokenParser()
-    parser.feed(report_path.read_text(encoding="utf-8"))
-    if parser.token is None:
-        raise ValueError("diff report does not contain a review feedback token")
-    return parser.token
+    with report_path.open(encoding="utf-8") as source:
+        token, _ = _read_report_metadata(source)
+    return token
 
 
 def review_report_version(report_path: Path) -> str:
-    parser = _ReviewFeedbackTokenParser()
-    parser.feed(report_path.read_text(encoding="utf-8"))
-    if parser.token is None:
-        raise ValueError("diff report does not contain a review feedback token")
-    return parser.version or ""
+    with report_path.open(encoding="utf-8") as source:
+        _, version = _read_report_metadata(source)
+    return version
 
 
 def update_review_thread(
@@ -1636,7 +1664,7 @@ def _authorized_report(
     raw_report: object,
     raw_token: object,
 ) -> tuple[Path, Path]:
-    report_path, task_path = _resolve_report_path(workspace, raw_report)
+    report_path, task_path = resolve_review_report_path(workspace, raw_report)
     _verify_report_token(report_path, raw_token)
     return report_path, task_path
 
@@ -1658,7 +1686,7 @@ def _verify_report_token(report_path: Path, raw_token: object) -> None:
         raise ValueError("report token does not match the diff report")
 
 
-def _resolve_report_path(workspace: Path, raw_report: object) -> tuple[Path, Path]:
+def resolve_review_report_path(workspace: Path, raw_report: object) -> tuple[Path, Path]:
     if not isinstance(raw_report, str) or not raw_report.strip():
         raise ValueError("report is required")
     parsed = urlparse(raw_report)

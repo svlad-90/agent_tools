@@ -23,6 +23,8 @@ def render_diff(
     render_file_comment_assets: FileCommentAssetsRenderer | None = None,
     render_inline_comment_assets: InlineCommentAssetsRenderer | None = None,
     file_order: list[str] | None = None,
+    *,
+    focusable_review_gutters: bool = False,
 ) -> str:
     file_comment_assets = render_file_comment_assets or _empty_file_comment_assets
     inline_comment_assets = render_inline_comment_assets or _empty_inline_comment_assets
@@ -95,6 +97,7 @@ def render_diff(
                     line_no,
                     target_classes_for_line(target_range, line_no),
                     old_line=line.old_line,
+                    focusable_gutter=focusable_review_gutters,
                 )
             )
             active_delete_target = active_delete_target_after_line(target_range, line_no)
@@ -117,6 +120,7 @@ def render_diff(
                     line.raw,
                     current_file,
                     old_line=line.old_line,
+                    focusable_gutter=focusable_review_gutters,
                     extra_classes=delete_target_classes(active_delete_target),
                 )
             )
@@ -133,6 +137,7 @@ def render_diff(
                     line_no,
                     target_classes_for_line(target_range, line_no),
                     old_line=line.old_line,
+                    focusable_gutter=focusable_review_gutters,
                 )
             )
             active_delete_target = active_delete_target_after_line(target_range, line_no)
@@ -329,6 +334,7 @@ def diff_row(
     extra_classes: tuple[str, ...] = (),
     *,
     old_line: int | None = None,
+    focusable_gutter: bool = False,
 ) -> str:
     attrs = ""
     if file_path is not None and (new_line is not None or old_line is not None):
@@ -339,10 +345,14 @@ def diff_row(
             attrs += f' data-old-line="{old_line}"'
         if new_line is not None:
             attrs += f' data-new-line="{new_line}"'
+    gutter = ""
+    if focusable_gutter and attrs:
+        label = f"Review new line {new_line}" if new_line is not None else f"Review old line {old_line}"
+        gutter = f' data-review-gutter aria-label="{label}"'
     class_name = " ".join((kind, *extra_classes))
     return (
         f'      <tr class="{class_name}" data-diff-kind="{esc(kind)}"{attrs}>'
-        f'<td class="num">{esc(old_no)}</td>'
+        f'<td class="num"{gutter}>{esc(old_no)}</td>'
         f'<td class="num">{esc(new_no)}</td><td class="code">{esc(text)}</td></tr>\n'
     )
 
