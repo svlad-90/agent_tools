@@ -32,6 +32,7 @@ RUN python3 -m venv --system-site-packages "${VIRTUAL_ENV}" \
 	&& pip3 install --upgrade \
 		coloredlogs \
 		jsonschema \
+		markdown-it-py==4.3.0 \
 		paramiko \
 		pytest \
 		PyYAML \

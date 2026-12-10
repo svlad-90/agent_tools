@@ -346,6 +346,16 @@ def stylesheet() -> str:
     .review-thread-message { display: grid; grid-template-columns: calc(36px * var(--text-scale)) minmax(0, 1fr); gap: 8px; white-space: pre-wrap; font-size: calc(14px * var(--text-scale)); line-height: 1.45; }
     .review-thread-message.is-assistant { padding-top: 8px; border-top: 1px solid var(--border); }
     .review-thread-message > .review-link { grid-column: 2; justify-self: start; margin-left: 0; }
+    .review-thread-markdown { min-width: 0; overflow-x: auto; overflow-wrap: anywhere; white-space: normal; }
+    .review-thread-markdown > :first-child { margin-top: 0; }
+    .review-thread-markdown > :last-child { margin-bottom: 0; }
+    .review-thread-markdown a { color: var(--link); }
+    .review-thread-markdown pre { overflow-x: auto; padding: .6em .8em; background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; }
+    .review-thread-markdown pre code { padding: 0; background: transparent; }
+    .review-thread-markdown blockquote { margin-inline: 0; padding-inline: .8em; border-inline-start: 3px solid var(--border); }
+    .review-thread-markdown table { margin-block: .75em; border-collapse: collapse; }
+    .review-thread-markdown :is(th, td) { padding: .25em .6em; border: 1px solid var(--border); text-align: start; vertical-align: top; }
+    .review-thread-markdown th { background: var(--header-bg); }
     .review-thread-reply { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); }
     .review-thread-reply-input { display: block; box-sizing: border-box; width: 100%; min-height: calc(72px * var(--text-scale)); resize: vertical; padding: 9px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--code-bg); color: var(--text); font: calc(14px * var(--text-scale))/1.45 var(--font-stack); }
     .review-thread-reply-input:focus { border-color: var(--link); outline: 2px solid color-mix(in srgb, var(--link) 22%, transparent); }
@@ -920,7 +930,7 @@ def stylesheet() -> str:
     .file-header-detail { margin-left: 8px; color: var(--muted); font: 500 12px/1.3 var(--code-font-stack); overflow-wrap: anywhere; }
     .file-comment { min-width: 0; max-width: calc(100% - 24px); margin: 6px 12px 6px; padding: 8px 12px; border-left: 4px solid var(--comment-border); background: var(--comment-bg); border-radius: 6px; overflow-wrap: anywhere; }
     table.diff { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--code-font-stack); font-size: var(--scaled-code-font); line-height: 1.5; }
-    .diff td { vertical-align: top; border: 0; padding: 0; }
+    .diff > tbody > tr > td { vertical-align: top; border: 0; padding: 0; }
     .num { width: var(--diff-num-width); padding: 0 10px !important; color: var(--muted); text-align: right; user-select: none; border-right: 1px solid var(--border) !important; }
     .code { white-space: pre-wrap; overflow-wrap: anywhere; padding: 0 10px !important; }
     tr.add .num, tr.add .code { background: var(--add-bg); }

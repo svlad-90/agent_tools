@@ -583,6 +583,57 @@ def test_diff_report_feedback_retry_retries_completion_without_redelivery(
         handle.stop()
 
 
+def test_review_threads_can_include_rendered_markdown(tmp_path: Path) -> None:
+    report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
+    report.parent.mkdir(parents=True)
+    report.write_text(_report_html("report-secret"), encoding="utf-8")
+    report_args = {"report": report.as_uri(), "report_token": "report-secret"}
+    comment = "**Проверка** and `code`"
+    reply = (
+        "> Expected behavior\n\n"
+        "- [Docs](https://example.com/docs)\n\n"
+        "```python\nlookup()\n```\n\n"
+        "<div>Literal HTML</div>\n\n"
+        "[invalid](file:///tmp/private)\n\n"
+        "![remote](https://example.com/image.png)"
+    )
+    handle = start_diff_report_feedback_server(
+        tmp_path, port=0, review_feedback_sink=lambda _: ReviewFeedbackDelivery("delivered")
+    )
+    try:
+        submitted = _json_post(
+            f"{handle.base_url}/api/v1/review-feedback",
+            {**report_args, "id": str(uuid.uuid4()), "items": [
+                {"file": "app.py", "line": 1, "side": "new", "text": comment},
+            ]},
+            expected_status=200,
+        )
+        threads_url = f"{handle.base_url}/api/v1/review-threads?{urllib.parse.urlencode(report_args)}"
+        (raw_thread,) = _json_get(threads_url)["threads"]
+        (raw_comment,) = raw_thread["messages"]
+        assert raw_comment["body"] == comment
+        assert "body_html" not in raw_comment
+        (rendered_thread,) = _json_get(f"{threads_url}&message_format=html")["threads"]
+        (rendered_comment,) = rendered_thread["messages"]
+        assert rendered_comment["body_html"] == "<p><strong>Проверка</strong> and <code>code</code></p>\n"
+
+        review_feedback_module.append_review_thread_reply(
+            report.parents[2], submitted["thread_ids"][0], reply,
+        )
+        (updated_thread,) = _json_get(f"{threads_url}&message_format=html")["threads"]
+        _, rendered_reply = updated_thread["messages"]
+        assert rendered_reply["body"] == reply
+        html = rendered_reply["body_html"]
+        assert "<blockquote>\n<p>Expected behavior</p>" in html
+        assert '<a href="https://example.com/docs">Docs</a>' in html
+        assert '<pre><code class="language-python">lookup()\n</code></pre>' in html
+        assert "&lt;div&gt;Literal HTML&lt;/div&gt;" in html
+        assert 'href="file:' not in html
+        assert "<img" not in html
+    finally:
+        handle.stop()
+
+
 def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path: Path) -> None:
     report = tmp_path / "tasks" / "sample" / "report" / "diff" / "review.html"
     report.parent.mkdir(parents=True)

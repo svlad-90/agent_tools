@@ -1242,7 +1242,12 @@ def review_feedback_script() -> str:
       }[deliveryStatus] || "") : "";
       author.textContent = `${message.author === "assistant" ? "AI" : "You"}${delivery}`;
       const body = document.createElement("div");
-      body.textContent = message.body;
+      if (typeof message.body_html === "string") {
+        body.className = "review-thread-markdown";
+        body.innerHTML = message.body_html;
+      } else {
+        body.textContent = message.body;
+      }
       item.append(author, body);
       item._reviewMessage = message;
       if (thread.status === "open" && message.author === "user"
@@ -1431,6 +1436,7 @@ def review_feedback_script() -> str:
       const query = new URLSearchParams({
         report: window.location.href,
         report_token: tokenMeta.content,
+        message_format: "html",
       });
       const response = await fetch(
         `http://127.0.0.1:${server.port}/api/v1/review-threads?${query.toString()}`,
