@@ -27,6 +27,10 @@ REVIEW_FEEDBACK_MAX_TARGETS = 20
 REVIEW_FEEDBACK_MAX_TEXT = 8_000
 REVIEW_FEEDBACK_MAX_CODE = 16_000
 REVIEW_FEEDBACK_IDLE_TIMEOUT = timedelta(minutes=15)
+_REVIEW_REPLY_MARKDOWN = (
+    "Write the reply body in Markdown. Use inline code for identifiers and fenced code blocks "
+    "for multiline examples. Use lists and tables when they improve clarity."
+)
 
 
 @contextmanager
@@ -215,6 +219,9 @@ def format_review_feedback_prompt(
             "If addressing the feedback changes reviewed code, synchronize the report's existing "
             "diff or source artifacts and regenerate this same HTML report before recording replies. "
             "Reuse its existing generation inputs; do not hand-edit generated HTML.",
+            "",
+            _REVIEW_REPLY_MARKDOWN,
+            "",
             "Record each answer in its review thread with the Workspace MCP tool "
             "diff_report_review_reply. Use the task and Thread ID shown above. "
             "Pass the matching Assistant Reply ID as reply_id. "
@@ -1480,6 +1487,9 @@ def _format_user_review_reply_prompt(
             "If the reply changes reviewed code, synchronize the report's existing diff or source "
             "artifacts and regenerate this same HTML report first. Reuse its existing generation "
             "inputs; do not hand-edit generated HTML.",
+            "",
+            _REVIEW_REPLY_MARKDOWN,
+            "",
             f"Record your answer with the Workspace MCP tool diff_report_review_reply using task "
             f"{task}, Thread ID {thread_id}, and "
             "Assistant Reply ID "

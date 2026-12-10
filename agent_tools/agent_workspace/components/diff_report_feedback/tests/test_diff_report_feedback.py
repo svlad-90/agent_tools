@@ -457,6 +457,7 @@ def test_diff_report_feedback_server_delivers_review_feedback_to_sink(tmp_path: 
         assert conflict["error"] == "feedback id was already used for different content"
         assert len(submissions) == 1
         assert submissions[0].task_path == tmp_path / "tasks" / "sample"
+        assert "Write the reply body in Markdown." in submissions[0].prompt
     finally:
         handle.stop()
 
@@ -720,6 +721,7 @@ def test_diff_report_feedback_server_appends_and_delivers_thread_reply(tmp_path:
         assert f"User Message ID: {message_id}" in prompt
         assert f"Previous Assistant Message ID when submitted: {previous_answer['id']}" in prompt
         assert f"Answer the user message with ID {message_id}" in prompt
+        assert "Write the reply body in Markdown." in prompt
         assert "diff_report_review_get" in prompt
         assert "regenerate this same HTML report" in prompt
         assert delivered[2].prompt == prompt

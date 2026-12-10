@@ -127,6 +127,7 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
     shell = TerminalSession(3, task_path, "shell", object(), object())  # type: ignore[arg-type]
     other = TerminalSession(4, other_task_path, "codex", object(), object())  # type: ignore[arg-type]
     gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.language = "ru"
     gui.terminal_sessions = {item.session_id: item for item in (older, newest, shell, other)}
 
     class FakeTransport:
@@ -134,7 +135,7 @@ def test_gtk_delivers_diff_review_feedback_to_newest_task_agent(
 
         def deliver(self, thread_id: str, message: str) -> AgentMessageDelivery:
             assert thread_id == "codex-real-session-id"
-            assert message == "Review feedback prompt"
+            assert message == "Review feedback prompt\n\nReply to the user in Russian."
             return AgentMessageDelivery(True, destination=f"codex:{thread_id}")
 
     gui.codex_message_transport = FakeTransport()  # type: ignore[assignment]
@@ -183,12 +184,16 @@ def test_gtk_uses_claude_harness_session_id_for_review_progress(
         "Review feedback prompt",
     )
     gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    gui.language = "uk"
 
     delivery = gui._deliver_diff_review_feedback_to_session(session, submission)
 
     assert delivery.status == "delivered"
     assert delivery.destination == "claude:claude-real-session-id"
-    assert fed == [(terminal, _review_feedback_terminal_input(submission.prompt))]
+    assert fed == [(
+        terminal,
+        _review_feedback_terminal_input(f"{submission.prompt}\n\nReply to the user in Ukrainian."),
+    )]
 
 
 def test_gtk_selects_remote_codex_without_idle_hook(tmp_path: Path) -> None:
@@ -4472,14 +4477,19 @@ def test_gtk_task_row_style_highlights_codex_tasks() -> None:
     )
 
 
-def test_gtk_codex_prompt_includes_selected_language(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("language", "reply_language"), [("en", "English"), ("ru", "Russian"), ("uk", "Ukrainian")]
+)
+def test_gtk_codex_prompt_includes_selected_language(
+    tmp_path: Path, language: str, reply_language: str
+) -> None:
     task = tmp_path / "tasks" / "sample-task"
     task.mkdir(parents=True)
     summary = discover_tasks_with_context(task, tmp_path)
 
-    message = gtk_codex_task_context_message(summary, tmp_path, "uk")
+    message = gtk_codex_task_context_message(summary, tmp_path, language)
 
-    assert "Відповідай користувачу українською мовою." in message
+    assert f"Reply to the user in {reply_language}." in message
 
 
 def test_gtk_translates_agent_and_manual_labels() -> None:
