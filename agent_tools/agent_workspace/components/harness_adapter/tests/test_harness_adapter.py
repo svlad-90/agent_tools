@@ -49,6 +49,8 @@ from agent_tools.agent_workspace.components.settings.api import save_agent_works
 from agent_tools.agent_workspace.components.task_catalog.api import discover_tasks
 from agent_tools.agent_workspace.components.task_sessions.api import save_task_agent_session
 from agent_tools.tools.task_context import database_path
+from agent_tools.tools.task_context import add_dictionary_terms
+from agent_tools.tools.task_context import load_dictionary
 from agent_tools.tools.task_context import ensure_database
 from agent_tools.tools.task_context import set_slot
 
@@ -562,6 +564,7 @@ def test_harness_adapter_precompact_refreshes_dictionary_once_per_context_finger
     monkeypatch: MonkeyPatch,
 ) -> None:
     task_dir = _task(tmp_path)
+    clear_harness_debug_events(tmp_path)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     save_agent_workspace_settings(
         {
@@ -569,27 +572,51 @@ def test_harness_adapter_precompact_refreshes_dictionary_once_per_context_finger
             "task_dictionary_auto_discovery": True,
         }
     )
-    calls: list[Path] = []
+    add_dictionary_terms(task_dir, ["CONFIG_ALREADY_PERSISTED"])
+    dictionary = load_dictionary(task_dir)
+    set_slot(task_dir, "findings", "CONFIG_HARNESS_ADAPTER " * 5)
     registry = CodexHookRegistry()
     register_codex_adapter(registry)
 
-    def fake_compile_dictionary(path: Path) -> int:
-        calls.append(path)
-        return 0
+    ensure = harness_policy.ensure_database
 
-    monkeypatch.setattr(harness_policy, "compile_dictionary", fake_compile_dictionary)
+    def ensure_after_start(path: Path) -> None:
+        events = load_harness_debug_events(task_dir, session_id="s1")
+        assert events[-1].hook_event == "pre_compact"
+        assert events[-1].outcome == "started"
+        ensure(path)
 
-    result = _codex(registry, task_dir, CodexHookEvent.PRE_COMPACT)
-    second_result = _codex(registry, task_dir, CodexHookEvent.PRE_COMPACT)
-    set_slot(task_dir, "findings", "Context changed after first compact.")
-    third_result = _codex(registry, task_dir, CodexHookEvent.PRE_COMPACT)
+    monkeypatch.setattr(harness_policy, "ensure_database", ensure_after_start)
+    compile_dictionary = harness_policy.compile_dictionary
+    compiled: list[Path] = []
+
+    def track_compile(path: Path) -> int:
+        compiled.append(path)
+        return compile_dictionary(path)
+
+    monkeypatch.setattr(harness_policy, "compile_dictionary", track_compile)
+    first = _codex(registry, task_dir, CodexHookEvent.PRE_COMPACT)
+    repeated = _codex(registry, task_dir, CodexHookEvent.PRE_COMPACT)
+    set_slot(task_dir, "findings", "CONFIG_RUNTIME_HANDOFF " * 5)
+    changed = _codex(registry, task_dir, CodexHookEvent.PRE_COMPACT)
     events = load_harness_debug_events(task_dir, session_id="s1")
 
-    assert result.exit_code == 0
-    assert second_result.exit_code == 0
-    assert third_result.exit_code == 0
-    assert calls == [task_dir, task_dir]
-    assert any(event.message == "PreCompact checkpoint passed; task dictionary refreshed." for event in events)
+    for result in (first, repeated, changed):
+        assert result.exit_code == 0
+        assert result.stdout == ""
+    compact_events = [event for event in events if event.hook_event == "pre_compact"]
+    assert [event.outcome for event in compact_events] == ["started", "allowed"] * 3
+    assert compiled == [task_dir, task_dir]
+    assert [event.message for event in compact_events[1::2]] == [
+        "PreCompact checkpoint passed; task dictionary refreshed.",
+        "PreCompact checkpoint passed.",
+        "PreCompact checkpoint passed; task dictionary refreshed.",
+    ]
+    refreshed_dictionary = load_dictionary(task_dir)
+    assert refreshed_dictionary[:len(dictionary)] == dictionary
+    assert {"CONFIG_HARNESS_ADAPTER", "CONFIG_RUNTIME_HANDOFF"} <= {
+        entry.value for entry in refreshed_dictionary
+    }
 
 
 def test_harness_adapter_loads_latest_matching_event_from_debug_tail(tmp_path: Path) -> None:

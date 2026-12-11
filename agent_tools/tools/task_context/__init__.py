@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import date
 from datetime import datetime
+from functools import cache
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,7 @@ import sqlite3
 import sys
 import textwrap
 from typing import Any
+from typing import Callable
 from typing import Iterable
 from typing import Mapping
 from typing import Sequence
@@ -1490,28 +1493,49 @@ def _profitable_candidates(
             and not _candidate_crosses_protected_value(value, protected)
         )
     }
+    pattern_for = cache(_replacement_pattern)
+    count_tokens = lru_cache(maxsize=32768)(token_count)
+    all_candidates = tuple(candidates)
+
+    @cache
+    def containing_candidates(value: str) -> tuple[str, ...]:
+        pattern = pattern_for(value)
+        return tuple(
+            candidate for candidate in all_candidates
+            if len(candidate) > len(value) and value in candidate and pattern.search(candidate)
+        )
+
     result: list[str] = []
-    blocked = set(known)
     encoded_probe = text
     while candidates:
+        # A replacement may change matches anywhere a selected term overlaps.
+        # Reuse counts only within this scoring round.
+        @cache
+        def occurrences_of(value: str) -> int:
+            return _count_occurrences(encoded_probe, value, pattern_for(value))
+
         token = dictionary_token(len(dictionary) + len(result))
         scored: list[tuple[float, int, int, str]] = []
-        for value in candidates - blocked:
-            occurrences = _count_occurrences(encoded_probe, value)
+        for value in candidates:
+            occurrences = occurrences_of(value)
             if occurrences < policy.min_occurrences:
                 continue
-            saving = _candidate_net_saving(value, token, occurrences)
+            saving = _candidate_net_saving(value, token, occurrences, count_tokens=count_tokens)
             if saving < policy.min_saving:
                 continue
-            priority = _candidate_priority(value, saving, occurrences, encoded_probe, candidates)
+            nested_occurrences = max(
+                (occurrences_of(parent) for parent in containing_candidates(value) if parent in candidates),
+                default=0,
+            )
+            nested_ratio = min(1.0, nested_occurrences / occurrences) if occurrences else 0.0
+            priority = _candidate_priority(value, saving, nested_ratio)
             scored.append((priority, saving, len(value), value))
         if not scored:
             break
         _priority, _saving, _length, value = max(scored, key=lambda item: (item[0], item[1], item[2], item[3]))
         result.append(value)
-        blocked.add(value)
         candidates.remove(value)
-        encoded_probe = _replacement_pattern(value).sub(token, encoded_probe)
+        encoded_probe = pattern_for(value).sub(token, encoded_probe)
     return result
 
 
@@ -1591,44 +1615,59 @@ def _candidate_crosses_protected_value(value: str, protected_values: set[str]) -
     return False
 
 
-def _count_occurrences(text: str, value: str) -> int:
-    return len(_replacement_pattern(value).findall(text))
+def _count_occurrences(text: str, value: str, pattern: re.Pattern[str]) -> int:
+    if not value:
+        return len(pattern.findall(text))
+    count = 0
+    previous_end = 0
+    phrase = " " in value
+    start = text.find(value)
+    while start >= 0:
+        match = None
+        # The regex can consume an article and whitespace before a phrase.
+        # Try that start first so matches remain greedy and non-overlapping.
+        if phrase and start > previous_end and text[start - 1].isspace():
+            space = start - 1
+            while space > previous_end and text[space - 1].isspace():
+                space -= 1
+            for article in ("the", "an", "a"):
+                begin = space - len(article)
+                if begin >= previous_end and text.startswith(article, begin, space):
+                    match = pattern.match(text, begin)
+                    if match is not None:
+                        break
+        if match is None:
+            match = pattern.match(text, start)
+        if match is None:
+            start = text.find(value, start + 1)
+            continue
+        count += 1
+        previous_end = match.end()
+        start = text.find(value, previous_end)
+    return count
 
 
-def _candidate_net_saving(value: str, token: str, occurrences: int) -> int:
-    body_saving = occurrences * (token_count(value) - token_count(token))
-    dictionary_cost = token_count(f"{token} = {value}")
+def _candidate_net_saving(
+    value: str, token: str, occurrences: int, *, count_tokens: Callable[[str], int] | None = None,
+) -> int:
+    count_tokens = count_tokens or token_count
+    body_saving = occurrences * (count_tokens(value) - count_tokens(token))
+    dictionary_cost = count_tokens(f"{token} = {value}")
     return body_saving - dictionary_cost
 
 
 def _candidate_priority(
     value: str,
     saving: int,
-    occurrences: int,
-    text: str,
-    candidates: set[str],
+    nested_ratio: float,
 ) -> float:
     words = value.split()
     word_count = max(1, len(words))
     term_like_count = sum(1 for word in words if _term_like_word(word))
     length_bonus = 1.0 + min(0.6, 0.12 * (word_count - 1))
     term_bonus = 1.0 + min(0.25, 0.05 * term_like_count)
-    nested_ratio = _nested_candidate_ratio(value, occurrences, text, candidates)
     nested_penalty = 1.0 - (0.45 * nested_ratio)
     return saving * length_bonus * term_bonus * nested_penalty
-
-
-def _nested_candidate_ratio(value: str, occurrences: int, text: str, candidates: set[str]) -> float:
-    if occurrences <= 0:
-        return 0.0
-    nested_occurrences = 0
-    for candidate in candidates:
-        if len(candidate) <= len(value) or value not in candidate:
-            continue
-        if not _replacement_pattern(value).search(candidate):
-            continue
-        nested_occurrences = max(nested_occurrences, _count_occurrences(text, candidate))
-    return min(1.0, nested_occurrences / occurrences)
 
 
 def _encode_text(text: str, dictionary: Sequence[DictionaryEntry]) -> tuple[str, set[int]]:

@@ -643,6 +643,48 @@ persistent append-only dictionary ids keep stable entity identity. persistent ap
     assert {"context", "active", "encoded", "dictionary"}.isdisjoint(values)
 
 
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("the Agent Workspace\na\tAgent Workspace\nan   Agent Workspace", "Agent Workspace"),
+        ("[Agent Workspace] _Agent Workspace Agent Workspaces Agent Workspace", "Agent Workspace"),
+        ("call() call()suffix _call() (call()) иcall()", "call()"),
+        ("foo foo foo foo foo", "foo foo"),
+        ("the\nПример журнала/a\tПример журнала", "Пример журнала"),
+        ("src/core/tool.py src/core/tool.pyx [src/core/tool.py] §0a", "src/core/tool.py"),
+        ("nothing relevant here", "missing term"),
+        ("", ""),
+    ],
+)
+def test_dictionary_occurrence_counter_preserves_regex_matching(text: str, value: str) -> None:
+    pattern = task_context_module._replacement_pattern(value)
+
+    assert task_context_module._count_occurrences(text, value, pattern) == len(pattern.findall(text))
+
+
+def test_dictionary_candidate_order_preserves_reference_scoring(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(task_context_module, "token_count", task_context_module._rough_token_count)
+    text = (
+        "the Agent Workspace Dictionary settings update. " * 6
+        + "Dictionary settings update. " * 3
+        + "agent_tools/tools/task_context/__init__.py CONFIG_HARNESS_ADAPTER compile_dictionary(). " * 5
+        + "agent_tools/tools/task_context/tests/test_task_context.py CONFIG_HARNESS_ADAPTER. " * 4
+        + "Пример длинного журнала. " * 4
+    )
+
+    preview = preview_dictionary_compile(text, TaskDictionaryPolicy())
+
+    assert [entry.value for entry in preview.dictionary] == [
+        "Agent Workspace Dictionary settings",
+        "agent_tools/tools/task_context/tests/test_task_context.py",
+        "agent_tools/tools/task_context/__init__.py",
+        "CONFIG_HARNESS_ADAPTER",
+        "Пример длинного журнала",
+        "compile_dictionary()",
+        "Dictionary settings",
+    ]
+
+
 def test_dictionary_candidate_priority_prefers_nested_longer_phrase() -> None:
     text = ("Agent Workspace Dictionary settings update. " * 5) + ("Dictionary settings update. " * 2)
 
