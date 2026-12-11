@@ -272,6 +272,17 @@ def handle_adapter_event(
         )
         return None
 
+    if event is AgentHookEvent.PRE_COMPACT:
+        _emit(
+            task_dir,
+            agent_type,
+            request.session_id,
+            HarnessStatusEvent.HOOK_OBSERVED,
+            AGENT_TOOL_MARKER,
+            "PreCompact checkpoint started.",
+            hook_event=event,
+            outcome="started",
+        )
     try:
         ensure_database(task_dir)
     except sqlite3.Error as exc:
