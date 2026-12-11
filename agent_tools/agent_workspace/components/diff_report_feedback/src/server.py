@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timezone
+from functools import lru_cache
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
@@ -15,8 +16,11 @@ import threading
 import time
 from typing import Any
 from typing import Callable
+from typing import cast
 from urllib.parse import parse_qs
 from urllib.parse import urlparse
+
+from markdown_it import MarkdownIt
 
 from agent_tools.tools.diff_report.agent_diagram import agent_diagram_artifacts
 from agent_tools.tools.diff_report.agent_diagram import compile_agent_diagram
@@ -72,6 +76,12 @@ _MAX_REVIEW_FEEDBACK_BYTES = 256 * 1024
 _MAX_REVIEW_REPORT_BYTES = 64 * 1024 * 1024
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _ARTIFACT_ROOTS = ("tasks/*/report/drawio",)
+_REVIEW_MESSAGE_MARKDOWN = MarkdownIt("js-default", {"breaks": True}).disable("image")
+
+
+@lru_cache(maxsize=256)
+def _render_review_message(body: str) -> str:
+    return _REVIEW_MESSAGE_MARKDOWN.render(body)
 
 
 @dataclass(frozen=True)
@@ -659,6 +669,10 @@ class DiffReportFeedbackRequestHandler(BaseHTTPRequestHandler):
         except (OSError, ValueError, sqlite3.Error) as error:
             self._send_json({"error": str(error)}, HTTPStatus.BAD_REQUEST)
             return
+        if query.get("message_format") == ["html"]:
+            for thread in threads:
+                for message in cast(list[dict[str, object]], thread["messages"]):
+                    message["body_html"] = _render_review_message(cast(str, message["body"]))
         payload = {"ok": True, "report": report, "threads": threads}
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
         self._send_bytes(data.encode("utf-8"), _JSON_CONTENT_TYPE)

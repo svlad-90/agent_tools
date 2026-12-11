@@ -481,7 +481,7 @@ def _review_reply_input_schema() -> JsonObject:
     schema["properties"].update({
         "body": {
             "type": "string",
-            "description": "Concise explanation of how this feedback item was addressed.",
+            "description": "The answer to this review message, written in Markdown.",
         },
         "reply_id": {
             "type": "string",

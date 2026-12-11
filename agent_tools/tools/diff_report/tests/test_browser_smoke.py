@@ -284,12 +284,23 @@ window.fetch = async function (url, options) {
                   document.dispatchEvent(new Event("visibilitychange"));
                   window.__reviewThreads = [{
                     id: "review", file: "app.py", line: 1, side: "new", status: "open",
+                    code: "new()", anchor_format: "source-v1",
                     delivery_status: "answered", processing_message_id: null,
-                    messages: [{id: "answer", author: "assistant", body: "Finished while hidden."}],
+                    messages: [{
+                      id: "answer", author: "assistant", body: "Finished while `hidden`.",
+                      body_html: "<p>Finished while <code>hidden</code>.</p>"
+                        + "<table><thead><tr><th>Field</th><th>Mask</th></tr></thead>"
+                        + "<tbody><tr><td>Guest ID</td><td><code>0x0f</code></td></tr></tbody></table>"
+                        + "<p>Next paragraph.</p>",
+                    }],
                   }];
                   window.__tabHidden = false;
                   document.dispatchEvent(new Event("visibilitychange"));
                   await new Promise(resolve => setTimeout(resolve, 0));
+                  const markdown = document.querySelector(".review-thread-message.is-assistant .review-thread-markdown");
+                  const table = markdown?.querySelector("table");
+                  const header = table?.querySelector("th");
+                  const cell = table?.querySelector("td");
                   return {
                     aborted: window.__handshakeAborted,
                     port: window.agentWorkspaceDiffFeedbackServer?.port,
@@ -303,6 +314,14 @@ window.fetch = async function (url, options) {
                     reopenedWhenVisible,
                     caughtUp: document.querySelector(".review-thread-message.is-assistant")?.textContent
                       .includes("Finished while hidden."),
+                    renderedMarkdown: document.querySelector(
+                      ".review-thread-message.is-assistant .review-thread-markdown code"
+                    )?.textContent === "hidden",
+                    styledMarkdownTable: Boolean(cell && header && table.closest("table.diff")
+                      && getComputedStyle(cell).paddingInlineStart === getComputedStyle(header).paddingInlineStart
+                      && parseFloat(getComputedStyle(cell).paddingInlineStart) > 0
+                      && getComputedStyle(cell).borderTopStyle === "solid"
+                      && table.nextElementSibling.getBoundingClientRect().top > table.getBoundingClientRect().bottom),
                     approvalsRefreshed,
                   };
                 })()""",
@@ -321,6 +340,8 @@ window.fetch = async function (url, options) {
             "clearedOldProgress",
             "reopenedWhenVisible",
             "caughtUp",
+            "renderedMarkdown",
+            "styledMarkdownTable",
             "approvalsRefreshed",
         ):
             self.assertTrue(result[key], result)

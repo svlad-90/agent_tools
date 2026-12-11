@@ -3917,6 +3917,10 @@ class WorkspaceGtkGui:
         session: TerminalSession,
         submission: ReviewFeedbackRequest,
     ) -> ReviewFeedbackDelivery:
+        language_instruction = CODEX_LANGUAGE_INSTRUCTIONS.get(
+            self.language, CODEX_LANGUAGE_INSTRUCTIONS["en"],
+        )
+        prompt = f"{submission.prompt}\n\n{language_instruction}"
         if session.kind == "codex":
             remote_url = self.codex_message_transport.remote_url
             if remote_url is None:
@@ -3928,7 +3932,7 @@ class WorkspaceGtkGui:
                 return ReviewFeedbackDelivery("queued", error="Codex thread ID is unavailable")
             result = self.codex_message_transport.deliver(
                 session.agent_session_id,
-                submission.prompt,
+                prompt,
             )
             if result.accepted:
                 return ReviewFeedbackDelivery("delivered", destination=result.destination)
@@ -3941,7 +3945,7 @@ class WorkspaceGtkGui:
                 "queued",
                 error=f"{session.kind.title()} session ID is unavailable",
             )
-        _feed_terminal(session.terminal, _review_feedback_terminal_input(submission.prompt))
+        _feed_terminal(session.terminal, _review_feedback_terminal_input(prompt))
         return ReviewFeedbackDelivery(
             "delivered",
             destination=f"{session.kind}:{agent_session_id}",
