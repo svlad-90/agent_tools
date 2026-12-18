@@ -44,9 +44,9 @@ clear or shrink `legacy`.
 ## MCP Tools
 
 - `task_context_query` reads slots.
-- `task_context_set_slot` updates one singleton slot. Prefer `operation=replace_text` with
+- `task_context_edit_slot` updates one singleton slot. Prefer `operation=replace_text` with
   unique `old_text` and new `content` to revise a fact in place, or
-  `operation=append` with only the new fact. Full replacement remains available.
+  `operation=append` with only the new fact (also creates a missing slot).
   For multiple positional edits, query one slot with `format=json` and
   `include_offsets=true`, then use `operation=replace_ranges` with its
   `expected_revision` and an `edits` array of `{start, end, content}`.
@@ -86,7 +86,9 @@ Update one slot:
 python3 -m agent_tools.tools.task_context slot \
   --task tasks/<task-name> \
   --category operational-memory \
-  --content "Current: ...\nNext: ...\nHandoff: ..."
+  --operation replace_text \
+  --old-text "Previous state" \
+  --content "Current state"
 ```
 
 Add stable terminology only through the dictionary command:

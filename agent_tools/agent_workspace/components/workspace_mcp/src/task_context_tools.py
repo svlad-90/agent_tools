@@ -30,18 +30,18 @@ def task_context_tools() -> list[McpTool]:
             handler=_task_context_query,
         ),
         McpTool(
-            name="task_context_set_slot",
-            title="Task Context Set Slot",
+            name="task_context_edit_slot",
+            title="Task Context Edit Slot",
             description=(
                 "Use instead of manual SQLite writes to update durable task state. "
                 "Updates one current slot in TASK_CONTEXT.sqlite3. Prefer replace_text "
                 "to revise obsolete facts in place, or append to add new facts, without "
                 "resending the entire slot. Use replace_ranges for multiple character range edits "
-                "against a single revision. Slots describe current state; avoid accumulating "
-                "changelog notes. Defaults to a full replacement for existing callers."
+                "against a single revision. Append also creates a missing slot. "
+                "Send only the changed fragments. Slots describe current state; avoid accumulating changelog notes."
             ),
-            input_schema=_set_slot_input_schema(),
-            handler=_task_context_set_slot,
+            input_schema=_edit_slot_input_schema(),
+            handler=_task_context_edit_slot,
         ),
         McpTool(
             name="task_context_add_entry",
@@ -130,9 +130,11 @@ def _task_context_query(context: ToolContext, arguments: JsonObject) -> ToolResu
     return ToolResult(text=render_slots(slots, format_name=format_name, task_dir=task_dir) + "\n")
 
 
-def _task_context_set_slot(context: ToolContext, arguments: JsonObject) -> ToolResult:
+def _task_context_edit_slot(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    operation = string_arg(arguments, "operation")
+    if operation not in {"append", "replace_text", "replace_ranges"}:
+        raise ValueError("Choose append, replace_text, or replace_ranges")
     task_dir = _resolve_task_dir(context.workspace, string_arg(arguments, "task"))
-    operation = string_arg(arguments, "operation", "replace")
     if operation in {"append", "replace_text"} and "content" not in arguments:
         raise ValueError("Partial slot updates require content")
     slot = set_slot(
@@ -155,10 +157,9 @@ def _task_context_set_slot(context: ToolContext, arguments: JsonObject) -> ToolR
             structured_content=payload,
         )
     text = f"task-context: updated {slot.category} at {slot.updated_at}\n"
-    if operation != "replace":
-        metadata = slot.to_json()
-        del metadata["content"]
-        payload = {"slot": metadata, "slots": [metadata]}
+    metadata = slot.to_json()
+    del metadata["content"]
+    payload = {"slot": metadata, "slots": [metadata]}
     return ToolResult(text=text, structured_content=payload)
 
 
@@ -376,7 +377,7 @@ def _query_input_schema() -> JsonObject:
     }
 
 
-def _set_slot_input_schema() -> JsonObject:
+def _edit_slot_input_schema() -> JsonObject:
     return {
         "type": "object",
         "properties": {
@@ -384,14 +385,13 @@ def _set_slot_input_schema() -> JsonObject:
             "category": _slot_category_property(),
             "content": {
                 "type": "string",
-                "description": "Full text for replace, new paragraph for append, or new fragment for replace_text (empty deletes old_text).",
+                "description": "Only the new paragraph for append or the new fragment for replace_text (empty deletes old_text).",
                 "default": "",
             },
             "operation": {
                 "type": "string",
-                "enum": ["replace", "append", "replace_text", "replace_ranges"],
-                "description": "Choose replace for a full rewrite, append for a new fact, replace_text for a targeted edit, or replace_ranges for a batch.",
-                "default": "replace",
+                "enum": ["append", "replace_text", "replace_ranges"],
+                "description": "Choose append for a new fact or initial slot content, replace_text for a targeted edit, or replace_ranges for a batch.",
             },
             "old_text": {
                 "type": "string",
@@ -436,7 +436,7 @@ def _set_slot_input_schema() -> JsonObject:
                 "default": False,
             },
         },
-        "required": ["task", "category"],
+        "required": ["task", "category", "operation"],
         "additionalProperties": False,
     }
 
