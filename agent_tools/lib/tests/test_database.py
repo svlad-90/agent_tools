@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -39,3 +40,31 @@ def test_configure_task_database_schema_uses_wal(tmp_path: Path) -> None:
 
     assert journal_mode.lower() == "wal"
     assert synchronous == 1
+
+
+def test_configure_task_database_schema_retries_busy_wal() -> None:
+    connection = Mock()
+    connection.execute.side_effect = [sqlite3.OperationalError("database is locked"), None, None]
+    configure_task_database_schema(connection)
+    assert connection.execute.call_args_list == [
+        call("PRAGMA journal_mode = WAL"),
+        call("PRAGMA journal_mode = WAL"),
+        call("PRAGMA synchronous = NORMAL"),
+    ]
+
+
+def test_configure_task_database_schema_propagates_other_errors() -> None:
+    connection = Mock()
+    connection.execute.side_effect = sqlite3.OperationalError("disk I/O error")
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        configure_task_database_schema(connection)
+    connection.execute.assert_called_once_with("PRAGMA journal_mode = WAL")
+
+
+def test_configure_task_database_schema_stops_at_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("agent_tools.lib.database.TASK_DATABASE_CONNECT_TIMEOUT_SECONDS", 0)
+    connection = Mock()
+    connection.execute.side_effect = sqlite3.OperationalError("database is locked")
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        configure_task_database_schema(connection)
+    connection.execute.assert_called_once_with("PRAGMA journal_mode = WAL")

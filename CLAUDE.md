@@ -211,9 +211,11 @@ These rules apply to every task directory under the workspace root.
 
    - `TASK_CONTEXT.sqlite3` is the only task context source.
    - Slots are current state, not an append-only changelog. Update the
-     relevant slot in place with MCP `task_context_set_slot` when available,
+     relevant slot in place with MCP `task_context_edit_slot` when available,
      or with `python3 -m agent_tools.tools.task_context slot --task
-     <task-dir> --category <slot> --content <text>`.
+     <task-dir> --category <slot> --operation replace_text --old-text <old>
+     --content <new>`. Use append only for new facts or a missing slot and
+     replace_ranges for batch edits. Send only the changed fragments.
    - Slot categories are `goal`, `env`, `decisions`, `findings`,
      `validation`, `blocker-risk`, `operational-memory`, `user-preference`,
      `repo-registry`, and `legacy`.
