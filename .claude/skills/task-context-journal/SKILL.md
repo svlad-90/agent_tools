@@ -44,7 +44,14 @@ clear or shrink `legacy`.
 ## MCP Tools
 
 - `task_context_query` reads slots.
-- `task_context_set_slot` replaces one singleton slot.
+- `task_context_set_slot` updates one singleton slot. Prefer `operation=replace_text` with
+  unique `old_text` and new `content` to revise a fact in place, or
+  `operation=append` with only the new fact. Full replacement remains available.
+  For multiple positional edits, query one slot with `format=json` and
+  `include_offsets=true`, then use `operation=replace_ranges` with its
+  `expected_revision` and an `edits` array of `{start, end, content}`.
+  Offsets are zero-based Unicode character positions in the original raw text,
+  with an exclusive end. The whole batch succeeds or fails together.
 - `task_context_add_entry` appends one structured journal entry.
 - `task_context_edit_entries` edits or deletes entries.
 - `task_context_dictionary` reads or appends dictionary aliases.

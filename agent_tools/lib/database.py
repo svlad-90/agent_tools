@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+import time
 
 
 TASK_CONTEXT_DATABASE_FILENAME = "TASK_CONTEXT.sqlite3"
@@ -36,5 +37,17 @@ def configure_task_database_connection(connection: sqlite3.Connection) -> None:
 
 
 def configure_task_database_schema(connection: sqlite3.Connection) -> None:
-    connection.execute("PRAGMA journal_mode = WAL")
+    # Concurrent first opens may contend for the WAL mode change before the
+    # schema transaction begins. SQLite can report this busy error immediately.
+    deadline = time.monotonic() + TASK_DATABASE_CONNECT_TIMEOUT_SECONDS
+    while True:
+        try:
+            connection.execute("PRAGMA journal_mode = WAL")
+            break
+        except sqlite3.OperationalError as error:
+            if str(error).lower() not in {"database is locked", "database is busy", "database table is locked"}:
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
     connection.execute("PRAGMA synchronous = NORMAL")

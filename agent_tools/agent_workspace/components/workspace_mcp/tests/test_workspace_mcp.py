@@ -2150,6 +2150,58 @@ def test_workspace_mcp_task_context_set_slot_returns_compact_ack(tmp_path: Path)
     assert response["result"]["structuredContent"]["slot"]["category"] == "operational-memory"
 
 
+def test_workspace_mcp_task_context_set_slot_partial_ack_and_conflict(tmp_path: Path) -> None:
+    from agent_tools.tools.task_context import load_slots, set_slot
+
+    task_dir = tmp_path / "tasks" / "sample"
+    task_dir.mkdir(parents=True)
+    set_slot(task_dir, "operational-memory", "Long original context.\n\nOld fact.")
+    server = build_workspace_mcp_server(tmp_path)
+    base = {"task": "tasks/sample", "category": "operational-memory"}
+    for edit in (
+        {"operation": "append", "content": "New fact."},
+        {"operation": "replace_text", "old_text": "Old fact.", "content": "Corrected fact."},
+    ):
+        response = _mcp_call(server, "task_context_set_slot", {**base, **edit})
+        result = response["result"]
+        assert result["isError"] is False
+        assert "Long original context" not in json.dumps(result)
+        assert result["structuredContent"]["slot"]["category"] == "operational-memory"
+    conflict = _mcp_call(server, "task_context_set_slot", {
+        **base, "operation": "replace_text", "old_text": "Old fact.", "content": "Bad edit.",
+    })
+    assert conflict["result"]["isError"] is True
+    (slot,) = load_slots(task_dir, ["operational-memory"])
+    assert slot.content == "Long original context.\n\nCorrected fact.\n\nNew fact."
+
+
+def test_workspace_mcp_task_context_range_batch_uses_query_revision(tmp_path: Path) -> None:
+    from agent_tools.tools.task_context import load_slots, set_slot
+
+    task_dir = tmp_path / "tasks" / "sample"
+    task_dir.mkdir(parents=True)
+    set_slot(task_dir, "operational-memory", "А🙂\nold1\nold2")
+    server = build_workspace_mcp_server(tmp_path)
+    query = _mcp_call(server, "task_context_query", {
+        "task": "tasks/sample", "categories": ["operational-memory"], "format": "json", "include_offsets": True,
+    })
+    slot = query["result"]["structuredContent"]["slots"][0]
+    assert slot["line_offsets"] == [0, 3, 8]
+    payload = {
+        "task": "tasks/sample", "category": "operational-memory", "operation": "replace_ranges",
+        "expected_revision": slot["revision"],
+        "edits": [{"start": 3, "end": 7, "content": "new1"}, {"start": 8, "end": 12, "content": "new2"}],
+    }
+    result = _mcp_call(server, "task_context_set_slot", payload)["result"]
+    assert result["isError"] is False
+    assert "content" not in result["structuredContent"]["slot"]
+    updated = load_slots(task_dir, ["operational-memory"])[0]
+    assert updated.content == "А🙂\nnew1\nnew2"
+    assert result["structuredContent"]["slot"]["revision"] == updated.revision
+    assert _mcp_call(server, "task_context_set_slot", payload)["result"]["isError"] is True
+    assert load_slots(task_dir, ["operational-memory"]) == [updated]
+
+
 def test_workspace_mcp_task_context_set_slot_can_render_updated_slot(tmp_path: Path) -> None:
     task_dir = tmp_path / "tasks" / "sample"
     task_dir.mkdir(parents=True)

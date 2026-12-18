@@ -994,6 +994,119 @@ def test_compact_agent_context_excludes_legacy_slot(tmp_path: Path, capsys: obje
     assert "| Legacy" not in compact_output
 
 
+def test_set_slot_partial_updates_preserve_other_text(tmp_path: Path) -> None:
+    initial = set_slot(tmp_path, "findings", "First fact.\n\nObsolete fact.")
+    appended = set_slot(tmp_path, "findings", "New fact.", operation="append")
+    assert appended.content == initial.content + "\n\nNew fact."
+    assert set_slot(tmp_path, "findings", "New fact.", operation="append") == appended
+    updated = set_slot(tmp_path, "findings", "Current fact.", operation="replace_text", old_text="Obsolete fact.")
+    assert updated.content == "First fact.\n\nCurrent fact.\n\nNew fact."
+    removed = set_slot(tmp_path, "findings", "", operation="replace_text", old_text="\n\nNew fact.")
+    assert removed.content == "First fact.\n\nCurrent fact."
+    with pytest.raises(ValueError, match="exactly once"):
+        set_slot(tmp_path, "findings", "Wrong", operation="replace_text", old_text="Obsolete fact.")
+    with pytest.raises(ValueError, match="exactly once"):
+        set_slot(tmp_path, "findings", "Wrong", operation="replace_text", old_text="fact.")
+    assert load_slots(tmp_path, ["findings"]) == [removed]
+
+
+def test_set_slot_concurrent_appends_keep_all_facts(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        list(executor.map(
+            lambda index: set_slot(tmp_path, "findings", f"Fact {index}", operation="append"),
+            range(8),
+        ))
+    (slot,) = load_slots(tmp_path, ["findings"])
+    assert set(slot.content.split("\n\n")) == {f"Fact {index}" for index in range(8)}
+
+
+def test_set_slot_range_batch_is_atomic_and_uses_unicode_offsets(tmp_path: Path) -> None:
+    initial = set_slot(tmp_path, "findings", "А🙂\nold1\nold2")
+    edits = [
+        {"start": 8, "end": 12, "content": ""},
+        {"start": 2, "end": 2, "content": "!"},
+        {"start": 3, "end": 7, "content": "new longer"},
+    ]
+    assert initial.to_json(include_offsets=True)["line_offsets"] == [0, 3, 8]
+    for bad_edits in (
+        [{"start": 0, "end": 1, "content": "ok"}, {"start": 0, "end": 2, "content": "overlap"}],
+        [{"start": 0, "end": 1, "content": "ok"}, {"start": 8, "end": 99, "content": "invalid"}],
+        [{"start": True, "end": 2, "content": "invalid"}],
+    ):
+        with pytest.raises(ValueError):
+            set_slot(tmp_path, "findings", "", operation="replace_ranges",
+                     expected_revision=initial.revision, edits=bad_edits)
+        assert load_slots(tmp_path, ["findings"]) == [initial]
+    updated = set_slot(tmp_path, "findings", "", operation="replace_ranges",
+                       expected_revision=initial.revision, edits=edits)
+    assert updated.content == "А🙂!\nnew longer\n"
+    assert updated.revision != initial.revision
+    with pytest.raises(ValueError, match="revision changed"):
+        set_slot(tmp_path, "findings", "", operation="replace_ranges",
+                 expected_revision=initial.revision, edits=edits)
+    assert load_slots(tmp_path, ["findings"]) == [updated]
+
+
+def test_set_slot_partial_modes_preserve_whitespace_outside_edits(tmp_path: Path) -> None:
+    initial = set_slot(tmp_path, "findings", "old")
+    set_slot(tmp_path, "findings", "", operation="replace_ranges", expected_revision=initial.revision,
+             edits=[{"start": 0, "end": 0, "content": " "}, {"start": 3, "end": 3, "content": "\n"}])
+    updated = set_slot(tmp_path, "findings", "new", operation="replace_text", old_text="old")
+    assert updated.content == " new\n"
+    appended = set_slot(tmp_path, "findings", "Next", operation="append")
+    assert appended.content == " new\n\nNext"
+    assert set_slot(tmp_path, "findings", "Next", operation="append") == appended
+
+
+def test_set_slot_concurrent_range_batches_reject_stale_snapshot(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    initial = set_slot(tmp_path, "findings", "old")
+
+    def update(value: str) -> bool:
+        try:
+            set_slot(tmp_path, "findings", "", operation="replace_ranges",
+                     expected_revision=initial.revision, edits=[{"start": 0, "end": 3, "content": value}])
+        except ValueError as error:
+            assert "revision changed" in str(error)
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(update, ("first", "second")))
+    assert outcomes.count(True) == outcomes.count(False) == 1
+    assert load_slots(tmp_path, ["findings"])[0].content in {"first", "second"}
+
+
+def test_slot_cli_partial_update_returns_compact_ack(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    set_slot(tmp_path, "findings", "Existing long content.\n\nOld fact.")
+    assert main([
+        "slot", "--task", str(tmp_path), "--category", "findings",
+        "--operation", "replace_text", "--old-text", "Old fact.", "--content", "Current fact.",
+    ]) == 0
+    assert capsys.readouterr().out.startswith("task-context: updated findings at ")
+    assert load_slots(tmp_path, ["findings"])[0].content == "Existing long content.\n\nCurrent fact."
+
+
+def test_slot_cli_batch_range_edit(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    initial = set_slot(tmp_path, "findings", "one\ntwo")
+    assert main([
+        "query", "--task", str(tmp_path), "--category", "findings", "--format", "json", "--include-offsets",
+    ]) == 0
+    item = json.loads(capsys.readouterr().out)[0]
+    assert item["revision"] == initial.revision
+    assert item["line_offsets"] == [0, 4]
+    assert main([
+        "slot", "--task", str(tmp_path), "--category", "findings", "--operation", "replace_ranges",
+        "--expected-revision", item["revision"], "--edits",
+        json.dumps([{"start": 0, "end": 3, "content": "first"}, {"start": 4, "end": 7, "content": "second"}]),
+    ]) == 0
+    assert "revision:" in capsys.readouterr().out
+    assert load_slots(tmp_path, ["findings"])[0].content == "first\nsecond"
+
+
 def test_set_slot_leaves_dictionary_compile_to_explicit_call(tmp_path: Path) -> None:
     repeated = "drivers/firmware/scmi/scmi.c"
 

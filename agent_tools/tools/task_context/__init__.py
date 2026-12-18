@@ -9,6 +9,7 @@ from datetime import date
 from datetime import datetime
 from functools import cache
 from functools import lru_cache
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -259,12 +260,23 @@ class TaskContextSlot:
     content: str
     updated_at: str
 
-    def to_json(self) -> dict[str, object]:
-        return {
+    @property
+    def revision(self) -> str:
+        return hashlib.sha256(self.content.encode("utf-8")).hexdigest()
+
+    def to_json(self, *, include_offsets: bool = False) -> dict[str, object]:
+        data: dict[str, object] = {
             "category": self.category,
             "content": self.content,
             "updated_at": self.updated_at,
+            "revision": self.revision,
+            "length": len(self.content),
         }
+        if include_offsets:
+            data["line_offsets"] = [0] + [
+                index + 1 for index, character in enumerate(self.content) if character == "\n"
+            ]
+        return data
 
 
 @dataclass(frozen=True)
@@ -324,6 +336,7 @@ def ensure_database(task_dir: Path) -> None:
         raise ValueError(f"task directory does not exist: {task_dir}")
     with connect_task_database(task_dir) as connection:
         configure_task_database_schema(connection)
+        connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
         _migrate_legacy_inputs_to_slots(task_dir, connection)
 
@@ -359,7 +372,27 @@ def set_slot(
     *,
     updated_at: str | None = None,
     compile_dictionary: bool = False,
+    operation: str = "replace",
+    old_text: str | None = None,
+    edits: object = None,
+    expected_revision: str | None = None,
 ) -> TaskContextSlot:
+    if operation not in {"replace", "append", "replace_text", "replace_ranges"}:
+        raise ValueError(f"Unknown slot operation: {operation}")
+    if operation == "replace_ranges":
+        if not expected_revision:
+            raise ValueError("replace_ranges requires expected_revision")
+        if content:
+            raise ValueError("replace_ranges uses edits instead of content")
+    elif edits is not None or expected_revision is not None:
+        raise ValueError("edits and expected_revision are only valid for replace_ranges")
+    if operation == "replace_text":
+        if not old_text:
+            raise ValueError("replace_text requires non-empty old_text")
+    elif old_text is not None:
+        raise ValueError("old_text is only valid for replace_text")
+    if operation == "append" and not content.strip():
+        raise ValueError("append requires non-empty content")
     task_dir = task_dir.resolve()
     if not task_dir.is_dir():
         raise ValueError(f"task directory does not exist: {task_dir}")
@@ -370,8 +403,42 @@ def set_slot(
         updated_at=_validate_timestamp(updated_at or datetime.now().astimezone().isoformat(timespec="seconds")),
     )
     with connect_task_database(task_dir) as connection:
+        # Acquire the write lock before reading current text for partial edits.
+        connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
         _migrate_legacy_inputs_to_slots(task_dir, connection)
+        if operation != "replace":
+            row = connection.execute(
+                "SELECT content, updated_at FROM task_context_slots WHERE category = ?", (slot.category,),
+            ).fetchone()
+            current = row[0] if row is not None else ""
+            if operation == "append":
+                addition = content.strip()
+                if f"\n\n{addition}\n\n" in f"\n\n{current}\n\n":
+                    updated = current
+                else:
+                    separator = "\n\n"
+                    if not current or current.endswith("\n\n"):
+                        separator = ""
+                    elif current.endswith("\n"):
+                        separator = "\n"
+                    updated = current + separator + addition
+            elif operation == "replace_ranges":
+                if row is None or replace(slot, content=current).revision != expected_revision:
+                    raise ValueError("Slot revision changed; query the current slot before retrying")
+                updated = _apply_slot_range_edits(current, edits)
+            else:
+                # Require exactly one match, including overlapping matches.
+                assert old_text is not None
+                index = current.find(old_text)
+                if index < 0 or current.find(old_text, index + 1) >= 0:
+                    raise ValueError("old_text must match exactly once in the current slot")
+                updated = current[:index] + content + current[index + len(old_text):]
+            if row is not None and current == updated:
+                if compile_dictionary:
+                    _compile_dictionary(connection)
+                return replace(slot, content=current, updated_at=row[1])
+            slot = replace(slot, content=updated)
         connection.execute(
             "INSERT INTO task_context_slots (category, content, updated_at) VALUES (?, ?, ?) "
             "ON CONFLICT(category) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
@@ -380,6 +447,33 @@ def set_slot(
         if compile_dictionary:
             _compile_dictionary(connection)
     return slot
+
+
+def _apply_slot_range_edits(text: str, edits: object) -> str:
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("replace_ranges requires a non-empty edits array")
+    ranges: list[tuple[int, int, str]] = []
+    for edit in edits:
+        if not isinstance(edit, dict) or set(edit) != {"start", "end", "content"}:
+            raise ValueError("Each range edit requires start, end and content")
+        start, end, content = edit["start"], edit["end"], edit["content"]
+        if type(start) is not int or type(end) is not int or not isinstance(content, str):
+            raise ValueError("Range offsets must be integers and content must be a string")
+        if not 0 <= start <= end <= len(text):
+            raise ValueError("Range must be within the original slot text")
+        ranges.append((start, end, content))
+
+    ranges.sort(key=lambda item: (item[0], item[1]))
+    parts: list[str] = []
+    previous_start = -1
+    previous_end = 0
+    for start, end, content in ranges:
+        if start < previous_end or start == previous_start:
+            raise ValueError("Range edits must not overlap or share a start offset")
+        parts.extend((text[previous_end:start], content))
+        previous_start, previous_end = start, end
+    parts.append(text[previous_end:])
+    return "".join(parts)
 
 
 def add_entry(
@@ -1881,21 +1975,38 @@ def migrate_command(args: argparse.Namespace) -> int:
 
 def query_command(args: argparse.Namespace) -> int:
     categories = _split_csv(args.category) + _split_csv(args.cats)
-    rendered = render_slots(load_slots(args.task, categories), format_name=args.format, task_dir=args.task)
+    slots = load_slots(args.task, categories)
+    if args.include_offsets:
+        if args.format != "json":
+            raise ValueError("--include-offsets requires --format json")
+        rendered = json.dumps([slot.to_json(include_offsets=True) for slot in slots], ensure_ascii=False, indent=2)
+    else:
+        rendered = render_slots(slots, format_name=args.format, task_dir=args.task)
     if rendered:
         print(rendered)
     return 0
 
 
 def slot_command(args: argparse.Namespace) -> int:
+    if args.operation in {"append", "replace_text"} and args.content is None:
+        raise ValueError("Partial slot updates require --content")
     slot = set_slot(
         args.task,
         args.category,
         args.content or "",
         updated_at=args.updated_at,
         compile_dictionary=args.compile_dictionary,
+        operation=args.operation,
+        old_text=args.old_text,
+        edits=json.loads(args.edits) if args.edits is not None else None,
+        expected_revision=args.expected_revision,
     )
-    print(render_slots([slot], format_name=args.format, task_dir=args.task))
+    if args.format is None and args.operation != "replace":
+        print(f"task-context: updated {slot.category} at {slot.updated_at}")
+        if args.operation == "replace_ranges":
+            print(f"revision: {slot.revision}")
+    else:
+        print(render_slots([slot], format_name=args.format or "markdown", task_dir=args.task))
     return 0
 
 
@@ -2037,19 +2148,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     query_parser.add_argument("--category", action="append", default=[])
     query_parser.add_argument("--cats", action="append", default=[], help="Comma-separated category list.")
     query_parser.add_argument("--format", choices=("text", "markdown", "json", "agent"), default="text")
+    query_parser.add_argument("--include-offsets", action="store_true", help="Include raw character offsets for each line in JSON.")
     query_parser.set_defaults(func=query_command)
 
-    slot_parser = subparsers.add_parser("slot", help="Create or replace one current task context slot.")
+    slot_parser = subparsers.add_parser("slot", help="Create, replace, or edit one current task context slot.")
     slot_parser.add_argument("--task", type=Path, required=True)
     slot_parser.add_argument("--category", choices=SLOT_CATEGORIES, required=True)
-    slot_parser.add_argument("--content", default="")
+    slot_parser.add_argument("--content")
+    slot_parser.add_argument("--operation", choices=("replace", "append", "replace_text", "replace_ranges"), default="replace")
+    slot_parser.add_argument("--old-text", help="Exact unique fragment to replace with --content.")
+    slot_parser.add_argument("--edits", help="JSON array of start, end, content range edits.")
+    slot_parser.add_argument("--expected-revision", help="Revision from the current slot's JSON query.")
     slot_parser.add_argument("--updated-at")
     slot_parser.add_argument(
         "--compile-dictionary",
         action="store_true",
         help="Recompile task dictionary aliases before rendering this slot.",
     )
-    slot_parser.add_argument("--format", choices=("text", "markdown", "json", "agent"), default="markdown")
+    slot_parser.add_argument("--format", choices=("text", "markdown", "json", "agent"))
     slot_parser.set_defaults(func=slot_command)
 
     edit_parser = subparsers.add_parser("edit", help="Batch edit or delete task context entries.")

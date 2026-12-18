@@ -22,7 +22,9 @@ def task_context_tools() -> list[McpTool]:
             description=(
                 "Use instead of sqlite/Bash reads when task state is needed. "
                 "Validates the task path, reads current TASK_CONTEXT.sqlite3 slots, "
-                "omits legacy noise by default, and can render compact agent context."
+                "omits legacy noise by default, and can render compact agent context. "
+                "For range edits use format=json to read the raw content and revision, "
+                "with include_offsets=true for line start offsets."
             ),
             input_schema=_query_input_schema(),
             handler=_task_context_query,
@@ -32,8 +34,11 @@ def task_context_tools() -> list[McpTool]:
             title="Task Context Set Slot",
             description=(
                 "Use instead of manual SQLite writes to update durable task state. "
-                "Replaces one current slot in TASK_CONTEXT.sqlite3 with validated "
-                "category names and returns a compact confirmation by default."
+                "Updates one current slot in TASK_CONTEXT.sqlite3. Prefer replace_text "
+                "to revise obsolete facts in place, or append to add new facts, without "
+                "resending the entire slot. Use replace_ranges for multiple character range edits "
+                "against a single revision. Slots describe current state; avoid accumulating "
+                "changelog notes. Defaults to a full replacement for existing callers."
             ),
             input_schema=_set_slot_input_schema(),
             handler=_task_context_set_slot,
@@ -110,25 +115,36 @@ def _task_context_query(context: ToolContext, arguments: JsonObject) -> ToolResu
     categories = string_list_arg(arguments, "categories")
     include_legacy = bool_arg(arguments, "include_legacy", False)
     format_name = string_arg(arguments, "format", "text")
+    include_offsets = bool_arg(arguments, "include_offsets", False)
+    if include_offsets and format_name != "json":
+        raise ValueError("include_offsets requires format=json")
 
     slots = load_slots(task_dir, categories)
     if not include_legacy:
         slots = [slot for slot in slots if slot.category != "legacy"]
 
     if format_name == "json":
-        text = json.dumps([slot.to_json() for slot in slots], ensure_ascii=False, indent=2)
-        return ToolResult(text=text + "\n", structured_content={"slots": [slot.to_json() for slot in slots]})
+        items = [slot.to_json(include_offsets=include_offsets) for slot in slots]
+        text = json.dumps(items, ensure_ascii=False, indent=2)
+        return ToolResult(text=text + "\n", structured_content={"slots": items})
     return ToolResult(text=render_slots(slots, format_name=format_name, task_dir=task_dir) + "\n")
 
 
 def _task_context_set_slot(context: ToolContext, arguments: JsonObject) -> ToolResult:
     task_dir = _resolve_task_dir(context.workspace, string_arg(arguments, "task"))
+    operation = string_arg(arguments, "operation", "replace")
+    if operation in {"append", "replace_text"} and "content" not in arguments:
+        raise ValueError("Partial slot updates require content")
     slot = set_slot(
         task_dir,
         string_arg(arguments, "category"),
         string_arg(arguments, "content", ""),
         updated_at=optional_string_arg(arguments, "updated_at"),
         compile_dictionary=bool_arg(arguments, "compile_dictionary", False),
+        operation=operation,
+        old_text=optional_string_arg(arguments, "old_text"),
+        edits=arguments.get("edits"),
+        expected_revision=optional_string_arg(arguments, "expected_revision"),
     )
     if bool_arg(arguments, "render", False):
         return _render_slots_result([slot], string_arg(arguments, "format", "markdown"), task_dir)
@@ -139,6 +155,10 @@ def _task_context_set_slot(context: ToolContext, arguments: JsonObject) -> ToolR
             structured_content=payload,
         )
     text = f"task-context: updated {slot.category} at {slot.updated_at}\n"
+    if operation != "replace":
+        metadata = slot.to_json()
+        del metadata["content"]
+        payload = {"slot": metadata, "slots": [metadata]}
     return ToolResult(text=text, structured_content=payload)
 
 
@@ -345,6 +365,11 @@ def _query_input_schema() -> JsonObject:
                 description="Use agent for compact model context or json for structured consumers.",
             ),
             "include_legacy": {"type": "boolean", "description": "Include migrated legacy slot content. Default omits legacy noise.", "default": False},
+            "include_offsets": {
+                "type": "boolean",
+                "description": "With format=json, include zero-based raw Unicode character offsets of line starts.",
+                "default": False,
+            },
         },
         "required": ["task"],
         "additionalProperties": False,
@@ -357,7 +382,40 @@ def _set_slot_input_schema() -> JsonObject:
         "properties": {
             "task": _task_property(),
             "category": _slot_category_property(),
-            "content": {"type": "string", "description": "Full replacement content for the singleton slot.", "default": ""},
+            "content": {
+                "type": "string",
+                "description": "Full text for replace, new paragraph for append, or new fragment for replace_text (empty deletes old_text).",
+                "default": "",
+            },
+            "operation": {
+                "type": "string",
+                "enum": ["replace", "append", "replace_text", "replace_ranges"],
+                "description": "Choose replace for a full rewrite, append for a new fact, replace_text for a targeted edit, or replace_ranges for a batch.",
+                "default": "replace",
+            },
+            "old_text": {
+                "type": "string",
+                "description": "Required for replace_text: exact text that occurs once in the current slot.",
+            },
+            "expected_revision": {
+                "type": "string",
+                "description": "Required for replace_ranges: revision from the raw JSON query of this slot.",
+            },
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "description": "For replace_ranges, all offsets refer to the same original raw content. Use zero-based Unicode character positions; start inclusive, end exclusive. Equal offsets insert and empty content deletes.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "start": {"type": "integer", "minimum": 0},
+                        "end": {"type": "integer", "minimum": 0},
+                        "content": {"type": "string"},
+                    },
+                    "required": ["start", "end", "content"],
+                    "additionalProperties": False,
+                },
+            },
             "updated_at": {"type": "string", "description": "Optional ISO timestamp override. Omit to use current time."},
             "format": _format_property(
                 "text",
