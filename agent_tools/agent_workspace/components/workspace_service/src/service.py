@@ -148,6 +148,8 @@ def task_summary_data(task: TaskSummary) -> dict[str, Any]:
         "description_tokens": task.description_tokens,
         "context_tokens": task.context_tokens,
         "context_over_budget": task.context_over_budget,
+        "context_consolidation_required": task.context_consolidation_required,
+        "context_memory_unavailable": task.context_memory_unavailable,
     }
 
 

@@ -473,7 +473,9 @@ class AgentWorkspace:
             flags = []
             if not task.has_context:
                 flags.append("missing context db")
-            if task.context_over_budget:
+            if task.context_memory_unavailable:
+                flags.append("memory unavailable")
+            elif task.context_consolidation_required:
                 flags.append("memory consolidation required")
             details = f"context {task.context_tokens}"
             if flags:

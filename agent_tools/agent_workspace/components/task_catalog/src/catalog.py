@@ -24,6 +24,8 @@ class TaskSummary:
     description_tokens: int
     context_tokens: int
     context_over_budget: bool
+    context_consolidation_required: bool = False
+    context_memory_unavailable: bool = False
 
 
 def discover_tasks(workspace: Path, *, include_context_tokens: bool = True) -> list[TaskSummary]:
@@ -43,7 +45,8 @@ def discover_tasks(workspace: Path, *, include_context_tokens: bool = True) -> l
             continue
         _actualize_task_for_gui(path, workspace)
         description_tokens = 0
-        context_tokens, consolidation_required = _task_context_tokens(path) if has_context and include_context_tokens else (0, False)
+        usage = _task_context_tokens(path) if has_context and include_context_tokens else (0, False, False)
+        context_tokens, over_budget, consolidation_required = usage or (0, False, False)
         tasks.append(
             TaskSummary(
                 name=path.name,
@@ -52,7 +55,9 @@ def discover_tasks(workspace: Path, *, include_context_tokens: bool = True) -> l
                 has_context=has_context,
                 description_tokens=description_tokens,
                 context_tokens=context_tokens,
-                context_over_budget=consolidation_required,
+                context_over_budget=over_budget,
+                context_consolidation_required=consolidation_required,
+                context_memory_unavailable=usage is None,
             )
         )
     return tasks
@@ -90,9 +95,14 @@ def _candidate_task_dirs(workspace: Path) -> list[Path]:
     ]
 
 
-def _task_context_tokens(task_path: Path) -> tuple[int, bool]:
+def _task_context_tokens(task_path: Path) -> tuple[int, bool, bool] | None:
     try:
         status = memory_status(task_path)
     except (OSError, ValueError, sqlite3.DatabaseError):
-        return 0, True
-    return sum(value["used"] for value in status["slots"].values()), status["mode"] == "consolidation_required"
+        return None
+    active = [value for category, value in status["slots"].items() if category != "legacy"]
+    return (
+        sum(value["used"] for value in active),
+        any(value["used"] > value["budget"] for value in active),
+        status["mode"] == "consolidation_required",
+    )
