@@ -92,7 +92,8 @@ def test_codex_harness_hook_config_covers_every_supported_lifecycle_event() -> N
     )
 
     definitions = tuple(
-        f'hooks.{event}=[{{hooks=[{{type="command",command="{hook_command}"}}]}}]'
+        f'hooks.{event}=[{{hooks=[{{type="command",command="{hook_command}"'
+        + (",additionalContextLimit=0" if event == "SessionStart" else "") + "}]}]"
         for event in expected_events
     )
     assert codex_harness_hook_definition_config_options() == definitions

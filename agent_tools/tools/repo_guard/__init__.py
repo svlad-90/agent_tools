@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from agent_tools.lib.runtime_python import use_workspace_python_for_entrypoint
+
+use_workspace_python_for_entrypoint(
+    "agent_tools.tools.repo_guard",
+)
+
 import argparse
 import json
 import sys

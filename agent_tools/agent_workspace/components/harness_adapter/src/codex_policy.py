@@ -33,12 +33,7 @@ def register_codex_adapter(registry: CodexHookRegistry) -> HarnessAdapterSubscri
         subscriptions.append(
             registry.subscribe(
                 codex_event,
-                lambda request, event=agent_event: handle_adapter_event(
-                    AgentType.CODEX,
-                    event,
-                    request,
-                    format_stop_block=_format_codex_stop_block,
-                ),
+                lambda request, event=agent_event: _handle_codex_event(event, request),
                 subscriber_id=f"harness-adapter:{codex_event.value}",
             )
         )
@@ -50,3 +45,10 @@ def register_codex_adapter(registry: CodexHookRegistry) -> HarnessAdapterSubscri
 
 def _format_codex_stop_block(reason: str) -> dict[str, Any]:
     return {"decision": "block", "reason": reason}
+
+
+def _handle_codex_event(event: AgentHookEvent, request: Any) -> Any:
+    result = handle_adapter_event(AgentType.CODEX, event, request, format_stop_block=_format_codex_stop_block)
+    if event == AgentHookEvent.SESSION_START and isinstance(result, str):
+        return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": result}}
+    return result

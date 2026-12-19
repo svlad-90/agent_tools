@@ -111,15 +111,15 @@ python -m agent_tools.tools.rules_sync sync --check
 ## Task Context
 
 Use `task_context` to keep long-running tasks compact. It stores current task
-state in singleton SQLite slots under `TASK_CONTEXT.sqlite3`. Agents update the
-relevant slot in place instead of appending a changelog.
+state in singleton SQLite slots under `TASK_CONTEXT.sqlite3`. Agents append
+new facts to `working-memory` and consolidate them when its budget is exhausted.
 
-Set or replace a slot:
+Append a fact during normal work:
 
 ```sh
 python -m agent_tools.tools.task_context slot \
   --task tasks/my-task \
-  --category validation \
+  --category working-memory --operation append \
   --content "static: pass, python -m agent_tools.tools.code_map parse-check ..."
 ```
 

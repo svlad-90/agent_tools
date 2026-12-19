@@ -60,18 +60,24 @@ These rules apply to every task directory under the workspace root.
 7. Maintain task context through singleton SQLite slots:
 
    - `TASK_CONTEXT.sqlite3` is the only task context source.
-   - Slots are current state, not an append-only changelog. Update the
-     relevant slot in place with MCP `task_context_edit_slot` when available,
-     or with `python3 -m agent_tools.tools.task_context slot --task
-     <task-dir> --category <slot> --operation replace_text --old-text <old>
-     --content <new>`. Use append only for new facts or a missing slot and
-     replace_ranges for batch edits. Send only the changed fragments.
-   - Slot categories are `goal`, `env`, `decisions`, `findings`,
-     `validation`, `blocker-risk`, `operational-memory`, `user-preference`,
-     `repo-registry`, and `legacy`.
-   - `goal` and `operational-memory` are required. `env` and `validation` are
-     recommended. `legacy` is temporary migration material; move still-current
-     facts into typed slots and then clear or shrink it.
+   - Normally append durable facts to `working-memory` through
+     `task_context_edit_slot`. No prior read is needed. Distinguish hypotheses
+     from confirmed facts. Newer confirmed facts in working-memory override
+     operational-memory, thematic slots and linked documents in that order.
+   - On `consolidation_required`, read all slots including legacy. Reconcile
+     contradictions, remove obsolete information, and edit consolidated slots
+     with `expected_memory_revision` from query or the previous successful edit.
+     Call `task_context_finish_consolidation` with that revision, then retry
+     rejected appends. `task_context_begin_consolidation` permits early review.
+     CLI fallback: `task_context slot`, `memory-status`, `begin-consolidation`,
+     `finish-consolidation` with `--task`.
+   - Respect per-slot raw-token budgets. Condense overflowing destinations
+     toward 50% (operational-memory) or 70% (thematic slots). Save durable
+     details in topic-specific `context/*.md` files before removing them from
+     slots; keep summaries and relative links. Only successful finish clears L1.
+   - `goal` and `operational-memory` are required; `env` and `validation`
+     recommended. Other thematic slots: `decisions`, `findings`, `blocker-risk`,
+     `user-preference`, `repo-registry`. Clear `legacy` during consolidation.
    - Keep `repo-registry` as an explicit whitelist of repositories used by the
      task. Leave it empty until the repository path is known from inspected
      files, commands, or user input; do not guess or invent repository paths.

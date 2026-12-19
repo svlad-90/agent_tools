@@ -8,7 +8,6 @@ from typing import Any
 from agent_tools.paf_workspace.task_check import check_task
 from agent_tools.paf_workspace.task_check import render_text
 from agent_tools.tools.task_context import agent_visible_slots as agent_visible_task_context_slots
-from agent_tools.tools.task_context import load_slots as load_task_context_slots
 from agent_tools.tools.task_context import render_slots as render_task_context_slots
 
 from ...settings.api import AGENT_WORKSPACE_AGENTS
@@ -81,11 +80,14 @@ def append_ai_agent_permission_options(command: list[str], agent: str) -> None:
 
 def codex_harness_hook_definition_config_options() -> tuple[str, ...]:
     command = "python3 -m agent_tools.agent_workspace.components.harness_adapter.codex"
-    return tuple(
-        f'hooks.{event.value}=[{{hooks=[{{type="command",command="{command}"}}]}}]'
-        for event in CodexHarnessEvent
-        if event is not CodexHarnessEvent.ALL
-    )
+    options = []
+    for event in CodexHarnessEvent:
+        if event is CodexHarnessEvent.ALL:
+            continue
+        # SessionStart memory has an explicit adapter-side token cap. Disable Codex spilling.
+        limit = ",additionalContextLimit=0" if event is CodexHarnessEvent.SESSION_START else ""
+        options.append(f'hooks.{event.value}=[{{hooks=[{{type="command",command="{command}"{limit}}}]}}]')
+    return tuple(options)
 
 
 def codex_harness_hook_server_config_options() -> tuple[str, ...]:
@@ -237,8 +239,11 @@ def active_task_context_prompt(task: Any) -> str:
         f"{task.path} --format agent"
     )
     try:
-        rendered = render_task_context_slots(
-            agent_visible_task_context_slots(load_task_context_slots(task.path)),
+        from agent_tools.tools.task_context.memory import MEMORY_INSTRUCTIONS, memory_snapshot
+
+        slots, memory = memory_snapshot(task.path)
+        rendered = MEMORY_INSTRUCTIONS + f"\nMemory mode: {memory['mode']}\n\n" + render_task_context_slots(
+            slots if memory["mode"] == "consolidation_required" else agent_visible_task_context_slots(slots),
             format_name="agent",
             task_dir=task.path,
         )

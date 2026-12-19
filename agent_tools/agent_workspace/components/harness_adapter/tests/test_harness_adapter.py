@@ -314,7 +314,7 @@ def test_harness_adapter_session_start_clear_injects_context_after_manual_clear(
 
     assert result.exit_code == 0
     output = json.loads(result.stdout)
-    assert "Current task state from TASK_CONTEXT.sqlite3 is injected below" in output["systemMessage"]
+    assert "Task state source is TASK_CONTEXT.sqlite3 slots" in output["hookSpecificOutput"]["additionalContext"]
 
 
 def test_harness_adapter_session_start_injects_workspace_system_prompt(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -337,16 +337,16 @@ def test_harness_adapter_session_start_injects_workspace_system_prompt(tmp_path:
 
     assert result.exit_code == 0
     output = json.loads(result.stdout)
-    assert "Workspace system prompt:" in output["systemMessage"]
-    assert "Prefer short, concrete answers." in output["systemMessage"]
-    assert "Use GPT 5.5 steering." not in output["systemMessage"]
+    assert "Workspace system prompt:" in output["hookSpecificOutput"]["additionalContext"]
+    assert "Prefer short, concrete answers." in output["hookSpecificOutput"]["additionalContext"]
+    assert "Use GPT 5.5 steering." not in output["hookSpecificOutput"]["additionalContext"]
 
     monkeypatch.setenv("AGENT_TOOLS_AGENT_MODEL", "gpt-5.5")
     result = _codex(registry, task_dir, CodexHookEvent.SESSION_START)
     output = json.loads(result.stdout)
-    assert "Prefer short, concrete answers." in output["systemMessage"]
-    assert "Use GPT 5.5 steering." in output["systemMessage"]
-    assert "Use Sonnet steering." not in output["systemMessage"]
+    assert "Prefer short, concrete answers." in output["hookSpecificOutput"]["additionalContext"]
+    assert "Use GPT 5.5 steering." in output["hookSpecificOutput"]["additionalContext"]
+    assert "Use Sonnet steering." not in output["hookSpecificOutput"]["additionalContext"]
 
 
 def test_harness_adapter_session_start_degrades_when_adapter_db_is_locked(
@@ -366,7 +366,7 @@ def test_harness_adapter_session_start_degrades_when_adapter_db_is_locked(
 
     assert result.exit_code == 0
     output = json.loads(result.stdout)
-    assert "Agent Workspace session started." in output["systemMessage"]
+    assert "Agent Workspace session started." in output["hookSpecificOutput"]["additionalContext"]
 
 
 def test_harness_adapter_prompt_schema_check_stays_out_of_hot_path(
@@ -415,8 +415,8 @@ def test_harness_adapter_workspace_system_prompt_ignores_default_model_without_r
 
     assert result.exit_code == 0
     output = json.loads(result.stdout)
-    assert "Prefer short, concrete answers." in output["systemMessage"]
-    assert "Use GPT 6 steering." not in output["systemMessage"]
+    assert "Prefer short, concrete answers." in output["hookSpecificOutput"]["additionalContext"]
+    assert "Use GPT 6 steering." not in output["hookSpecificOutput"]["additionalContext"]
 
 
 def test_harness_adapter_workspace_system_prompt_does_not_use_single_model_prompt_fallback(
@@ -442,8 +442,8 @@ def test_harness_adapter_workspace_system_prompt_does_not_use_single_model_promp
 
     assert result.exit_code == 0
     output = json.loads(result.stdout)
-    assert "Prefer short, concrete answers." in output["systemMessage"]
-    assert "Use GPT 6 steering." not in output["systemMessage"]
+    assert "Prefer short, concrete answers." in output["hookSpecificOutput"]["additionalContext"]
+    assert "Use GPT 6 steering." not in output["hookSpecificOutput"]["additionalContext"]
 
 
 def test_harness_adapter_compacted_session_start_injects_workspace_system_prompt(
@@ -761,9 +761,13 @@ def test_harness_adapter_claude_context_injection_names_hook_event(tmp_path: Pat
     assert "Agent Workspace session started" in hook_output["additionalContext"]
 
 
-def test_harness_adapter_compacted_session_start_does_not_inject_legacy_slot(tmp_path: Path) -> None:
+def test_harness_adapter_compacted_session_start_injects_legacy_for_consolidation(tmp_path: Path) -> None:
     task_dir = _task(tmp_path)
-    set_slot(task_dir, "legacy", "Old imported context.")
+    from agent_tools.lib.database import connect_task_database
+
+    with connect_task_database(task_dir) as connection:
+        connection.execute("INSERT INTO task_context_slots VALUES (?, ?, ?)",
+                           ("legacy", "Old imported context.", "2025-01-01T00:00:00+00:00"))
     registry = ClaudeHookRegistry()
     register_claude_adapter(registry)
 
@@ -782,8 +786,8 @@ def test_harness_adapter_compacted_session_start_does_not_inject_legacy_slot(tmp
     assert result.exit_code == 0
     additional_context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
     assert "Test goal." in additional_context
-    assert "Old imported context." not in additional_context
-    assert "| Legacy" not in additional_context
+    assert "Old imported context." in additional_context
+    assert "## Legacy" in additional_context
 
 
 def test_harness_adapter_codex_command_entrypoint_registers_default_adapter(tmp_path: Path) -> None:
@@ -1497,3 +1501,26 @@ def _wait_for_limited_bash_stdout_log(log_dir: Path) -> Path:
                 return log
         time.sleep(0.05)
     raise AssertionError("limited_bash stdout log was not streamed before command finished")
+
+
+def test_memory_hook_preserves_last_fact_and_explicit_transport_fallback(tmp_path: Path) -> None:
+    from agent_tools.tools.task_context import edit_memory_slot
+
+    task_dir = _task(tmp_path)
+    edit_memory_slot(task_dir, "working-memory", "word " * 3100 + "<|endoftext|> FINAL_MEMORY_SENTINEL", operation="append")
+    codex = harness_policy._session_start_message(task_dir, harness_policy.AgentType.CODEX)
+    assert "FINAL_MEMORY_SENTINEL" in codex
+    assert codex.index("## Operational Memory") < codex.index("## Working Memory")
+    claude = harness_policy._post_compact_message(task_dir, harness_policy.AgentType.CLAUDE)
+    assert "Full memory exceeds the hook transport budget" in claude
+    assert "expected_memory_revision" in claude
+    assert "FINAL_MEMORY_SENTINEL" not in claude
+    assert len(claude) <= 9500
+
+
+def test_public_codex_session_start_config_disables_spilling() -> None:
+    from agent_tools.agent_workspace.components.harness_adapter.api import codex_harness_config
+
+    config = codex_harness_config("command")
+    assert config["SessionStart"][0]["hooks"][0]["additionalContextLimit"] == 0
+    assert "additionalContextLimit" not in config["Stop"][0]["hooks"][0]

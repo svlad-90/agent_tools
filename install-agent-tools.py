@@ -103,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
 
     python = _ensure_venv(args)
     _install_python_dependencies(python, args)
+    if not args.dry_run:
+        from agent_tools.lib.runtime_python import record_workspace_venv
+
+        record_workspace_venv(args.venv, AGENT_TOOLS_ROOT)
     if not args.no_launcher:
         _write_launcher(python, args)
     if not args.no_desktop and platform.system() == "Linux":

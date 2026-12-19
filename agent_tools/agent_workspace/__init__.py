@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+from agent_tools.lib.runtime_python import use_workspace_python_for_entrypoint
+
+use_workspace_python_for_entrypoint(
+    "agent_tools.agent_workspace",
+    "agent_tools.agent_workspace.components.harness_adapter.codex",
+    "agent_tools.agent_workspace.components.harness_adapter.claude",
+    "agent_tools.agent_workspace.components.workspace_mcp",
+)
+
 from .components.markdown.api import MarkdownChunk
 from .components.markdown.api import render_markdown_chunks
 from .components.markdown.api import rough_token_count

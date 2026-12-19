@@ -17,7 +17,6 @@ from ...task_actions.api import load_task_actions_config
 from ...task_catalog.api import TaskSummary
 from ...task_catalog.api import discover_tasks
 from ...task_catalog.api import run_task_check
-from ...task_context.api import load_task_context_slots
 from ...task_context.api import render_task_context_slots
 from ...task_context.api import slot_dictionary_data
 from ...task_context.api import task_goal_slot_markdown
@@ -82,7 +81,9 @@ class AgentWorkspaceService:
         filters = filters or TaskContextFilters()
         if encoded:
             compile_dictionary(task.path)
-        slots = load_task_context_slots(task.path)
+        from agent_tools.tools.task_context.memory import memory_snapshot, memory_summary
+
+        slots, status = memory_snapshot(task.path)
         visible_slots = [slot for slot in slots if slot.category != "goal"]
         markdown = render_task_context_slots(
             visible_slots,
@@ -92,6 +93,8 @@ class AgentWorkspaceService:
         return {
             "entries": [slot.to_json() for slot in visible_slots],
             "markdown": markdown,
+            "memory_summary": memory_summary(status),
+            "memory": status,
             "dictionary": slot_dictionary_data(task.path, markdown) if encoded else [],
             "available_labels": [],
         }
@@ -145,6 +148,8 @@ def task_summary_data(task: TaskSummary) -> dict[str, Any]:
         "description_tokens": task.description_tokens,
         "context_tokens": task.context_tokens,
         "context_over_budget": task.context_over_budget,
+        "context_consolidation_required": task.context_consolidation_required,
+        "context_memory_unavailable": task.context_memory_unavailable,
     }
 
 

@@ -35,13 +35,17 @@ Create a missing task layout without overwriting an existing context database:
 python -m agent_tools.paf_workspace.task_check task-name --init-layout
 ```
 
-The initialized context database is intentionally compact. Durable current
-state belongs in `TASK_CONTEXT.sqlite3` slots and should be maintained with:
+The initialized context database is intentionally compact. Query task memory,
+complete the initial consolidation by setting `goal` and `operational-memory`
+with the latest memory revision, then finish it. In normal mode append new
+facts to `working-memory`.
 
 ```sh
-python -m agent_tools.tools.task_context slot --task tasks/task-name --category goal --content "..."
 python -m agent_tools.tools.task_context query --task tasks/task-name --format agent
+python -m agent_tools.tools.task_context memory-status --task tasks/task-name
 ```
+
+See `agent_tools/rules/task-workflow.md` for the consolidation workflow.
 
 Create the starter files for a Xen/QEMU/Moulin runtime product:
 
