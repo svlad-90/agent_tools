@@ -1163,7 +1163,7 @@ class WorkspaceGtkGui:
             return
         self._refresh_task_context_label_filter([])
         if not slots:
-            self._set_markdown(self.context_view, f"# {self._tr('context_journal')}\n\n{memory_summary(memory)}\n\n- {self._tr('context_filter_no_matches')}\n")
+            self._set_markdown(self.context_view, f"# {self._tr('context_journal')}\n\n{memory_summary(memory, preformatted=True)}\n\n- {self._tr('context_filter_no_matches')}\n")
             return
         ordered_slots = [slot for slot in slots if slot.category == "goal"]
         ordered_slots.extend(slot for slot in slots if slot.category != "goal")
@@ -1172,7 +1172,7 @@ class WorkspaceGtkGui:
             format_name="agent" if self.task_context_encoded_check.get_active() else "markdown",
             task_dir=self.selected_task.path,
         )
-        self._set_markdown(self.context_view, f"# {self._tr('context_journal')}\n\n{memory_summary(memory)}\n\n{body}\n")
+        self._set_markdown(self.context_view, f"# {self._tr('context_journal')}\n\n{memory_summary(memory, preformatted=True)}\n\n{body}\n")
 
     def _on_task_context_filter_changed(self, *_args: object) -> None:
         if self.selected_task is not None:

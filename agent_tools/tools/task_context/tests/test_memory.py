@@ -135,3 +135,25 @@ def test_raw_pages_reject_changed_revision(tmp_path):
     changed = load_slots(tmp_path, ["working-memory"])[0]
     with pytest.raises(ValueError, match="revision changed"):
         slot_page(changed, 3, 3, page["revision"])
+
+def test_memory_summary_uses_compact_aligned_table():
+    from agent_tools.agent_workspace.components.markdown.api import render_markdown_chunks
+    from agent_tools.tools.task_context.memory import memory_summary
+
+    status = {
+        "mode": "normal",
+        "slots": {
+            "working-memory": {"used": 40, "budget": 12800},
+            "legacy": {"used": 0, "budget": 0},
+        },
+    }
+    summary = memory_summary(status)
+    assert summary == (
+        "Memory mode: normal\n\n"
+        "| Slot           | Used | Budget |\n"
+        "| -------------- | ---: | -----: |\n"
+        "| working-memory |   40 |  12800 |\n"
+        "| legacy         |    0 |      0 |"
+    )
+    chunks = render_markdown_chunks(memory_summary(status, preformatted=True))
+    assert [chunk.text.rstrip() for chunk in chunks if chunk.tag == "code"] == summary.splitlines()[2:]

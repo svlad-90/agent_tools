@@ -246,12 +246,21 @@ def finish_consolidation(task_dir: Path, expected_revision: str, *, discard_reas
         return _refresh(connection, {**contents, WORKING_MEMORY: ""})
 
 
-def memory_summary(status: dict[str, object]) -> str:
+def memory_summary(status: dict[str, object], *, preformatted: bool = False) -> str:
     usage = status["slots"]
     assert isinstance(usage, dict)
-    lines = [f"Memory mode: {status['mode']}"]
-    lines.extend(f"- {category}: {value['used']}/{value['budget']} tokens" for category, value in usage.items())
-    return "\n".join(lines)
+    rows = [("Slot", "Used", "Budget")]
+    rows.extend((category, str(value["used"]), str(value["budget"])) for category, value in usage.items())
+    slot_width, used_width, budget_width = (max(map(len, column)) for column in zip(*rows))
+    lines = [
+        f"| {category:<{slot_width}} | {used:>{used_width}} | {budget:>{budget_width}} |"
+        for category, used, budget in rows
+    ]
+    lines.insert(1, f"| {'-' * slot_width} | {'-' * (used_width - 1)}: | {'-' * (budget_width - 1)}: |")
+    table = "\n".join(lines)
+    if preformatted:
+        table = f"```text\n{table}\n```"
+    return f"Memory mode: {status['mode']}\n\n{table}"
 
 
 def slot_page(slot: TaskContextSlot, start: int, max_chars: int, expected_revision: str | None = None) -> dict[str, object]:
