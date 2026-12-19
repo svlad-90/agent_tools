@@ -950,6 +950,7 @@ def test_dictionary_recompiles_all_entries_after_edit_and_delete(tmp_path: Path)
 
 
 def test_slot_api_sets_queries_and_compacts_current_context(tmp_path: Path, capsys: object) -> None:
+    from agent_tools.tools.task_context.memory import memory_status
     assert (
         main(
             [
@@ -958,6 +959,7 @@ def test_slot_api_sets_queries_and_compacts_current_context(tmp_path: Path, caps
                 str(tmp_path),
                 "--category",
                 "goal",
+                "--expected-memory-revision", memory_status(tmp_path)["revision"],
                 "--content",
                 "Build slot-based task context.",
             ]
@@ -981,17 +983,17 @@ def test_slot_api_sets_queries_and_compacts_current_context(tmp_path: Path, caps
     assert not (tmp_path / "TASK_CONTEXT.md").exists()
 
 
-def test_compact_agent_context_excludes_legacy_slot(tmp_path: Path, capsys: object) -> None:
+def test_compact_agent_context_exposes_legacy_for_consolidation(tmp_path: Path, capsys: object) -> None:
+    (tmp_path / "TASK_CONTEXT.md").write_text("Old imported context.")
     set_slot(tmp_path, "goal", "Build slot-based task context.")
     set_slot(tmp_path, "operational-memory", "Current memory.")
-    set_slot(tmp_path, "legacy", "Old imported context.")
 
     assert main(["compact", "--task", str(tmp_path), "--agent-context"]) == 0
     compact_output = capsys.readouterr().out
 
     assert "| Goal" in compact_output
-    assert "Old imported context." not in compact_output
-    assert "| Legacy" not in compact_output
+    assert "Old imported context." in compact_output
+    assert "| Legacy" in compact_output
 
 
 def test_set_slot_partial_updates_preserve_other_text(tmp_path: Path) -> None:
@@ -1082,11 +1084,13 @@ def test_set_slot_concurrent_range_batches_reject_stale_snapshot(tmp_path: Path)
 
 def test_slot_cli_partial_update_returns_compact_ack(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     set_slot(tmp_path, "findings", "Existing long content.\n\nOld fact.")
+    from agent_tools.tools.task_context.memory import memory_status
     assert main([
         "slot", "--task", str(tmp_path), "--category", "findings",
+        "--expected-memory-revision", memory_status(tmp_path)["revision"],
         "--operation", "replace_text", "--old-text", "Old fact.", "--content", "Current fact.",
     ]) == 0
-    assert capsys.readouterr().out.startswith("task-context: updated findings at ")
+    assert json.loads(capsys.readouterr().out)["slot"] == "findings"
     assert load_slots(tmp_path, ["findings"])[0].content == "Existing long content.\n\nCurrent fact."
 
 
@@ -1098,12 +1102,14 @@ def test_slot_cli_batch_range_edit(tmp_path: Path, capsys: pytest.CaptureFixture
     item = json.loads(capsys.readouterr().out)[0]
     assert item["revision"] == initial.revision
     assert item["line_offsets"] == [0, 4]
+    from agent_tools.tools.task_context.memory import memory_status
     assert main([
         "slot", "--task", str(tmp_path), "--category", "findings", "--operation", "replace_ranges",
+        "--expected-memory-revision", memory_status(tmp_path)["revision"],
         "--expected-revision", item["revision"], "--edits",
         json.dumps([{"start": 0, "end": 3, "content": "first"}, {"start": 4, "end": 7, "content": "second"}]),
     ]) == 0
-    assert "revision:" in capsys.readouterr().out
+    assert json.loads(capsys.readouterr().out)["revision"]
     assert load_slots(tmp_path, ["findings"])[0].content == "first\nsecond"
 
 
@@ -1123,6 +1129,7 @@ def test_set_slot_leaves_dictionary_compile_to_explicit_call(tmp_path: Path) -> 
 
 def test_slot_agent_format_encodes_content_and_renders_dictionary(tmp_path: Path, capsys: object) -> None:
     repeated = "drivers/firmware/scmi/scmi.c"
+    from agent_tools.tools.task_context.memory import memory_status
     assert (
         main(
             [
@@ -1131,6 +1138,7 @@ def test_slot_agent_format_encodes_content_and_renders_dictionary(tmp_path: Path
                 str(tmp_path),
                 "--category",
                 "findings",
+                "--expected-memory-revision", memory_status(tmp_path)["revision"],
                 "--content",
                 f"{repeated} starts. {repeated} validates. {repeated} remains active.",
                 "--compile-dictionary",
@@ -1239,3 +1247,21 @@ def test_cli_edit_dry_run_update_and_delete(tmp_path: Path, capsys: object) -> N
     delete_output = capsys.readouterr().out
     assert "deleted 1 entries" in delete_output
     assert load_entries(tmp_path) == []
+
+
+def test_memory_cli_json_preserves_single_document_and_category_validation(tmp_path, capsys):
+    from agent_tools.tools.task_context.memory import memory_status
+
+    set_slot(tmp_path, "goal", "Goal")
+    state = memory_status(tmp_path)
+    assert main(["slot", "--task", str(tmp_path), "--category", "operational-memory",
+                 "--operation", "append", "--content", "Current", "--format", "json",
+                 "--expected-memory-revision", state["revision"]]) == 0
+    edited = json.loads(capsys.readouterr().out)
+    assert edited[0]["content"] == "Current" and edited[0]["memory_revision"]
+    assert main(["query", "--task", str(tmp_path), "--category", "Goal", "--format", "json", "--include-memory"]) == 0
+    queried = json.loads(capsys.readouterr().out)
+    assert queried["slots"][0]["category"] == "goal"
+    assert queried["memory"]["revision"] == edited[0]["memory_revision"]
+    assert main(["query", "--task", str(tmp_path), "--category", "typo"]) == 1
+    assert "category must be one of" in capsys.readouterr().err

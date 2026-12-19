@@ -24,8 +24,8 @@ from agent_tools.tools.task_context import RECOMMENDED_SLOT_CATEGORIES
 from agent_tools.tools.task_context import REQUIRED_SLOT_CATEGORIES
 from agent_tools.tools.task_context import SLOT_CATEGORIES
 from agent_tools.tools.task_context import TaskContextSlot
+from agent_tools.tools.task_context.memory import SLOT_BUDGETS, context_document_issues, memory_snapshot
 from agent_tools.tools.task_context import ensure_database as ensure_task_context_database
-from agent_tools.tools.task_context import load_slots as load_task_context_slots
 from agent_tools.tools.task_actualize import actualize_task
 from agent_tools.tools import push_guard
 from agent_tools.tools.repo_guard.repositories import validate_repo_registry
@@ -42,9 +42,6 @@ PRODUCT_ARTIFACTS_TEMPLATE = PAF_WORKSPACE_ROOT / "templates" / "product-artifac
 DEFAULT_RUNTIME_YAML_NAME = "xen-zephyr-runtime.yaml"
 TASKS_DIR_NAME = "tasks"
 WARNING_POLICY_FILE = Path(__file__).with_name("warning-policy.yaml")
-TASK_CONTEXT_TOTAL_CONTEXT_BUDGET = 256_000
-TASK_CONTEXT_ACTIVE_BUDGET_FRACTION = 0.10
-TASK_CONTEXT_ACTIVE_TOKEN_BUDGET = int(TASK_CONTEXT_TOTAL_CONTEXT_BUDGET * TASK_CONTEXT_ACTIVE_BUDGET_FRACTION)
 TASK_CONTEXT_ACTIVE_SEVERITIES = ("mid", "high", "critical")
 REPO_REGISTRY_SLOT_CATEGORY = "repo-registry"
 
@@ -236,9 +233,9 @@ def check_task(
     checks.extend(_check_layout(task_dir))
     checks.extend(_check_task_guard(task_dir, workspace))
     checks.extend(_check_legacy_task_context_markdown(task_dir))
-    slots, context_text = _load_task_context(task_dir, checks)
+    slots, context_text, memory = _load_task_context(task_dir, checks)
     if any(check.status == "PASS" and check.code == "task-context-database-valid" for check in checks):
-        checks.extend(_check_task_context_quality(task_dir, slots, workspace=workspace))
+        checks.extend(_check_task_context_quality(task_dir, slots, memory, workspace=workspace))
 
     manifests = _find_artifact_manifests(task_dir)
     harness_profiles = _find_xen_zephyr_harness_profiles(task_dir)
@@ -563,7 +560,7 @@ def _check_legacy_task_context_markdown(task_dir: Path) -> list[Check]:
     ]
 
 
-def _load_task_context(task_dir: Path, checks: list[Check]) -> tuple[list[TaskContextSlot], str]:
+def _load_task_context(task_dir: Path, checks: list[Check]) -> tuple[list[TaskContextSlot], str, dict[str, object]]:
     database_path = task_dir / TASK_CONTEXT_DATABASE_FILE
     if not database_path.exists():
         ensure_task_context_database(task_dir)
@@ -579,14 +576,14 @@ def _load_task_context(task_dir: Path, checks: list[Check]) -> tuple[list[TaskCo
                 str(database_path),
             )
         )
-        return [], ""
+        return [], "", {}
     try:
-        slots = load_task_context_slots(task_dir)
+        slots, memory = memory_snapshot(task_dir)
         checks.append(Check("PASS", "task-context-database-valid", f"{TASK_CONTEXT_DATABASE_FILE} is valid", str(database_path)))
-        return slots, _task_context_search_text(slots)
+        return slots, _task_context_search_text(slots), memory
     except (ValueError, OSError, sqlite3.DatabaseError) as exc:
         checks.append(Check("FAIL", "task-context-database-invalid", str(exc), str(database_path)))
-        return [], ""
+        return [], "", {}
 
 
 def _task_context_search_text(slots: list[TaskContextSlot]) -> str:
@@ -596,6 +593,7 @@ def _task_context_search_text(slots: list[TaskContextSlot]) -> str:
 def _check_task_context_quality(
     task_dir: Path,
     slots: list[TaskContextSlot],
+    memory: dict[str, object],
     *,
     workspace: Path,
 ) -> list[Check]:
@@ -707,32 +705,19 @@ def _check_task_context_quality(
                 str(task_dir / TASK_CONTEXT_DATABASE_FILE),
             )
         )
-    slot_tokens = _rough_token_count(_task_context_search_text(slots))
-    if slot_tokens > TASK_CONTEXT_ACTIVE_TOKEN_BUDGET:
-        checks.append(
-            Check(
-                "FAIL",
-                "task-context-slots-size",
-                f"task context slots are too large: ~{slot_tokens} tokens, budget {TASK_CONTEXT_ACTIVE_TOKEN_BUDGET}",
-                str(task_dir / TASK_CONTEXT_DATABASE_FILE),
-            )
-        )
-    else:
-        checks.append(
-            Check(
-                "PASS",
-                "task-context-slots-size",
-                f"task context slots fit the budget: ~{slot_tokens}/{TASK_CONTEXT_ACTIVE_TOKEN_BUDGET} tokens",
-                str(task_dir / TASK_CONTEXT_DATABASE_FILE),
-            )
-        )
+    for category, budget in SLOT_BUDGETS.items():
+        used = memory["slots"][category]["used"]
+        checks.append(Check("FAIL" if used > budget else "PASS", "task-context-slots-size",
+                            f"{category}: {used}/{budget} tokens", str(task_dir / TASK_CONTEXT_DATABASE_FILE)))
+    if memory["mode"] == "consolidation_required":
+        checks.append(Check("FAIL", "task-context-consolidation", "Task memory consolidation required",
+                            str(task_dir / TASK_CONTEXT_DATABASE_FILE)))
+    missing, orphaned = context_document_issues(task_dir, {slot.category: slot.content for slot in slots})
+    for link in missing:
+        checks.append(Check("FAIL", "task-context-document", f"Missing or invalid context document: {link}", str(task_dir)))
+    for link in orphaned:
+        checks.append(Check("WARN", "task-context-document-orphan", f"Unreferenced context document: {link}", str(task_dir)))
     return checks
-
-
-def _rough_token_count(text: str) -> int:
-    lexical_tokens = len(re.findall(r"\w+|[^\w\s]", text, flags=re.UNICODE))
-    char_tokens = (len(text) + 3) // 4
-    return max(lexical_tokens, char_tokens)
 
 
 def _check_artifact_manifests(task_dir: Path, manifests: list[Path]) -> list[Check]:

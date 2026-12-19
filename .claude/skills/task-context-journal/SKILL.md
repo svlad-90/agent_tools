@@ -22,10 +22,14 @@ for task context policy.
 
 ## Model
 
-Task context is a fixed set of singleton slots. A slot is current state, not a
-journal event. Update the relevant slot in place; do not append changelog notes.
+Task memory is organized into working-memory, consolidated operational-memory,
+thematic slots, and linked durable `context/*.md` documents. Append new facts
+to working-memory during normal work. During consolidation, reconcile and
+update the other slots, then finish to clear working-memory atomically.
 
 Categories:
+
+- `working-memory` - current activity since the last consolidation.
 
 - `goal` - required. Task purpose, scope, acceptance criteria.
 - `env` - recommended. Canonical build/run environment and commands.
@@ -39,12 +43,14 @@ Categories:
 - `legacy` - temporary migration material from old context files/entries.
 
 If `legacy` is non-empty, move still-current facts into typed slots and then
-clear or shrink `legacy`.
+clear `legacy`.
 
 ## MCP Tools
 
 - `task_context_query` reads slots.
-- `task_context_edit_slot` updates one singleton slot. Prefer `operation=replace_text` with
+- `task_context_edit_slot` normally appends to `working-memory`. Only during
+  consolidation, edit operational-memory and thematic slots using
+  `expected_memory_revision` from query or the previous successful edit. Prefer `operation=replace_text` with
   unique `old_text` and new `content` to revise a fact in place, or
   `operation=append` with only the new fact (also creates a missing slot).
   For multiple positional edits, query one slot with `format=json` and
@@ -52,7 +58,11 @@ clear or shrink `legacy`.
   `expected_revision` and an `edits` array of `{start, end, content}`.
   Offsets are zero-based Unicode character positions in the original raw text,
   with an exclusive end. The whole batch succeeds or fails together.
-- `task_context_add_entry` appends one structured journal entry.
+- `task_context_begin_consolidation` begins early consolidation.
+- `task_context_finish_consolidation` requires the latest memory revision from
+  query. Review all slots, retain durable knowledge, and retry rejected appends
+  after finish. If no destination changes are needed, provide a discard reason.
+- `task_context_add_entry` appends one structured journal entry (legacy journal).
 - `task_context_edit_entries` edits or deletes entries.
 - `task_context_dictionary` reads or appends dictionary aliases.
 - `task_context_compile_dictionary` refreshes auto-discovered aliases.
@@ -71,7 +81,8 @@ python3 -m agent_tools.tools.task_context query \
   --format agent
 ```
 
-Read selected slots:
+Read selected slots (use `--format json --include-memory` for a raw snapshot
+with its memory revision):
 
 ```sh
 python3 -m agent_tools.tools.task_context query \
@@ -85,9 +96,8 @@ Update one slot:
 ```sh
 python3 -m agent_tools.tools.task_context slot \
   --task tasks/<task-name> \
-  --category operational-memory \
-  --operation replace_text \
-  --old-text "Previous state" \
+  --category working-memory \
+  --operation append \
   --content "Current state"
 ```
 

@@ -71,10 +71,11 @@ SLOT_CATEGORIES = (
     "findings",
     "validation",
     "blocker-risk",
-    "operational-memory",
     "user-preference",
     "repo-registry",
     "legacy",
+    "operational-memory",
+    "working-memory",
 )
 REQUIRED_SLOT_CATEGORIES = ("goal", "operational-memory")
 RECOMMENDED_SLOT_CATEGORIES = ("env", "validation")
@@ -345,7 +346,7 @@ def load_slots(task_dir: Path, categories: Iterable[str] = ()) -> list[TaskConte
     task_dir = task_dir.resolve()
     path = database_path(task_dir)
     ensure_database(task_dir)
-    selected_categories = _normalized_slot_categories(categories)
+    selected_categories = normalize_slot_categories(categories)
     with connect_task_database(task_dir) as connection:
         _create_schema(connection)
         _migrate_legacy_inputs_to_slots(task_dir, connection)
@@ -377,6 +378,33 @@ def set_slot(
     edits: object = None,
     expected_revision: str | None = None,
 ) -> TaskContextSlot:
+    slot, _ = _write_slot(task_dir, category, content, updated_at=updated_at,
+                          compile_dictionary=compile_dictionary, operation=operation,
+                          old_text=old_text, edits=edits, expected_revision=expected_revision)
+    return slot
+
+
+def edit_memory_slot(task_dir: Path, category: str, content: str, **kwargs: Any) -> tuple[TaskContextSlot, dict[str, object]]:
+    slot, status = _write_slot(task_dir, category, content, agent_write=True, **kwargs)
+    assert status is not None
+    return slot, status
+
+
+def _write_slot(
+    task_dir: Path,
+    category: str,
+    content: str,
+    *,
+    updated_at: str | None = None,
+    compile_dictionary: bool = False,
+    operation: str = "replace",
+    old_text: str | None = None,
+    edits: object = None,
+    expected_revision: str | None = None,
+    agent_write: bool = False,
+    expected_memory_revision: str | None = None,
+    workspace: Path | None = None,
+) -> tuple[TaskContextSlot, dict[str, object] | None]:
     if operation not in {"replace", "append", "replace_text", "replace_ranges"}:
         raise ValueError(f"Unknown slot operation: {operation}")
     if operation == "replace_ranges":
@@ -384,8 +412,8 @@ def set_slot(
             raise ValueError("replace_ranges requires expected_revision")
         if content:
             raise ValueError("replace_ranges uses edits instead of content")
-    elif edits is not None or expected_revision is not None:
-        raise ValueError("edits and expected_revision are only valid for replace_ranges")
+    elif edits is not None:
+        raise ValueError("edits are only valid for replace_ranges")
     if operation == "replace_text":
         if not old_text:
             raise ValueError("replace_text requires non-empty old_text")
@@ -407,14 +435,21 @@ def set_slot(
         connection.execute("BEGIN IMMEDIATE")
         _create_schema(connection)
         _migrate_legacy_inputs_to_slots(task_dir, connection)
+        from .memory import WORKING_MEMORY, check_agent_edit, check_budget, transaction_memory_status, workspace_for_task
+
+        managed = slot.category == WORKING_MEMORY or agent_write
+        if managed:
+            check_agent_edit(connection, slot.category, operation, expected_memory_revision)
+        row = connection.execute(
+            "SELECT content, updated_at FROM task_context_slots WHERE category = ?", (slot.category,),
+        ).fetchone()
+        current = row[0] if row is not None else ""
+        if expected_revision is not None and replace(slot, content=current).revision != expected_revision:
+            raise ValueError("Slot revision changed; query the current slot before retrying")
         if operation != "replace":
-            row = connection.execute(
-                "SELECT content, updated_at FROM task_context_slots WHERE category = ?", (slot.category,),
-            ).fetchone()
-            current = row[0] if row is not None else ""
             if operation == "append":
                 addition = content.strip()
-                if f"\n\n{addition}\n\n" in f"\n\n{current}\n\n":
+                if (slot.category != WORKING_MEMORY and f"\n\n{addition}\n\n" in f"\n\n{current}\n\n"):
                     updated = current
                 else:
                     separator = "\n\n"
@@ -437,8 +472,15 @@ def set_slot(
             if row is not None and current == updated:
                 if compile_dictionary:
                     _compile_dictionary(connection)
-                return replace(slot, content=current, updated_at=row[1])
+                return replace(slot, content=current, updated_at=row[1]), transaction_memory_status(connection) if managed else None
             slot = replace(slot, content=updated)
+        check_budget(connection, slot.category, current, slot.content)
+        if agent_write and slot.category == "repo-registry":
+            from agent_tools.tools.repo_guard.repositories import validate_repo_registry_content
+
+            validation = validate_repo_registry_content(slot.content, workspace=workspace or workspace_for_task(task_dir))
+            if validation.errors:
+                raise ValueError("Invalid repo-registry: " + "; ".join(validation.errors))
         connection.execute(
             "INSERT INTO task_context_slots (category, content, updated_at) VALUES (?, ?, ?) "
             "ON CONFLICT(category) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at",
@@ -446,7 +488,8 @@ def set_slot(
         )
         if compile_dictionary:
             _compile_dictionary(connection)
-    return slot
+        status = transaction_memory_status(connection) if managed else None
+    return slot, status
 
 
 def _apply_slot_range_edits(text: str, edits: object) -> str:
@@ -1018,9 +1061,9 @@ def render_slots(
         return json.dumps([slot.to_json() for slot in slots], ensure_ascii=False, indent=2)
     if format_name == "text":
         return "\n\n".join(_slot_text(slot) for slot in slots).rstrip()
-    if format_name in {"markdown", "agent"}:
-        if format_name == "agent" and task_dir is not None:
-            return _encoded_slots_markdown(task_dir, slots)
+    if format_name in {"markdown", "agent", "prompt"}:
+        if format_name in {"agent", "prompt"} and task_dir is not None:
+            return _encoded_slots_markdown(task_dir, slots, cards=format_name == "agent")
         return _slots_markdown_cards(slots)
     raise ValueError(f"unknown format: {format_name}")
 
@@ -1040,9 +1083,12 @@ def compact_context(
     limit: int = DEFAULT_COMPACT_LIMIT,
     agent_context: bool = False,
 ) -> str:
-    slots = load_slots(task_dir)
+    from .memory import MEMORY_INSTRUCTIONS, memory_snapshot
+
+    slots, status = memory_snapshot(task_dir)
     if agent_context:
-        return render_slots(agent_visible_slots(slots), format_name="agent", task_dir=task_dir)
+        visible = slots if status["mode"] == "consolidation_required" else agent_visible_slots(slots)
+        return MEMORY_INSTRUCTIONS + "\n" + render_slots(visible, format_name="agent", task_dir=task_dir)
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     lines = [
         "# Task Context",
@@ -1080,7 +1126,7 @@ def _slots_markdown_cards(slots: Sequence[TaskContextSlot]) -> str:
     return "```text\n" + "\n\n".join(_slot_markdown_card(slot) for slot in slots) + "\n```"
 
 
-def _encoded_slots_markdown(task_dir: Path, slots: Sequence[TaskContextSlot]) -> str:
+def _encoded_slots_markdown(task_dir: Path, slots: Sequence[TaskContextSlot], *, cards: bool = True) -> str:
     if not slots:
         return ""
     dictionary = load_dictionary(task_dir)
@@ -1094,7 +1140,7 @@ def _encoded_slots_markdown(task_dir: Path, slots: Sequence[TaskContextSlot]) ->
     parts: list[str] = []
     if used_dictionary:
         parts.append("## Task Dictionary\n\n" + "\n".join(f"- `{item.token}` = {item.value}" for item in used_dictionary))
-    parts.append(_slots_markdown_cards(encoded_slots))
+    parts.append(_slots_markdown_cards(encoded_slots) if cards else "\n\n".join(_slot_markdown(slot) for slot in encoded_slots))
     return "\n\n".join(parts).rstrip()
 
 
@@ -1259,6 +1305,11 @@ def _create_schema(connection: sqlite3.Connection) -> None:
     connection.execute(
         "CREATE TABLE IF NOT EXISTS task_context_slots ("
         "category TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS task_memory_consolidation ("
+        "singleton INTEGER PRIMARY KEY CHECK(singleton = 1), id TEXT NOT NULL, reason TEXT NOT NULL, "
+        "source_revision TEXT NOT NULL, destination_revision TEXT NOT NULL)"
     )
     connection.execute(
         "CREATE TABLE IF NOT EXISTS context_entries ("
@@ -1805,11 +1856,21 @@ def _int_mapping_value(settings: Mapping[str, object], key: str, default: int, m
     return max(minimum, min(maximum, value))
 
 
-def token_count(text: str) -> int:
-    encoding = _tokenizer_encoding()
+def token_count(text: str, *, fixed: bool = False) -> int:
+    encoding = _budget_tokenizer_encoding() if fixed else _tokenizer_encoding()
     if encoding is None:
-        return _rough_token_count(text)
-    return len(encoding.encode(text))
+        # UTF-8 byte length bounds byte-pair token counts conservatively.
+        return len(text.encode("utf-8")) if fixed else _rough_token_count(text)
+    return len(encoding.encode_ordinary(text) if fixed else encoding.encode(text))
+
+
+@cache
+def _budget_tokenizer_encoding() -> Any | None:
+    try:
+        import tiktoken
+        return tiktoken.get_encoding(TOKENIZER_ENCODING)
+    except Exception:
+        return None
 
 
 def _tokenizer_encoding() -> Any | None:
@@ -1936,7 +1997,7 @@ def _validate_slot_category(value: str) -> str:
     return _validate_choice(value, SLOT_CATEGORIES, "category")
 
 
-def _normalized_slot_categories(values: Iterable[str]) -> tuple[str, ...]:
+def normalize_slot_categories(values: Iterable[str]) -> tuple[str, ...]:
     return tuple(_unique(_validate_slot_category(value) for value in values if value.strip()))
 
 
@@ -1974,12 +2035,32 @@ def migrate_command(args: argparse.Namespace) -> int:
 
 
 def query_command(args: argparse.Namespace) -> int:
-    categories = _split_csv(args.category) + _split_csv(args.cats)
-    slots = load_slots(args.task, categories)
-    if args.include_offsets:
+    categories = normalize_slot_categories(_split_csv(args.category) + _split_csv(args.cats))
+    from .memory import MEMORY_INSTRUCTIONS, memory_snapshot, slot_page
+
+    slots, status = memory_snapshot(args.task)
+    if args.start and not args.expected_memory_revision:
+        raise ValueError("Continuation requires --expected-memory-revision")
+    if args.expected_memory_revision is not None and args.expected_memory_revision != status["revision"]:
+        raise ValueError("Memory snapshot changed; restart reading all slots")
+    if categories:
+        slots = [slot for slot in slots if slot.category in categories]
+    if args.format == "agent":
+        print(MEMORY_INSTRUCTIONS + "\n" + json.dumps(status, ensure_ascii=False))
+    if args.max_chars is not None:
+        if args.format != "json" or len(categories) != 1 or args.include_offsets:
+            raise ValueError("Paged memory requires one category, format=json, and no offsets")
+        items = [slot_page(slot, args.start, args.max_chars, args.expected_revision) for slot in slots]
+        print(json.dumps({"memory": status, "slots": items}, ensure_ascii=False))
+        return 0
+    if args.start or args.expected_revision:
+        raise ValueError("--start and --expected-revision require --max-chars")
+    if args.include_memory or args.include_offsets:
         if args.format != "json":
-            raise ValueError("--include-offsets requires --format json")
-        rendered = json.dumps([slot.to_json(include_offsets=True) for slot in slots], ensure_ascii=False, indent=2)
+            raise ValueError("--include-memory and --include-offsets require --format json")
+        items = [slot.to_json(include_offsets=args.include_offsets) for slot in slots]
+        rendered = json.dumps({"memory": status, "slots": items} if args.include_memory else items,
+                              ensure_ascii=False, indent=2)
     else:
         rendered = render_slots(slots, format_name=args.format, task_dir=args.task)
     if rendered:
@@ -1990,7 +2071,7 @@ def query_command(args: argparse.Namespace) -> int:
 def slot_command(args: argparse.Namespace) -> int:
     if args.operation in {"append", "replace_text"} and args.content is None:
         raise ValueError("Partial slot updates require --content")
-    slot = set_slot(
+    slot, state = edit_memory_slot(
         args.task,
         args.category,
         args.content or "",
@@ -2000,13 +2081,31 @@ def slot_command(args: argparse.Namespace) -> int:
         old_text=args.old_text,
         edits=json.loads(args.edits) if args.edits is not None else None,
         expected_revision=args.expected_revision,
+        expected_memory_revision=args.expected_memory_revision,
     )
-    if args.format is None and args.operation != "replace":
-        print(f"task-context: updated {slot.category} at {slot.updated_at}")
-        if args.operation == "replace_ranges":
-            print(f"revision: {slot.revision}")
+    if args.format is None:
+        from .memory import SLOT_BUDGETS, memory_token_count
+        print(json.dumps({"status": "consolidation_required" if slot.category == "working-memory" and state["mode"] == "consolidation_required" else "ok",
+                          "accepted": True, "slot": slot.category, "revision": slot.revision,
+                          "used": memory_token_count(slot.content), "budget": SLOT_BUDGETS[slot.category],
+                          "memory_revision": state["revision"]}))
+    elif args.format == "json":
+        print(json.dumps([{**slot.to_json(), "memory_revision": state["revision"], "memory": state}],
+                         ensure_ascii=False, indent=2))
     else:
-        print(render_slots([slot], format_name=args.format or "markdown", task_dir=args.task))
+        print(json.dumps({"memory": state}, ensure_ascii=False))
+        print(render_slots([slot], format_name=args.format, task_dir=args.task))
+    return 0
+
+
+def memory_command(args: argparse.Namespace) -> int:
+    from .memory import finish_consolidation, memory_status
+
+    if args.command_name == "finish-consolidation":
+        status = finish_consolidation(args.task, args.expected_revision, discard_reason=args.discard_reason)
+    else:
+        status = memory_status(args.task, begin=args.command_name == "begin-consolidation")
+    print(json.dumps(status, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -2149,7 +2248,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     query_parser.add_argument("--cats", action="append", default=[], help="Comma-separated category list.")
     query_parser.add_argument("--format", choices=("text", "markdown", "json", "agent"), default="text")
     query_parser.add_argument("--include-offsets", action="store_true", help="Include raw character offsets for each line in JSON.")
+    query_parser.add_argument("--include-memory", action="store_true", help="Include memory state and snapshot revision alongside JSON slots.")
+    query_parser.add_argument("--max-chars", type=int, help="Page size for one raw JSON slot.")
+    query_parser.add_argument("--start", type=int, default=0)
+    query_parser.add_argument("--expected-revision", help="Revision from the previous page.")
+    query_parser.add_argument("--expected-memory-revision", help="Memory revision from the first category or page.")
     query_parser.set_defaults(func=query_command)
+
+    for command in ("memory-status", "begin-consolidation", "finish-consolidation"):
+        memory_parser = subparsers.add_parser(command)
+        memory_parser.add_argument("--task", type=Path, required=True)
+        if command == "finish-consolidation":
+            memory_parser.add_argument("--expected-revision", required=True)
+            memory_parser.add_argument("--discard-reason", default="")
+        memory_parser.set_defaults(func=memory_command)
 
     slot_parser = subparsers.add_parser("slot", help="Create, replace, or edit one current task context slot.")
     slot_parser.add_argument("--task", type=Path, required=True)
@@ -2159,6 +2271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     slot_parser.add_argument("--old-text", help="Exact unique fragment to replace with --content.")
     slot_parser.add_argument("--edits", help="JSON array of start, end, content range edits.")
     slot_parser.add_argument("--expected-revision", help="Revision from the current slot's JSON query.")
+    slot_parser.add_argument("--expected-memory-revision", help="Required for consolidated slots; latest memory revision.")
     slot_parser.add_argument("--updated-at")
     slot_parser.add_argument(
         "--compile-dictionary",

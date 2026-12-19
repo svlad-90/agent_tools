@@ -129,11 +129,13 @@ def test_workspace_mcp_lists_agent_search_tools(tmp_path: Path) -> None:
         "task_actions_update",
         "task_actualize",
         "task_context_add_entry",
+        "task_context_begin_consolidation",
         "task_context_compact",
         "task_context_compile_dictionary",
         "task_context_dictionary",
         "task_context_edit_entries",
         "task_context_edit_slot",
+        "task_context_finish_consolidation",
         "task_context_migrate_legacy",
         "task_context_query",
         "workspace_validate",
@@ -655,11 +657,13 @@ with tempfile.TemporaryDirectory() as workspace_text:
         "task_actions_update",
         "task_actualize",
         "task_context_add_entry",
+        "task_context_begin_consolidation",
         "task_context_compact",
         "task_context_compile_dictionary",
         "task_context_dictionary",
         "task_context_edit_entries",
         "task_context_edit_slot",
+        "task_context_finish_consolidation",
         "task_context_migrate_legacy",
         "task_context_query",
         "workspace_validate",
@@ -2073,6 +2077,7 @@ def test_workspace_mcp_task_context_slot_and_journal_flow(tmp_path: Path) -> Non
     task_dir = tmp_path / "tasks" / "sample"
     task_dir.mkdir(parents=True)
     server = build_workspace_mcp_server(tmp_path)
+    from agent_tools.tools.task_context.memory import memory_status
 
     slot_response = _mcp_call(
         server,
@@ -2080,13 +2085,15 @@ def test_workspace_mcp_task_context_slot_and_journal_flow(tmp_path: Path) -> Non
         {
             "task": "tasks/sample",
             "category": "goal",
+            "expected_memory_revision": memory_status(task_dir)["revision"],
             "operation": "append",
             "content": "Exercise full task_context MCP.",
             "format": "json",
         },
     )
     assert slot_response["result"]["isError"] is False
-    assert slot_response["result"]["structuredContent"]["slots"][0]["category"] == "goal"
+    assert slot_response["result"]["structuredContent"]["slot"]["category"] == "goal"
+    assert slot_response["result"]["structuredContent"]["slots"][0]["content"] == "Exercise full task_context MCP."
 
     entry_response = _mcp_call(
         server,
@@ -2130,6 +2137,9 @@ def test_workspace_mcp_task_context_slot_and_journal_flow(tmp_path: Path) -> Non
 def test_workspace_mcp_task_context_edit_slot_returns_compact_ack(tmp_path: Path) -> None:
     task_dir = tmp_path / "tasks" / "sample"
     task_dir.mkdir(parents=True)
+    from agent_tools.tools.task_context import set_slot
+    set_slot(task_dir, "goal", "Goal")
+    set_slot(task_dir, "operational-memory", "Current")
     server = build_workspace_mcp_server(tmp_path)
 
     response = _mcp_call(
@@ -2137,7 +2147,7 @@ def test_workspace_mcp_task_context_edit_slot_returns_compact_ack(tmp_path: Path
         "task_context_edit_slot",
         {
             "task": "tasks/sample",
-            "category": "operational-memory",
+            "category": "working-memory",
             "operation": "append",
             "content": "Repeated verbose context entry for dictionary output.",
             "format": "agent",
@@ -2146,10 +2156,10 @@ def test_workspace_mcp_task_context_edit_slot_returns_compact_ack(tmp_path: Path
 
     assert response["result"]["isError"] is False
     text = response["result"]["content"][0]["text"]
-    assert text.startswith("task-context: updated operational-memory at ")
+    assert json.loads(text)["status"] == "ok"
     assert "Repeated verbose context entry" not in text
     assert "## Task Dictionary" not in text
-    assert response["result"]["structuredContent"]["slot"]["category"] == "operational-memory"
+    assert response["result"]["structuredContent"]["slot"] == "working-memory"
 
 
 def test_workspace_mcp_task_context_edit_slot_partial_ack_and_conflict(tmp_path: Path) -> None:
@@ -2164,13 +2174,16 @@ def test_workspace_mcp_task_context_edit_slot_partial_ack_and_conflict(tmp_path:
         {"operation": "append", "content": "New fact."},
         {"operation": "replace_text", "old_text": "Old fact.", "content": "Corrected fact."},
     ):
-        response = _mcp_call(server, "task_context_edit_slot", {**base, **edit})
+        from agent_tools.tools.task_context.memory import memory_status
+        response = _mcp_call(server, "task_context_edit_slot", {**base, **edit,
+                             "expected_memory_revision": memory_status(task_dir)["revision"]})
         result = response["result"]
         assert result["isError"] is False
         assert "Long original context" not in json.dumps(result)
-        assert result["structuredContent"]["slot"]["category"] == "operational-memory"
+        assert result["structuredContent"]["slot"] == "operational-memory"
     conflict = _mcp_call(server, "task_context_edit_slot", {
         **base, "operation": "replace_text", "old_text": "Old fact.", "content": "Bad edit.",
+        "expected_memory_revision": memory_status(task_dir)["revision"],
     })
     assert conflict["result"]["isError"] is True
     (slot,) = load_slots(task_dir, ["operational-memory"])
@@ -2192,14 +2205,15 @@ def test_workspace_mcp_task_context_range_batch_uses_query_revision(tmp_path: Pa
     payload = {
         "task": "tasks/sample", "category": "operational-memory", "operation": "replace_ranges",
         "expected_revision": slot["revision"],
+        "expected_memory_revision": query["result"]["structuredContent"]["memory"]["revision"],
         "edits": [{"start": 3, "end": 7, "content": "new1"}, {"start": 8, "end": 12, "content": "new2"}],
     }
     result = _mcp_call(server, "task_context_edit_slot", payload)["result"]
     assert result["isError"] is False
-    assert "content" not in result["structuredContent"]["slot"]
+    assert "content" not in result["structuredContent"]
     updated = load_slots(task_dir, ["operational-memory"])[0]
     assert updated.content == "А🙂\nnew1\nnew2"
-    assert result["structuredContent"]["slot"]["revision"] == updated.revision
+    assert result["structuredContent"]["revision"] == updated.revision
     assert _mcp_call(server, "task_context_edit_slot", payload)["result"]["isError"] is True
     assert load_slots(task_dir, ["operational-memory"]) == [updated]
 
@@ -2224,6 +2238,7 @@ def test_workspace_mcp_task_context_edit_slot_can_render_updated_slot(tmp_path: 
     task_dir = tmp_path / "tasks" / "sample"
     task_dir.mkdir(parents=True)
     server = build_workspace_mcp_server(tmp_path)
+    from agent_tools.tools.task_context.memory import memory_status
 
     response = _mcp_call(
         server,
@@ -2232,6 +2247,7 @@ def test_workspace_mcp_task_context_edit_slot_can_render_updated_slot(tmp_path: 
             "task": "tasks/sample",
             "category": "goal",
             "operation": "append",
+            "expected_memory_revision": memory_status(task_dir)["revision"],
             "content": "Render this updated slot.",
             "format": "markdown",
             "render": True,
@@ -2248,6 +2264,7 @@ def test_workspace_mcp_task_context_edit_slot_can_compile_dictionary(tmp_path: P
     task_dir = tmp_path / "tasks" / "sample"
     task_dir.mkdir(parents=True)
     server = build_workspace_mcp_server(tmp_path)
+    from agent_tools.tools.task_context.memory import memory_status
     repeated = "drivers/firmware/scmi/scmi.c"
 
     response = _mcp_call(
@@ -2257,6 +2274,7 @@ def test_workspace_mcp_task_context_edit_slot_can_compile_dictionary(tmp_path: P
             "task": "tasks/sample",
             "category": "findings",
             "operation": "append",
+            "expected_memory_revision": memory_status(task_dir)["revision"],
             "content": f"{repeated} starts. {repeated} validates. {repeated} remains active.",
             "format": "agent",
             "render": True,
@@ -2520,3 +2538,33 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+
+
+def test_workspace_mcp_memory_consolidation_and_paged_snapshot(tmp_path: Path) -> None:
+    from agent_tools.tools.task_context import set_slot
+
+    task = tmp_path / "tasks" / "sample"
+    task.mkdir(parents=True)
+    set_slot(task, "goal", "Goal")
+    set_slot(task, "operational-memory", "Current")
+    server = build_workspace_mcp_server(tmp_path)
+    base = {"task": "tasks/sample"}
+    def call(name, **args):
+        return _mcp_call(server, name, {**base, **args})["result"]
+    written = call("task_context_edit_slot", category="working-memory", operation="append", content="abcdef")
+    assert written["structuredContent"]["status"] == "ok"
+    first = call("task_context_query", categories=["working-memory"], format="json", max_chars=3)["structuredContent"]
+    page = first["slots"][0]
+    assert page["content"] == "abc" and page["next_start"] == 3
+    next_page = call("task_context_query", categories=["working-memory"], format="json", max_chars=3,
+                     start=3, expected_revision=page["revision"], expected_memory_revision=first["memory"]["revision"])
+    assert next_page["structuredContent"]["slots"][0]["content"] == "def"
+    begun = call("task_context_begin_consolidation")["structuredContent"]
+    assert call("task_context_query", categories=["goal"], format="json", max_chars=3,
+                expected_memory_revision=first["memory"]["revision"])["isError"]
+    rejected = call("task_context_edit_slot", category="working-memory", operation="append", content="frozen")
+    assert rejected["isError"] and rejected["structuredContent"]["accepted"] is False
+    updated = call("task_context_edit_slot", category="findings", operation="append", content="abcdef",
+                   expected_memory_revision=begun["revision"])["structuredContent"]
+    finished = call("task_context_finish_consolidation", expected_revision=updated["memory_revision"])["structuredContent"]
+    assert finished["mode"] == "normal" and finished["slots"]["working-memory"]["used"] == 0

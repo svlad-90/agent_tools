@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
 
 from agent_tools.tools.task_context import DEFAULT_COMPACT_LIMIT
 from agent_tools.tools.task_context import SEVERITIES, SLOT_CATEGORIES, STATUSES
 from agent_tools.tools.task_context import add_dictionary_terms, add_entry, compact_context, compile_dictionary
-from agent_tools.tools.task_context import edit_entries, load_dictionary, load_slots, migrate_legacy_journal
-from agent_tools.tools.task_context import render_entries, render_slots, set_slot
+from agent_tools.tools.task_context import edit_entries, load_dictionary, migrate_legacy_journal
+from agent_tools.tools.task_context import render_entries, render_slots, edit_memory_slot, normalize_slot_categories
+from agent_tools.tools.task_context.memory import (
+    MEMORY_INSTRUCTIONS, SLOT_BUDGETS, MemoryWriteRejected, finish_consolidation, memory_snapshot, memory_status, memory_token_count, slot_page,
+)
 
 from .registry import JsonObject, McpTool, ToolContext, ToolResult
 from .registry import bool_arg, int_arg, optional_string_arg, resolve_workspace_path, string_arg, string_list_arg
@@ -16,6 +18,24 @@ from .registry import bool_arg, int_arg, optional_string_arg, resolve_workspace_
 
 def task_context_tools() -> list[McpTool]:
     return [
+        McpTool(
+            name="task_context_begin_consolidation",
+            title="Begin Task Memory Consolidation",
+            description="Freeze working-memory for early consolidation; required automatically on overflow.",
+            input_schema={"type": "object", "properties": {"task": _task_property()},
+                          "required": ["task"], "additionalProperties": False},
+            handler=_begin_consolidation,
+        ),
+        McpTool(
+            name="task_context_finish_consolidation",
+            title="Finish Task Memory Consolidation",
+            description="Finish after reviewing all memory, consolidating durable facts and validating budgets. Clears working-memory atomically.",
+            input_schema={"type": "object", "properties": {
+                "task": _task_property(), "expected_revision": {"type": "string", "description": "Latest memory revision from task_context_query."},
+                "discard_reason": {"type": "string", "description": "Explain if all working-memory is obsolete or already reflected."},
+            }, "required": ["task", "expected_revision"], "additionalProperties": False},
+            handler=_finish_consolidation,
+        ),
         McpTool(
             name="task_context_query",
             title="Task Context Query",
@@ -34,7 +54,7 @@ def task_context_tools() -> list[McpTool]:
             title="Task Context Edit Slot",
             description=(
                 "Use instead of manual SQLite writes to update durable task state. "
-                "Updates one current slot in TASK_CONTEXT.sqlite3. Prefer replace_text "
+                "Normally append only to working-memory. During consolidation, edit operational and thematic slots. Prefer replace_text "
                 "to revise obsolete facts in place, or append to add new facts, without "
                 "resending the entire slot. Use replace_ranges for multiple character range edits "
                 "against a single revision. Append also creates a missing slot. "
@@ -112,22 +132,38 @@ def task_context_tools() -> list[McpTool]:
 
 def _task_context_query(context: ToolContext, arguments: JsonObject) -> ToolResult:
     task_dir = _resolve_task_dir(context.workspace, string_arg(arguments, "task"))
-    categories = string_list_arg(arguments, "categories")
+    categories = normalize_slot_categories(string_list_arg(arguments, "categories"))
     include_legacy = bool_arg(arguments, "include_legacy", False)
     format_name = string_arg(arguments, "format", "text")
     include_offsets = bool_arg(arguments, "include_offsets", False)
+    page_size = int_arg(arguments, "max_chars", 0)
+    start = int_arg(arguments, "start", 0)
+    if start < 0 or page_size < 0 or (start and not page_size):
+        raise ValueError("Invalid memory page bounds")
+    if page_size and (format_name != "json" or len(categories) != 1 or include_offsets):
+        raise ValueError("Paged memory requires one category, format=json, and no include_offsets")
     if include_offsets and format_name != "json":
         raise ValueError("include_offsets requires format=json")
 
-    slots = load_slots(task_dir, categories)
-    if not include_legacy:
+    slots, status = memory_snapshot(task_dir)
+    expected_memory_revision = optional_string_arg(arguments, "expected_memory_revision")
+    if start and expected_memory_revision is None:
+        raise ValueError("Continuation requires expected_memory_revision")
+    if expected_memory_revision is not None and expected_memory_revision != status["revision"]:
+        raise ValueError("Memory snapshot changed; restart reading all slots")
+    if categories:
+        slots = [slot for slot in slots if slot.category in categories]
+    if not include_legacy and status["mode"] != "consolidation_required":
         slots = [slot for slot in slots if slot.category != "legacy"]
 
     if format_name == "json":
         items = [slot.to_json(include_offsets=include_offsets) for slot in slots]
-        text = json.dumps(items, ensure_ascii=False, indent=2)
-        return ToolResult(text=text + "\n", structured_content={"slots": items})
-    return ToolResult(text=render_slots(slots, format_name=format_name, task_dir=task_dir) + "\n")
+        if page_size and slots:
+            items = [slot_page(slots[0], start, page_size, optional_string_arg(arguments, "expected_revision"))]
+        payload = {"memory": status, "slots": items}
+        return ToolResult(text=json.dumps(payload, ensure_ascii=False, indent=2) + "\n", structured_content=payload)
+    return ToolResult(text=MEMORY_INSTRUCTIONS + "\n" + json.dumps(status, ensure_ascii=False) + "\n\n"
+                      + render_slots(slots, format_name=format_name, task_dir=task_dir) + "\n")
 
 
 def _task_context_edit_slot(context: ToolContext, arguments: JsonObject) -> ToolResult:
@@ -137,30 +173,54 @@ def _task_context_edit_slot(context: ToolContext, arguments: JsonObject) -> Tool
     task_dir = _resolve_task_dir(context.workspace, string_arg(arguments, "task"))
     if operation in {"append", "replace_text"} and "content" not in arguments:
         raise ValueError("Partial slot updates require content")
-    slot = set_slot(
-        task_dir,
-        string_arg(arguments, "category"),
-        string_arg(arguments, "content", ""),
-        updated_at=optional_string_arg(arguments, "updated_at"),
-        compile_dictionary=bool_arg(arguments, "compile_dictionary", False),
-        operation=operation,
-        old_text=optional_string_arg(arguments, "old_text"),
-        edits=arguments.get("edits"),
-        expected_revision=optional_string_arg(arguments, "expected_revision"),
-    )
-    if bool_arg(arguments, "render", False):
-        return _render_slots_result([slot], string_arg(arguments, "format", "markdown"), task_dir)
-    payload = {"slot": slot.to_json(), "slots": [slot.to_json()]}
-    if string_arg(arguments, "format", "text") == "json":
-        return ToolResult(
-            text=json.dumps(payload["slot"], ensure_ascii=False, sort_keys=True) + "\n",
-            structured_content=payload,
+    try:
+        slot, status = edit_memory_slot(
+            task_dir,
+            string_arg(arguments, "category"),
+            string_arg(arguments, "content", ""),
+            updated_at=optional_string_arg(arguments, "updated_at"),
+            compile_dictionary=bool_arg(arguments, "compile_dictionary", False),
+            operation=operation,
+            old_text=optional_string_arg(arguments, "old_text"),
+            edits=arguments.get("edits"),
+            expected_revision=optional_string_arg(arguments, "expected_revision"),
+            expected_memory_revision=optional_string_arg(arguments, "expected_memory_revision"),
+            workspace=context.workspace,
         )
-    text = f"task-context: updated {slot.category} at {slot.updated_at}\n"
-    metadata = slot.to_json()
-    del metadata["content"]
-    payload = {"slot": metadata, "slots": [metadata]}
-    return ToolResult(text=text, structured_content=payload)
+    except MemoryWriteRejected as exc:
+        return _memory_result(exc.payload)
+    payload = {"status": "ok", "slot": slot.category, "revision": slot.revision,
+               "used": memory_token_count(slot.content), "budget": SLOT_BUDGETS[slot.category],
+               "memory_revision": status["revision"], "accepted": True}
+    if status["mode"] == "consolidation_required" and slot.category == "working-memory":
+        payload.update(status="consolidation_required", accepted=True, instruction=MEMORY_INSTRUCTIONS)
+    render = bool_arg(arguments, "render", False)
+    format_name = string_arg(arguments, "format", "markdown" if render else "text")
+    if format_name == "json" or render:
+        metadata = slot.to_json()
+        payload.update(slot=metadata, slots=[metadata], slot_category=slot.category)
+        if format_name == "json":
+            return _memory_result(payload)
+        body = render_slots([slot], format_name=format_name, task_dir=task_dir)
+        return ToolResult(text=json.dumps({"status": payload["status"], "memory_revision": payload["memory_revision"]},
+                                          ensure_ascii=False) + "\n\n" + body, structured_content=payload)
+    return _memory_result(payload)
+
+
+def _memory_result(payload: dict[str, object]) -> ToolResult:
+    return ToolResult(text=json.dumps(payload, ensure_ascii=False) + "\n", structured_content=payload,
+                      is_error=payload.get("accepted") is False)
+
+
+def _begin_consolidation(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    task_dir = _resolve_task_dir(context.workspace, string_arg(arguments, "task"))
+    return _memory_result(memory_status(task_dir, begin=True))
+
+
+def _finish_consolidation(context: ToolContext, arguments: JsonObject) -> ToolResult:
+    task_dir = _resolve_task_dir(context.workspace, string_arg(arguments, "task"))
+    return _memory_result(finish_consolidation(task_dir, string_arg(arguments, "expected_revision"),
+                                               discard_reason=string_arg(arguments, "discard_reason", ""), workspace=context.workspace))
 
 
 def _task_context_add_entry(context: ToolContext, arguments: JsonObject) -> ToolResult:
@@ -271,16 +331,6 @@ def _task_context_migrate_legacy(context: ToolContext, arguments: JsonObject) ->
     return ToolResult(text=text, structured_content={"migrated": count})
 
 
-def _render_slots_result(slots: list[Any], format_name: str, task_dir: Path) -> ToolResult:
-    if format_name == "json":
-        payload = {"slots": [slot.to_json() for slot in slots]}
-        return ToolResult(
-            text=json.dumps(payload["slots"], ensure_ascii=False, indent=2) + "\n",
-            structured_content=payload,
-        )
-    return ToolResult(text=render_slots(slots, format_name=format_name, task_dir=task_dir) + "\n")
-
-
 def _edit_action(arguments: JsonObject) -> str:
     if bool_arg(arguments, "delete", False):
         return "would delete" if bool_arg(arguments, "dry_run", False) else "deleted"
@@ -366,6 +416,10 @@ def _query_input_schema() -> JsonObject:
                 description="Use agent for compact model context or json for structured consumers.",
             ),
             "include_legacy": {"type": "boolean", "description": "Include migrated legacy slot content. Default omits legacy noise.", "default": False},
+            "max_chars": {"type": "integer", "minimum": 1, "description": "Page size in raw characters for a single JSON slot."},
+            "start": {"type": "integer", "minimum": 0, "description": "Page start from the previous next_start value."},
+            "expected_revision": {"type": "string", "description": "Prior page revision; rejects changes during paged reading."},
+            "expected_memory_revision": {"type": "string", "description": "Memory revision from the first category or page; rejects a mixed snapshot."},
             "include_offsets": {
                 "type": "boolean",
                 "description": "With format=json, include zero-based raw Unicode character offsets of line starts.",
@@ -401,6 +455,7 @@ def _edit_slot_input_schema() -> JsonObject:
                 "type": "string",
                 "description": "Required for replace_ranges: revision from the raw JSON query of this slot.",
             },
+            "expected_memory_revision": {"type": "string", "description": "Required for consolidated slot edits; latest memory revision from query or previous successful edit."},
             "edits": {
                 "type": "array",
                 "minItems": 1,

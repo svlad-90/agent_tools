@@ -2,22 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import sqlite3
 
 from agent_tools.paf_workspace.task_check import check_task
 from agent_tools.paf_workspace.task_check import render_text
 from agent_tools.tools.task_actualize import actualize_task
 from agent_tools.tools.task_context import DATABASE_FILENAME as TASK_CONTEXT_DATABASE_FILE
-from agent_tools.tools.task_context import agent_visible_slots as agent_visible_task_context_slots
-from agent_tools.tools.task_context import filter_entries as filter_task_context_entries
-from agent_tools.tools.task_context import load_entries as load_task_context_entries
-from agent_tools.tools.task_context import load_slots as load_task_context_slots
-from agent_tools.tools.task_context import render_agent_entries as render_agent_context_entries
-from agent_tools.tools.task_context import render_slots as render_task_context_slots
-
-from ...markdown.api import rough_token_count
+from agent_tools.tools.task_context.memory import SLOT_BUDGETS, memory_status
 
 
-TASK_CONTEXT_BUDGET = 8_000
+TASK_CONTEXT_BUDGET = sum(SLOT_BUDGETS.values())
 TASKS_DIR_NAME = "tasks"
 
 
@@ -49,7 +43,7 @@ def discover_tasks(workspace: Path, *, include_context_tokens: bool = True) -> l
             continue
         _actualize_task_for_gui(path, workspace)
         description_tokens = 0
-        context_tokens = _task_context_tokens(path) if has_context and include_context_tokens else 0
+        context_tokens, consolidation_required = _task_context_tokens(path) if has_context and include_context_tokens else (0, False)
         tasks.append(
             TaskSummary(
                 name=path.name,
@@ -58,7 +52,7 @@ def discover_tasks(workspace: Path, *, include_context_tokens: bool = True) -> l
                 has_context=has_context,
                 description_tokens=description_tokens,
                 context_tokens=context_tokens,
-                context_over_budget=context_tokens > TASK_CONTEXT_BUDGET,
+                context_over_budget=consolidation_required,
             )
         )
     return tasks
@@ -96,27 +90,9 @@ def _candidate_task_dirs(workspace: Path) -> list[Path]:
     ]
 
 
-def _task_context_tokens(task_path: Path) -> int:
-    return max(_slot_context_tokens(task_path), _legacy_active_context_tokens(task_path))
-
-
-def _slot_context_tokens(task_path: Path) -> int:
+def _task_context_tokens(task_path: Path) -> tuple[int, bool]:
     try:
-        slots = agent_visible_task_context_slots(load_task_context_slots(task_path))
-    except (OSError, ValueError):
-        return 0
-    if not slots:
-        return 0
-    return rough_token_count(render_task_context_slots(slots, format_name="agent", task_dir=task_path))
-
-
-def _legacy_active_context_tokens(task_path: Path) -> int:
-    try:
-        entries = filter_task_context_entries(
-            load_task_context_entries(task_path),
-            severity="mid..critical",
-            statuses=("active",),
-        )
-    except (OSError, ValueError):
-        return 0
-    return rough_token_count(render_agent_context_entries(task_path, entries, format_name="markdown"))
+        status = memory_status(task_path)
+    except (OSError, ValueError, sqlite3.DatabaseError):
+        return 0, True
+    return sum(value["used"] for value in status["slots"].values()), status["mode"] == "consolidation_required"

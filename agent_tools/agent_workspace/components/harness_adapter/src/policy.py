@@ -29,6 +29,7 @@ from agent_tools.tools.task_context import database_path
 from agent_tools.tools.task_context import ensure_database
 from agent_tools.tools.task_context import load_slots
 from agent_tools.tools.task_context import render_slots
+from agent_tools.tools.task_context.memory import MEMORY_INSTRUCTIONS, memory_snapshot, memory_token_count
 
 from ._compat import StrEnum
 from .limited_bash import limited_bash_shell_command
@@ -152,7 +153,6 @@ _REPO_REGISTRY_WARNING = (
 _DEBUG_EVENT_FILE = ".agent-workspace-harness-debug.jsonl"
 _DEBUG_EVENT_LIMIT = 1000
 _DEBUG_EVENT_TAIL_BLOCK_SIZE = 64 * 1024
-_POST_COMPACT_CONTEXT_LIMIT = 12000
 
 
 def subscribe_harness_status(callback: StatusCallback) -> HarnessStatusSubscription:
@@ -296,9 +296,9 @@ def handle_adapter_event(
         source = _request_source(request)
         if source in {"clear", "compact"}:
             _emit(task_dir, agent_type, request.session_id, HarnessStatusEvent.COMPACT_FINISHED, AGENT_TOOL_MARKER, "Context injected after compact.", hook_event=event, outcome="injected")
-            return _post_compact_message(task_dir)
+            return _post_compact_message(task_dir, agent_type)
         _emit(task_dir, agent_type, request.session_id, HarnessStatusEvent.SESSION_STARTED, "●", "Context injected at session start.", hook_event=event, outcome="injected")
-        return _session_start_message(task_dir)
+        return _session_start_message(task_dir, agent_type)
     if event is AgentHookEvent.SESSION_END:
         _update_adapter_state(task_dir, agent_type, request.session_id, last_event=event.value, session_active=False)
         _emit(task_dir, agent_type, request.session_id, HarnessStatusEvent.SESSION_ENDED, "■", "Session ended.", hook_event=event, outcome="done")
@@ -370,6 +370,9 @@ def _handle_stop(
     _update_adapter_state(task_dir, agent_type, session_id, last_event=AgentHookEvent.STOP.value)
     checks = check_task(task_dir, workspace=_workspace_for_task(task_dir))
     failures = [check for check in checks if check.status == "FAIL"]
+    if any(check.code == "task-context-consolidation" for check in failures):
+        return format_stop_block("Stop blocked. Task memory consolidation required. " + MEMORY_INSTRUCTIONS
+                                 + "\n\n" + render_text(task_dir, failures, errors_only=True))
     if failures:
         _emit(task_dir, agent_type, session_id, HarnessStatusEvent.TASK_CHECK_FAILED, "⛔", "task_check failed.", hook_event=AgentHookEvent.STOP, outcome="blocked")
         return format_stop_block(
@@ -387,8 +390,7 @@ def _handle_stop(
         _emit(task_dir, agent_type, session_id, HarnessStatusEvent.JOURNAL_REQUIRED, "🧾", "Task context update required.", hook_event=AgentHookEvent.STOP, outcome="blocked")
         return format_stop_block(
             "Stop blocked. Update current task context slots before ending the response. "
-            "Write durable current state into operational-memory, findings, validation, decisions, "
-            "or blocker-risk as appropriate, then try to stop again."
+            "Append durable current state to working-memory, then try to stop again."
         )
 
     registry_validation = validate_repo_registry(task_dir, workspace=_workspace_for_task(task_dir))
@@ -487,37 +489,44 @@ def _handle_pre_compact(
     return None
 
 
-def _session_start_message(task_dir: Path) -> str:
-    header = (
-        "Agent Workspace session started. Task state source is TASK_CONTEXT.sqlite3 slots. "
-        "Use task_context query when task context is needed; hook adapter gates Stop and records PreCompact checkpoints. "
-        f"Task directory: {task_dir}"
-    )
-    system_prompt = _workspace_system_prompt_message()
-    if not system_prompt:
-        return header
-    return f"{header}\n\n{system_prompt}"
+def _session_start_message(task_dir: Path, agent_type: AgentType = AgentType.CODEX) -> str:
+    return _memory_message(task_dir, agent_type, "Agent Workspace session started.")
 
 
-def _post_compact_message(task_dir: Path) -> str:
-    rendered = render_slots(
-        agent_visible_slots(load_slots(task_dir)),
-        format_name="agent",
-        task_dir=task_dir,
-    ).strip()
-    header = (
-        "Compaction completed. Current task state from TASK_CONTEXT.sqlite3 is injected below. "
-        "Treat these slots as source of truth; if a detail is missing or truncated, query TASK_CONTEXT.sqlite3. "
-        f"Task directory: {task_dir}"
-    )
-    if not rendered:
-        body = "No task context slots are present."
-    else:
-        body = _truncate_post_compact_context(rendered)
+def _post_compact_message(task_dir: Path, agent_type: AgentType = AgentType.CODEX) -> str:
+    return _memory_message(task_dir, agent_type, "Compaction completed.")
+
+
+def _memory_message(task_dir: Path, agent_type: AgentType, event: str) -> str:
+    slots, status = memory_snapshot(task_dir)
+    if status["mode"] == "normal":
+        slots = agent_visible_slots(slots)
+    header = (f"{event} Task state source is TASK_CONTEXT.sqlite3 slots. Task directory: {task_dir}\n"
+              f"{MEMORY_INSTRUCTIONS}\nMemory mode: {status['mode']}.\n")
     system_prompt = _workspace_system_prompt_message()
-    if not system_prompt:
-        return f"{header}\n\n{body}"
-    return f"{header}\n\n{system_prompt}\n\n{body}"
+    prefix = f"{header}\n{system_prompt}\n\n"
+    rendered = render_slots(slots, format_name="prompt", task_dir=task_dir)
+    full = prefix + rendered
+    # Hook transports impose independent limits. Send an explicit complete-read instruction if needed.
+    def fits(text: str) -> bool:
+        if agent_type == AgentType.CODEX:
+            return memory_token_count(text) <= 32000
+        return len(text) <= 9500
+
+    if not fits(full):
+        categories = ", ".join(slot.category for slot in slots)
+        fallback = ("Full memory exceeds the hook transport budget. Before task work, call "
+                "task_context_query for every listed category using format=json, max_chars=4000. "
+                "Use expected_memory_revision from the first page for all later categories and pages. "
+                "Follow next_start using start and expected_revision until each slot is fully read. "
+                "If memory revision changes, restart the full read. "
+                f"Include legacy if listed. Categories: {categories}. No slot content was injected. "
+                "If MCP is unavailable, use task_context query --task <task-dir> --category <category> "
+                "--format json --max-chars 1000 with --start, --expected-revision and --expected-memory-revision for subsequent pages.")
+        if fits(prefix + fallback):
+            return prefix + fallback
+        return header + "The configured system prompt exceeds the hook transport budget; retrieve workspace settings.\n" + fallback
+    return full
 
 
 def _workspace_system_prompt_message() -> str:
@@ -542,16 +551,6 @@ def _workspace_system_prompt_model(settings: dict[str, Any], model_prompts: dict
     if isinstance(value, str) and value.strip() in model_prompts:
         return value.strip()
     return ""
-
-
-def _truncate_post_compact_context(text: str) -> str:
-    if len(text) <= _POST_COMPACT_CONTEXT_LIMIT:
-        return text
-    omitted = len(text) - _POST_COMPACT_CONTEXT_LIMIT
-    return (
-        text[:_POST_COMPACT_CONTEXT_LIMIT].rstrip()
-        + f"\n\n[Task context snapshot truncated by {omitted} characters; query TASK_CONTEXT.sqlite3 for full state.]"
-    )
 
 
 def _resolve_task_dir(request: _HookRequest) -> Path | None:

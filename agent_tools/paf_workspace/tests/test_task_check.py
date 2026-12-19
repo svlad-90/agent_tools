@@ -253,7 +253,11 @@ def test_non_empty_legacy_task_context_slot_is_failure(tmp_path: Path) -> None:
     initialize_task_layout(task_dir, workspace=tmp_path)
     set_slot(task_dir, "goal", "Goal.")
     set_slot(task_dir, "operational-memory", "Current: ready.")
-    set_slot(task_dir, "legacy", "Old imported context.")
+    from agent_tools.lib.database import connect_task_database
+
+    with connect_task_database(task_dir) as connection:
+        connection.execute("INSERT INTO task_context_slots VALUES (?, ?, ?)",
+                           ("legacy", "Old imported context.", "2025-01-01T00:00:00+00:00"))
 
     checks = check_task(task_dir, workspace=tmp_path)
 
@@ -335,7 +339,11 @@ def test_oversized_task_context_slots_are_failure(tmp_path: Path) -> None:
     task_dir = tmp_path / "tasks" / "sample-task"
     initialize_task_layout(task_dir, workspace=tmp_path)
     set_slot(task_dir, "goal", "Goal.")
-    set_slot(task_dir, "operational-memory", "word " * 30_000)
+    from agent_tools.lib.database import connect_task_database
+
+    with connect_task_database(task_dir) as connection:
+        connection.execute("INSERT INTO task_context_slots VALUES (?, ?, ?)",
+                           ("operational-memory", "word " * 30_000, "2025-01-01T00:00:00+00:00"))
 
     checks = check_task(task_dir, workspace=tmp_path)
 

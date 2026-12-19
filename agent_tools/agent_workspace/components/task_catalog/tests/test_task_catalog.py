@@ -24,17 +24,17 @@ def test_discover_tasks_reports_description_context_and_budget(tmp_path: Path) -
     assert tasks[0].context_over_budget
 
 
-def test_discover_tasks_ignores_legacy_slot_for_context_budget(tmp_path: Path) -> None:
+def test_discover_tasks_flags_legacy_slot_for_consolidation(tmp_path: Path) -> None:
     task = tmp_path / "tasks" / "sample-task"
     task.mkdir(parents=True)
+    (task / "TASK_CONTEXT.md").write_text("Old imported context.")
     set_slot(task, "goal", "Goal.")
     set_slot(task, "operational-memory", "Current.")
-    set_slot(task, "legacy", "word " * (TASK_CONTEXT_BUDGET + 1))
 
     tasks = discover_tasks(tmp_path)
 
     assert len(tasks) == 1
-    assert not tasks[0].context_over_budget
+    assert tasks[0].context_over_budget
 
 
 def test_discover_tasks_can_skip_context_token_budget(

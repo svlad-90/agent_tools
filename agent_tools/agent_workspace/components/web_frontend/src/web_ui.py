@@ -304,7 +304,7 @@ async function loadSnapshot() {
   const data = await getJson(`/api/tasks/${encodeURIComponent(selectedTask)}?${contextQuery()}`);
   text("taskTitle", data.task.name);
   text("description", data.description);
-  renderContext(data.context.markdown || "-");
+  renderContext([data.context.memory_summary, data.context.markdown || "-"].filter(Boolean).join("\\n\\n"));
   text("taskCheck", data.task_check || "-");
   renderActions(data.actions.actions || [], data.actions.errors || []);
   renderAiDebug(data.ai_debug || []);

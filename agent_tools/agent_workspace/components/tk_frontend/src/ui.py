@@ -21,7 +21,6 @@ from tkinter import font as tkfont
 from tkinter import messagebox
 from tkinter import ttk
 
-from ...task_catalog.api import TASK_CONTEXT_BUDGET
 from ...agent_status.api import AGENT_RUNNING_SPINNER_FRAMES
 from ...agent_status.api import agent_output_state_update
 from ...agent_status.api import agent_status_tooltip_text
@@ -475,7 +474,7 @@ class AgentWorkspace:
             if not task.has_context:
                 flags.append("missing context db")
             if task.context_over_budget:
-                flags.append(f"context > {TASK_CONTEXT_BUDGET}")
+                flags.append("memory consolidation required")
             details = f"context {task.context_tokens}"
             if flags:
                 details = f"{details}, {', '.join(flags)}"

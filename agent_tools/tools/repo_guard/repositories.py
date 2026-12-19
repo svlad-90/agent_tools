@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -50,7 +51,8 @@ def add_repository(
     if root != repo:
         raise ValueError(f"{repo}: path is inside git repo {root}, but is not the repo root")
 
-    entries = repo_registry_entry_objects(_repo_registry_content(task_dir))
+    previous = _repo_registry_content(task_dir)
+    entries = repo_registry_entry_objects(previous)
     new_path = _display_path(repo, workspace)
     role = role.strip()
     updated = False
@@ -64,7 +66,8 @@ def add_repository(
             result.append(entry)
     if not updated:
         result.append(RepoRegistryEntry(path=new_path, role=role))
-    set_slot(task_dir, REPO_REGISTRY_SLOT_CATEGORY, render_repo_registry(result))
+    set_slot(task_dir, REPO_REGISTRY_SLOT_CATEGORY, render_repo_registry(result),
+             expected_revision=hashlib.sha256(previous.encode("utf-8")).hexdigest())
     return result
 
 
@@ -72,7 +75,8 @@ def remove_repository(task_dir: Path, *, workspace: Path, repo: Path) -> list[Re
     task_dir = task_dir.resolve()
     workspace = workspace.resolve()
     repo = _resolved_entry_path(str(repo.expanduser()), workspace)
-    entries = repo_registry_entry_objects(_repo_registry_content(task_dir))
+    previous = _repo_registry_content(task_dir)
+    entries = repo_registry_entry_objects(previous)
     result: list[RepoRegistryEntry] = []
     removed = False
     for entry in entries:
@@ -82,15 +86,17 @@ def remove_repository(task_dir: Path, *, workspace: Path, repo: Path) -> list[Re
         result.append(entry)
     if not removed:
         raise ValueError(f"{repo}: repository is not registered")
-    set_slot(task_dir, REPO_REGISTRY_SLOT_CATEGORY, render_repo_registry(result))
+    set_slot(task_dir, REPO_REGISTRY_SLOT_CATEGORY, render_repo_registry(result),
+             expected_revision=hashlib.sha256(previous.encode("utf-8")).hexdigest())
     return result
 
 
 def repo_registry_paths(task_dir: Path, *, workspace: Path) -> list[Path]:
-    slots = load_slots(task_dir, (REPO_REGISTRY_SLOT_CATEGORY,))
-    if not slots or not slots[0].content.strip():
-        return []
-    entries = repo_registry_entries(slots[0].content)
+    return _repo_registry_paths_from_content(_repo_registry_content(task_dir), workspace=workspace)
+
+
+def _repo_registry_paths_from_content(content: str, *, workspace: Path) -> list[Path]:
+    entries = repo_registry_entries(content)
     paths: list[Path] = []
     seen: set[Path] = set()
     for entry in entries:
@@ -123,8 +129,12 @@ def render_repo_registry(entries: list[RepoRegistryEntry]) -> str:
 
 
 def validate_repo_registry(task_dir: Path, *, workspace: Path) -> RepoRegistryValidation:
+    return validate_repo_registry_content(_repo_registry_content(task_dir), workspace=workspace)
+
+
+def validate_repo_registry_content(content: str, *, workspace: Path) -> RepoRegistryValidation:
     try:
-        paths = repo_registry_paths(task_dir, workspace=workspace)
+        paths = _repo_registry_paths_from_content(content, workspace=workspace)
     except ValueError as error:
         return RepoRegistryValidation((), (str(error),))
 

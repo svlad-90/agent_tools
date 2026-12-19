@@ -31,10 +31,14 @@ jobs:
       - name: Prepare CI task context
         run: |
           mkdir -p tasks/ci-agent-workspace-tests
-          python3 -m agent_tools.tools.task_context slot \
-            --task tasks/ci-agent-workspace-tests \
-            --category goal \
-            --content "Run Agent Workspace component tests in CI."
+          python3 - <<'PY'
+          from pathlib import Path
+          from agent_tools.tools.task_context import set_slot
+
+          task = Path("tasks/ci-agent-workspace-tests")
+          set_slot(task, "goal", "Run Agent Workspace component tests in CI.")
+          set_slot(task, "operational-memory", "CI component validation pending.")
+          PY
 
       - name: Run Agent Workspace component tests
         env:

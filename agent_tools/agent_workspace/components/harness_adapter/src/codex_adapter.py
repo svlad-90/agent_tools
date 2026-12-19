@@ -157,7 +157,8 @@ def clear_subscriptions() -> None:
 
 def codex_harness_config(command: str) -> dict[str, list[dict[str, Any]]]:
     return {
-        event.value: [{"hooks": [{"type": "command", "command": command}]}]
+        event.value: [{"hooks": [{"type": "command", "command": command,
+                                  **({"additionalContextLimit": 0} if event is CodexHookEvent.SESSION_START else {})}]}]
         for event in CodexHookEvent
         if event is not CodexHookEvent.ALL
     }

@@ -36,7 +36,10 @@ Every task lives under `tasks/<task-name>/`:
 - `TASK_CONTEXT.sqlite3` - transactional structured task context and the only
   current task context source. It stores singleton slots: `goal`, `env`,
   `decisions`, `findings`, `validation`, `blocker-risk`,
-  `operational-memory`, `user-preference`, and `legacy`.
+  `operational-memory`, `working-memory`, `user-preference`, `repo-registry`,
+  and `legacy`.
+- `context/` - durable topic-specific Markdown documents linked from task memory.
+  Use this directory for details that cannot fit consolidated slots.
 - `dev/` - repositories, reproducers, workspaces, build files, and other
   development inputs for the task.
 - `Dockerfile/` - task-specific Dockerfiles, container build context files,
