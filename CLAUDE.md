@@ -33,8 +33,11 @@ These rules apply to every repository under the workspace root.
    pushing so the user can stop or correct the push.
 
    When an AI agent was used to write code for a commit, include an
-   `Assisted-by` trailer after the other contribution trailers unless the
-   user explicitly asks to omit it for that commit or repository:
+   `Assisted-by` trailer immediately before the contributing human's
+   `Signed-off-by`, unless the user explicitly asks to omit attribution
+   for that commit or repository. Keep earlier sign-offs in chronological
+   order. Leave attribution at the end of an unsigned draft until the
+   human signs it:
 
    ```text
    Assisted-by: Codex:gpt-5 <specialized-tool>
@@ -109,7 +112,8 @@ These rules apply to every repository under the workspace root.
    The installed hook also checks the commit messages being pushed. It rejects
    pushed commits with lines longer than 72 columns, missing `Signed-off-by`
    trailers, and, for Zephyr repositories, missing Zephyr-format
-   `Assisted-by` trailers.
+   `Assisted-by` trailers. Each group of consecutive `Assisted-by` lines
+   must be followed immediately by a `Signed-off-by` trailer.
 
    If the build cannot be run or fails, do not push unless the user explicitly
    overrides this rule after being told the exact command and failure or

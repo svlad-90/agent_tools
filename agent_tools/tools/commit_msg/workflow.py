@@ -13,7 +13,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from agent_tools.tools.commit_msg import compose_commit_message
+from agent_tools.tools.commit_msg import _split_trailers, compose_commit_message
 
 
 WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
@@ -280,16 +280,16 @@ def has_assisted_by(lines: list[str]) -> bool:
     return any(pattern.match(line) for line in lines)
 
 
-def assisted_by_is_last_trailer(lines: list[str]) -> bool:
-    trailer_indexes = [
-        index for index, line in enumerate(lines) if is_trailer_line(line)
-    ]
-    if not trailer_indexes:
-        return True
-    assisted_indexes = [
-        index for index in trailer_indexes if lines[index].startswith("Assisted-by: ")
-    ]
-    return not assisted_indexes or assisted_indexes[-1] == trailer_indexes[-1]
+def assisted_by_precedes_signoff(lines: list[str]) -> bool:
+    pending = False
+    for line in lines:
+        if line.startswith("Assisted-by: "):
+            pending = True
+        elif pending:
+            if not has_trailer([line], "Signed-off-by"):
+                return False
+            pending = False
+    return not pending
 
 
 def pushed_commit_hashes(repo: Path, stdin_text: str) -> list[str]:
@@ -335,8 +335,11 @@ def check_series(repo: Path, rev_range: str, width: int) -> int:
                 failures.append(
                     f"{short_hash}:{line_no}: line is {len(line)} columns: {line}"
                 )
-        if signoff not in lines:
+        _, trailers = _split_trailers(lines)
+        if signoff not in trailers:
             failures.append(f"{short_hash}: missing trailer: {signoff}")
+        if not assisted_by_precedes_signoff(trailers):
+            failures.append(f"{short_hash}: Assisted-by must precede a Signed-off-by trailer directly")
 
     if failures:
         print("\n".join(failures), file=sys.stderr)
@@ -364,15 +367,16 @@ def check_commits(
                 failures.append(
                     f"{short_hash}:{line_no}: line is {len(line)} columns: {line}"
                 )
-        if not has_trailer(lines, "Signed-off-by"):
+        _, trailers = _split_trailers(lines)
+        if not has_trailer(trailers, "Signed-off-by"):
             failures.append(f"{short_hash}: missing Signed-off-by trailer")
-        if require_assisted_by and not has_assisted_by(lines):
+        if require_assisted_by and not has_assisted_by(trailers):
             failures.append(
                 f"{short_hash}: missing Zephyr Assisted-by trailer "
                 "(expected: Assisted-by: Agent:Model [tools])"
             )
-        if not assisted_by_is_last_trailer(lines):
-            failures.append(f"{short_hash}: Assisted-by trailer must be last")
+        if not assisted_by_precedes_signoff(trailers):
+            failures.append(f"{short_hash}: Assisted-by must precede a Signed-off-by trailer directly")
 
     if failures:
         print("\n".join(failures), file=sys.stderr)
