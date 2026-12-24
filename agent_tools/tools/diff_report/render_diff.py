@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
+from difflib import SequenceMatcher
+from itertools import groupby
 
 from .diff_parse import DiffLine, FileDiffMetadata, file_diff_metadata, iter_diff_lines
 from .html_utils import anchor, comment_anchor, esc, format_text, line_anchor
@@ -34,6 +37,7 @@ def render_diff(
         diff_lines = _sort_diff_lines_by_file_order(diff_lines, file_order)
     diff_lines = _coalesce_repeated_file_blocks(diff_lines)
     _validate_inline_comment_targets(diff_lines, comments)
+    intraline = _intraline_changes(diff_lines)
     parts: list[str] = []
     current_file: str | None = None
     table_open = False
@@ -50,7 +54,7 @@ def render_diff(
             parts.append("  </article>\n")
         active_delete_target = None
 
-    for line in diff_lines:
+    for index, line in enumerate(diff_lines):
         if line.kind == "file":
             close_file()
             current_file = line.file_path
@@ -98,6 +102,7 @@ def render_diff(
                     target_classes_for_line(target_range, line_no),
                     old_line=line.old_line,
                     focusable_gutter=focusable_review_gutters,
+                    changed_ranges=intraline.get(index, ()),
                 )
             )
             active_delete_target = active_delete_target_after_line(target_range, line_no)
@@ -122,6 +127,7 @@ def render_diff(
                     old_line=line.old_line,
                     focusable_gutter=focusable_review_gutters,
                     extra_classes=delete_target_classes(active_delete_target),
+                    changed_ranges=intraline.get(index, ()),
                 )
             )
         elif line.kind == "context" and line.old_line is not None and line.new_line is not None:
@@ -324,6 +330,100 @@ def _comment_location(comment: InlineComment) -> str:
     return f"{comment.file_path}:{start}-{end}"
 
 
+# Bound matching work for generated files and large replacements.
+_WORDS = re.compile(r"\w+|[^\w\s]|\s+")
+
+
+def _intraline_changes(lines: list[DiffLine]) -> dict[int, tuple[tuple[int, int], ...]]:
+    changes: dict[int, tuple[tuple[int, int], ...]] = {}
+    for is_change, group in groupby(enumerate(lines), key=lambda item: item[1].kind in {"add", "delete"}):
+        if not is_change:
+            continue
+        block = list(group)
+        deleted = [(index, line.raw[1:]) for index, line in block if line.kind == "delete"]
+        added = [(index, line.raw[1:]) for index, line in block if line.kind == "add"]
+        if not deleted or not added:
+            continue
+        # Compare small replacement blocks exhaustively. For larger equal-sized
+        # blocks, compare corresponding rows only.
+        if len(deleted) * len(added) <= 144:
+            pairs = ((old, new) for old in deleted for new in added)
+        elif len(deleted) == len(added):
+            pairs = zip(deleted, added)
+        else:
+            continue
+        candidates = []
+        for (old_index, old_text), (new_index, new_text) in pairs:
+            if old_text == new_text or min(len(old_text), len(new_text)) < 24:
+                continue
+            if max(len(old_text), len(new_text)) > 4096:
+                continue
+            old_tokens = list(_WORDS.finditer(old_text))
+            new_tokens = list(_WORDS.finditer(new_text))
+            old_words = [token.group() for token in old_tokens]
+            new_words = [token.group() for token in new_tokens]
+            # Strip equal token edges before the potentially quadratic match.
+            # A long paragraph with one edited word then compares only that word.
+            prefix = 0
+            shared_limit = min(len(old_words), len(new_words))
+            while prefix < shared_limit and old_words[prefix] == new_words[prefix]:
+                prefix += 1
+            suffix = 0
+            while suffix < shared_limit - prefix and old_words[-1 - suffix] == new_words[-1 - suffix]:
+                suffix += 1
+            old_middle = old_words[prefix:len(old_words) - suffix]
+            new_middle = new_words[prefix:len(new_words) - suffix]
+            if max(len(old_middle), len(new_middle)) > 256:
+                # Two distant substitutions can surround a large unchanged
+                # middle. Check aligned tokens in linear time in that case.
+                if len(old_middle) != len(new_middle):
+                    continue
+                edits = [i for i, (old, new) in enumerate(zip(old_middle, new_middle)) if old != new]
+                if len(edits) > 2:
+                    continue
+                similarity = 1 - len(edits) / len(old_words)
+                opcodes = [("replace", i, i + 1, i, i + 1) for i in edits]
+            else:
+                matcher = SequenceMatcher(None, old_middle, new_middle, autojunk=False)
+                shared = prefix + suffix
+                middle_size = len(old_middle) + len(new_middle)
+                full_size = len(old_words) + len(new_words)
+                if (2 * shared + matcher.quick_ratio() * middle_size) / full_size < 0.6:
+                    continue
+                similarity = (2 * shared + matcher.ratio() * middle_size) / full_size
+                if similarity < 0.6:
+                    continue
+                opcodes = matcher.get_opcodes()
+            old_ranges = []
+            new_ranges = []
+            for tag, old_start, old_end, new_start, new_end in opcodes:
+                if tag == "equal":
+                    continue
+                if old_start < old_end:
+                    old_ranges.append((old_tokens[prefix + old_start].start() + 1, old_tokens[prefix + old_end - 1].end() + 1))
+                if new_start < new_end:
+                    new_ranges.append((new_tokens[prefix + new_start].start() + 1, new_tokens[prefix + new_end - 1].end() + 1))
+            candidates.append((similarity, old_index, new_index, tuple(old_ranges), tuple(new_ranges)))
+        # Each line belongs to at most one pair. Prefer the most similar pair.
+        for _, old_index, new_index, old_ranges, new_ranges in sorted(candidates, reverse=True):
+            if old_index in changes or new_index in changes:
+                continue
+            changes[old_index] = old_ranges
+            changes[new_index] = new_ranges
+    return changes
+
+
+def _render_code(text: str, changed_ranges: tuple[tuple[int, int], ...]) -> str:
+    parts = []
+    position = 0
+    for start, end in changed_ranges:
+        parts.append(esc(text[position:start]))
+        parts.append(f'<span class="diff-word-change">{esc(text[start:end])}</span>')
+        position = end
+    parts.append(esc(text[position:]))
+    return "".join(parts)
+
+
 def diff_row(
     kind: str,
     old_no: str,
@@ -335,6 +435,7 @@ def diff_row(
     *,
     old_line: int | None = None,
     focusable_gutter: bool = False,
+    changed_ranges: tuple[tuple[int, int], ...] = (),
 ) -> str:
     attrs = ""
     if file_path is not None and (new_line is not None or old_line is not None):
@@ -353,7 +454,7 @@ def diff_row(
     return (
         f'      <tr class="{class_name}" data-diff-kind="{esc(kind)}"{attrs}>'
         f'<td class="num"{gutter}>{esc(old_no)}</td>'
-        f'<td class="num">{esc(new_no)}</td><td class="code">{esc(text)}</td></tr>\n'
+        f'<td class="num">{esc(new_no)}</td><td class="code">{_render_code(text, changed_ranges)}</td></tr>\n'
     )
 
 

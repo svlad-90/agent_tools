@@ -2,11 +2,68 @@ from __future__ import annotations
 
 import unittest
 
+from agent_tools.tools.diff_report.diff_parse import iter_diff_lines
 from agent_tools.tools.diff_report.models import DiffReportError, InlineComment, ReviewComments
-from agent_tools.tools.diff_report.render_diff import diff_row, render_diff
+from agent_tools.tools.diff_report.render_diff import _intraline_changes, diff_row, render_diff
 
 
 class RenderDiffTests(unittest.TestCase):
+    def test_intraline_highlights_similar_replacements_and_preserves_code(self) -> None:
+        diff = """diff --git a/demo b/demo
+--- a/demo
++++ b/demo
+@@ -1,3 +1,3 @@
+-    call_service(alpha, "old", shared_parameter);
+-    completely unrelated deleted text here
++    totally different insertion for another purpose
++    call_service(alpha, "new", shared_parameter);
+     unchanged context
+"""
+        lines = list(iter_diff_lines(diff))
+        changes = _intraline_changes(lines)
+        changed = [(lines[index].raw, ranges) for index, ranges in changes.items()]
+        self.assertEqual(2, len(changed))
+        self.assertEqual(
+            {"old", "new"},
+            {raw[start:end] for raw, ranges in changed for start, end in ranges},
+        )
+        for raw, ranges in changed:
+            row = diff_row("add" if raw.startswith("+") else "del", "", "", raw,
+                           changed_ranges=ranges)
+            self.assertIn('class="diff-word-change"', row)
+            self.assertIn('shared_parameter);', row)
+
+    def test_intraline_highlights_small_edit_in_long_paragraph(self) -> None:
+        prefix = "Long unchanged documentation with words and punctuation. " * 22
+        suffix = " More unchanged text after the edit." * 12
+        for old_word, new_word in (("mirror", "main"), ("", "main"), ("mirror", "")):
+            with self.subTest(old_word=old_word, new_word=new_word):
+                old = prefix + old_word + " endpoint" + suffix
+                new = prefix + new_word + " endpoint" + suffix
+                diff = f"diff --git a/demo b/demo\n--- a/demo\n+++ b/demo\n@@ -1 +1 @@\n-{old}\n+{new}\n"
+                lines = list(iter_diff_lines(diff))
+                changes = _intraline_changes(lines)
+                self.assertEqual(2, len(changes))
+                deleted, added = [
+                    "".join(lines[index].raw[start:end] for start, end in ranges).strip()
+                    for index, ranges in changes.items()
+                ]
+                self.assertEqual((old_word, new_word), (deleted, added))
+
+    def test_intraline_highlights_distant_replacements_in_long_text(self) -> None:
+        middle = " common text, " * 90
+        diff = f"diff --git a/demo b/demo\n@@ -1 +1 @@\n-mirror{middle}old\n+main{middle}new\n"
+        lines = list(iter_diff_lines(diff))
+        changes = _intraline_changes(lines)
+        self.assertEqual(
+            [["mirror", "old"], ["main", "new"]],
+            [[lines[index].raw[start:end] for start, end in ranges] for index, ranges in changes.items()],
+        )
+
+    def test_intraline_escapes_changed_markup(self) -> None:
+        row = diff_row("add", "", "1", "+some <tag> text", changed_ranges=((6, 11),))
+        self.assertIn('<span class="diff-word-change">&lt;tag&gt;</span>', row)
+
     def test_diff_row_escapes_values_and_adds_line_attributes(self) -> None:
         row = diff_row(
             "add",

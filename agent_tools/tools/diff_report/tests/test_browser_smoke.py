@@ -2687,6 +2687,9 @@ window.fetch = async function (url) {
                   const subjectUpdated = Array.from(document.querySelectorAll(".report-note")).some(node => node.textContent.includes("New subject"));
                   const aiCommentUpdated = document.querySelector(".comment-row").textContent.includes("New AI note")
                     && document.querySelector(".comment-row").textContent.includes("New AI body");
+                  const wordHighlight = document.querySelector("tr.add .diff-word-change").textContent === "new"
+                    && document.querySelector("tr.del .diff-word-change").textContent === "old"
+                    && document.querySelector("tr.add .code").textContent === '+call_service(alpha, "new", shared_parameter);';
                   const summaryUpdated = document.querySelector("#summary-section").textContent.includes("new summary line");
                   const storyUpdated = document.querySelector("#story-details-body").textContent.includes("New story details");
                   const openStoryUpdated = initialStoryNote === "Old story details"
@@ -2704,7 +2707,7 @@ window.fetch = async function (url) {
                   document.querySelector("#diagram-modal [data-diagram-close]").click();
                   return {
                     summaryUpdated, storyUpdated, openStoryUpdated, diagramUpdated, logUpdated,
-                    headingUpdated, commitUpdated, subjectUpdated, aiCommentUpdated,
+                    headingUpdated, commitUpdated, subjectUpdated, aiCommentUpdated, wordHighlight,
                     reloadEvents, replacementEvents,
                   };
                 })()""".replace("__FRESH_HTML__", json.dumps(fresh_html)),
@@ -2713,7 +2716,7 @@ window.fetch = async function (url) {
             )
 
         for key in ("summaryUpdated", "storyUpdated", "openStoryUpdated", "diagramUpdated", "logUpdated",
-                    "headingUpdated", "commitUpdated", "subjectUpdated", "aiCommentUpdated"):
+                    "headingUpdated", "commitUpdated", "subjectUpdated", "aiCommentUpdated", "wordHighlight"):
             self.assertTrue(result.get(key), result)
         self.assertEqual(0, result.get("reloadEvents"), result)
         self.assertEqual(1, result.get("replacementEvents"), result)
