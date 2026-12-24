@@ -287,7 +287,7 @@ window.fetch = async function (url, options) {
                     code: "new()", anchor_format: "source-v1",
                     delivery_status: "answered", processing_message_id: null,
                     messages: [{
-                      id: "answer", author: "assistant", body: "Finished while `hidden`.",
+                      id: "answer", author: "assistant", body: "Finished while `hidden`.\n\n|Field|Mask|\n|---|---|\n|Guest ID|`0x0f`|\n\nNext paragraph.",
                       body_html: "<p>Finished while <code>hidden</code>.</p>"
                         + "<table><thead><tr><th>Field</th><th>Mask</th></tr></thead>"
                         + "<tbody><tr><td>Guest ID</td><td><code>0x0f</code></td></tr></tbody></table>"
@@ -301,7 +301,39 @@ window.fetch = async function (url, options) {
                   const table = markdown?.querySelector("table");
                   const header = table?.querySelector("th");
                   const cell = table?.querySelector("td");
+                  const clipboardWrites = [];
+                  Object.defineProperty(navigator, "clipboard", {value: {
+                    writeText: async text => clipboardWrites.push(text),
+                  }});
+                  function copyRange(range, selector) {
+                    const selection = window.getSelection();
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    markdown.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+                    const action = document.querySelector(selector);
+                    if (!action.dispatchEvent(new MouseEvent("mousedown", {bubbles: true, cancelable: true}))) {
+                      action.click();
+                    }
+                    selection.removeAllRanges();
+                  }
+                  const whole = document.createRange();
+                  whole.selectNodeContents(markdown);
+                  copyRange(whole, "[data-copy-markdown-quote-action]");
+                  copyRange(whole, "[data-copy-markdown-action]");
+                  const partial = document.createRange();
+                  partial.selectNodeContents(cell);
+                  copyRange(partial, "[data-copy-markdown-quote-action]");
+                  copyRange(partial, "[data-copy-markdown-action]");
+                  const comment = document.createElement("div");
+                  comment.className = "review-comment";
+                  comment.innerHTML = '<div class="title">Note</div><div class="body">Details</div>';
+                  document.querySelector("article.file").appendChild(comment);
+                  const titleOnly = document.createRange();
+                  titleOnly.selectNodeContents(comment.querySelector(".title"));
+                  copyRange(titleOnly, "[data-copy-markdown-quote-action]");
+                  copyRange(titleOnly, "[data-copy-markdown-action]");
                   return {
+                    clipboardWrites,
                     aborted: window.__handshakeAborted,
                     port: window.agentWorkspaceDiffFeedbackServer?.port,
                     attempts: window.__handshakeAttempts,
@@ -328,6 +360,19 @@ window.fetch = async function (url, options) {
                 await_promise=True,
             )
 
+        self.assertEqual(
+            [
+                "### `app.py`\n\n> Finished while `hidden`.\n>\n> |Field|Mask|\n> |---|---|\n"
+                "> |Guest ID|`0x0f`|\n>\n> Next paragraph.",
+                "Finished while `hidden`.\n\n|Field|Mask|\n|---|---|\n"
+                "|Guest ID|`0x0f`|\n\nNext paragraph.",
+                "### `app.py`\n\n> Guest ID",
+                "Guest ID",
+                "### `app.py`\n\n> **Note**",
+                "**Note**",
+            ],
+            result["clipboardWrites"],
+        )
         self.assertTrue(result["aborted"], result)
         self.assertEqual(8765, result["port"], result)
         self.assertGreaterEqual(result["attempts"], 2, result)
@@ -1066,6 +1111,29 @@ window.fetch = async function (url) {
                     ".review-thread-card.is-current [data-review-action='open-thread-reply']"
                   ).click();
                   const threadReplyInput = document.querySelector(".review-thread-reply-input");
+                  const initialReplyHeight = threadReplyInput.getBoundingClientRect().height;
+                  threadReplyInput.value = Array.from({length: 8}, (_, index) => `Line ${index}`).join("\n");
+                  threadReplyInput.dispatchEvent(new Event("input", {bubbles: true}));
+                  const grownReplyHeight = threadReplyInput.getBoundingClientRect().height;
+                  const replyStyle = getComputedStyle(threadReplyInput);
+                  const replyLineHeight = parseFloat(replyStyle.lineHeight);
+                  const replyPadding = parseFloat(replyStyle.paddingTop) + parseFloat(replyStyle.paddingBottom);
+                  let replyCaretVisible = true;
+                  for (let line = 9; line <= 24; line++) {
+                    threadReplyInput.dispatchEvent(new KeyboardEvent("keydown", {
+                      key: "Enter", shiftKey: true, bubbles: true, cancelable: true,
+                    }));
+                    replyCaretVisible &&= threadReplyInput.selectionStart === threadReplyInput.value.length
+                      && threadReplyInput.scrollHeight - threadReplyInput.scrollTop <= threadReplyInput.clientHeight + 1;
+                  }
+                  const replyScrolledAtCap = replyStyle.overflowY === "auto"
+                    && threadReplyInput.scrollHeight > threadReplyInput.clientHeight
+                    && Math.abs(threadReplyInput.clientHeight - replyPadding - 10 * replyLineHeight) <= 1;
+                  const replyAutoGrew = grownReplyHeight > initialReplyHeight + 4 * replyLineHeight;
+                  threadReplyInput.value = "";
+                  threadReplyInput.dispatchEvent(new Event("input", {bubbles: true}));
+                  const replyShrank = threadReplyInput.getBoundingClientRect().height < grownReplyHeight;
+
                   threadReplyInput.value = "Reply line";
                   threadReplyInput.setSelectionRange(
                     threadReplyInput.value.length, threadReplyInput.value.length
@@ -1221,6 +1289,7 @@ window.fetch = async function (url) {
                     activeThreadStartsExpanded,
                     activeThreadCanCollapse,
                     replyCtrlJPrevented,
+                    replyAutoGrew, replyScrolledAtCap, replyCaretVisible, replyShrank,
                     replyCtrlJInsertedLineBreak,
                     replyShiftEnterPrevented,
                     replyShiftEnterInsertedLineBreak,
@@ -1316,6 +1385,10 @@ window.fetch = async function (url) {
         self.assertTrue(result.get("activeThreadStartsExpanded"), result)
         self.assertTrue(result.get("activeThreadCanCollapse"), result)
         self.assertTrue(result.get("replyCtrlJPrevented"), result)
+        self.assertTrue(result.get("replyAutoGrew"), result)
+        self.assertTrue(result.get("replyScrolledAtCap"), result)
+        self.assertTrue(result.get("replyCaretVisible"), result)
+        self.assertTrue(result.get("replyShrank"), result)
         self.assertTrue(result.get("replyCtrlJInsertedLineBreak"), result)
         self.assertTrue(result.get("replyShiftEnterPrevented"), result)
         self.assertTrue(result.get("replyShiftEnterInsertedLineBreak"), result)
@@ -2502,6 +2575,196 @@ window.fetch = async function (url) {
         self.assertTrue(result.get("navLifecycleRebound"), result)
         self.assertTrue(result.get("firstStreamClosed"), result)
         self.assertTrue(result.get("reconnected"), result)
+
+    def test_report_content_event_refreshes_artifacts_and_story_without_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            diff_path = root / "change.patch"
+            output = root / "tasks" / "sample" / "report" / "diff" / "report.html"
+            diff_path.write_text(
+                "\n".join(
+                    [
+                        "diff --git a/src/demo.py b/src/demo.py",
+                        "--- a/src/demo.py",
+                        "+++ b/src/demo.py",
+                        "@@ -1 +1 @@",
+                        '-call_service(alpha, "old", shared_parameter);',
+                        '+call_service(alpha, "new", shared_parameter);',
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            comments_path = root / "comments.json"
+            log_path = root / "runtime.log"
+            log_path.write_text("old log line\n", encoding="utf-8")
+            comments = _plantuml_export_payload()
+            comments["summary_blocks"].insert(0, {"type": "text", "body": "old summary line"})
+            comments["logs"] = {"runtime": {"title": "Runtime log", "path": str(log_path)}}
+            comments["story"] = [{"title": "Old story step", "body": "Old story details", "diagram": "flow"}]
+            comments["commit"] = {"message": "Old subject\n\nOld commit body"}
+            comments["inline"] = [{"file": "src/demo.py", "line": 1, "title": "Old AI note", "body": "Old AI body"}]
+            comments_path.write_text(json.dumps(comments), encoding="utf-8")
+            generate_report(
+                output_path=output,
+                title="AJAX report refresh browser smoke",
+                diff_file=diff_path,
+                comments_file=comments_path,
+            )
+
+            original_html = output.read_text(encoding="utf-8")
+            comments_path.write_text(
+                comments_path.read_text(encoding="utf-8")
+                .replace("old summary line", "new summary line")
+                .replace("Old subject", "New subject")
+                .replace("Old commit body", "New commit body")
+                .replace("Old AI note", "New AI note")
+                .replace("Old AI body", "New AI body")
+                .replace("Synthetic PlantUML flow", "Updated PlantUML flow")
+                .replace("PlantUML note", "Updated diagram note")
+                .replace("Old story step", "New story step")
+                .replace("Old story details", "New story details"),
+                encoding="utf-8",
+            )
+            log_path.write_text("new log line\n", encoding="utf-8")
+            generate_report(
+                output_path=output,
+                title="Updated report heading",
+                diff_file=diff_path,
+                comments_file=comments_path,
+            )
+            fresh_html = output.read_text(encoding="utf-8")
+            output.write_text(original_html, encoding="utf-8")
+
+            result = _evaluate_in_browser(
+                output,
+                r"""(async () => {
+                  await new Promise(resolve => setTimeout(resolve, 1800));
+                  const sources = [];
+                  class FakeEventSource {
+                    static CLOSED = 2;
+                    constructor(url) {
+                      this.url = String(url);
+                      this.readyState = 1;
+                      this.listeners = new Map();
+                      sources.push(this);
+                    }
+                    addEventListener(name, callback) {
+                      this.listeners.set(name, callback);
+                    }
+                    close() {
+                      this.readyState = FakeEventSource.CLOSED;
+                    }
+                    emit(name) {
+                      this.listeners.get(name)(new Event(name));
+                    }
+                  }
+                  window.EventSource = FakeEventSource;
+                  const freshHtml = __FRESH_HTML__;
+                  let resolveReportContent = null;
+                  const server = {
+                    port: 8765,
+                    data: {
+                      ok: true,
+                      capabilities: [
+                        "review_feedback",
+                        "review_feedback_events",
+                        "review_report_content",
+                      ],
+                    },
+                  };
+                  // An earlier native probe may finish during this mocked swap.
+                  Object.defineProperty(window, "agentWorkspaceDiffFeedbackServer", {
+                    get: () => server,
+                    set: () => {},
+                  });
+                  window.fetch = async function (url) {
+                    if (String(url).endsWith("/api/v1/handshake")) {
+                      return {ok: true, json: async () => server.data};
+                    }
+                    if (String(url).includes("/api/v1/review-threads?")) {
+                      return {
+                        ok: true,
+                        status: 200,
+                        json: async function () { return {threads: []}; },
+                      };
+                    }
+                    if (String(url).includes("/api/v1/review-report-content?")) {
+                      return new Promise(function (resolve) {
+                        resolveReportContent = function () {
+                          resolve({
+                            ok: true,
+                            status: 200,
+                            text: async function () { return freshHtml; },
+                          });
+                        };
+                      });
+                    }
+                    throw new Error(`unexpected fetch: ${url}`);
+                  };
+                  let reloadEvents = 0;
+                  let replacementEvents = 0;
+                  document.addEventListener("agent-workspace-report-reload", function (event) {
+                    reloadEvents += 1;
+                    event.preventDefault();
+                  });
+                  document.addEventListener("agent-workspace-report-content-replaced", function () {
+                    replacementEvents += 1;
+                  });
+                  document.dispatchEvent(new CustomEvent("agent-workspace-feedback-server"));
+                  for (let attempt = 0; attempt < 50 && !sources.length; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  await new Promise(resolve => setTimeout(resolve, 100));
+                  document.querySelector("#story [data-story-index]").click();
+                  const initialStoryNote = document.querySelector(".asset-story-comment-body").textContent;
+                  sources[0].emit("report-content");
+                  for (let attempt = 0; attempt < 50 && !resolveReportContent; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  resolveReportContent();
+                  for (let attempt = 0; attempt < 100 && !replacementEvents; attempt += 1) {
+                    await new Promise(resolve => setTimeout(resolve, 20));
+                  }
+                  await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                  const headingUpdated = document.querySelector("main > header h1").textContent === "Updated report heading";
+                  const commitUpdated = Array.from(document.querySelectorAll(".report-note")).some(node => node.textContent.includes("New commit body"));
+                  const subjectUpdated = Array.from(document.querySelectorAll(".report-note")).some(node => node.textContent.includes("New subject"));
+                  const aiCommentUpdated = document.querySelector(".comment-row").textContent.includes("New AI note")
+                    && document.querySelector(".comment-row").textContent.includes("New AI body");
+                  const wordHighlight = document.querySelector("tr.add .diff-word-change").textContent === "new"
+                    && document.querySelector("tr.del .diff-word-change").textContent === "old"
+                    && document.querySelector("tr.add .code").textContent === '+call_service(alpha, "new", shared_parameter);';
+                  const summaryUpdated = document.querySelector("#summary-section").textContent.includes("new summary line");
+                  const storyUpdated = document.querySelector("#story-details-body").textContent.includes("New story details");
+                  const openStoryUpdated = initialStoryNote === "Old story details"
+                    && document.querySelector(".asset-story-comment-body").textContent === "New story details"
+                    && document.querySelector("#diagram-modal-title").textContent === "Updated PlantUML flow";
+                  document.querySelector("#diagram-modal [data-diagram-close]").click();
+                  document.querySelector("#report-diagrams").open = true;
+                  document.querySelector("#report-diagrams [data-diagram-id]").click();
+                  const diagramUpdated = document.querySelector("#diagram-modal-title").textContent === "Updated PlantUML flow"
+                    && document.querySelector("#diagram-modal-content").textContent.includes("Updated diagram note");
+                  document.querySelector("#diagram-modal [data-diagram-close]").click();
+                  document.querySelector("#report-logs").open = true;
+                  document.querySelector("#report-logs [data-log-id]").click();
+                  const logUpdated = document.querySelector("#diagram-modal-content").textContent.includes("new log line");
+                  document.querySelector("#diagram-modal [data-diagram-close]").click();
+                  return {
+                    summaryUpdated, storyUpdated, openStoryUpdated, diagramUpdated, logUpdated,
+                    headingUpdated, commitUpdated, subjectUpdated, aiCommentUpdated, wordHighlight,
+                    reloadEvents, replacementEvents,
+                  };
+                })()""".replace("__FRESH_HTML__", json.dumps(fresh_html)),
+                await_promise=True,
+                focus_emulation=True,
+            )
+
+        for key in ("summaryUpdated", "storyUpdated", "openStoryUpdated", "diagramUpdated", "logUpdated",
+                    "headingUpdated", "commitUpdated", "subjectUpdated", "aiCommentUpdated", "wordHighlight"):
+            self.assertTrue(result.get(key), result)
+        self.assertEqual(0, result.get("reloadEvents"), result)
+        self.assertEqual(1, result.get("replacementEvents"), result)
 
     def test_incompatible_report_content_falls_back_without_partial_swap(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

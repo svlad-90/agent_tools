@@ -34,6 +34,8 @@ def stylesheet() -> str:
       --row-bg: #fbfbfc;
       --header-bg: #e9edf2;
       --add-bg: #dff2e6;
+      --add-word-bg: #90d9a8;
+      --del-word-bg: #f2a0a9;
       --del-bg: #f9d9de;
       --hunk-bg: #dbeafe;
       --hunk-text: #0969da;
@@ -158,6 +160,8 @@ def stylesheet() -> str:
       --row-bg: #1e1e1e;
       --header-bg: #252526;
       --add-bg: #113311;
+      --add-word-bg: #28663b;
+      --del-word-bg: #87363d;
       --del-bg: #3f1d1d;
       --hunk-bg: #063b49;
       --hunk-text: #79c0ff;
@@ -935,6 +939,8 @@ def stylesheet() -> str:
     .code { white-space: pre-wrap; overflow-wrap: anywhere; padding: 0 10px !important; }
     tr.add .num, tr.add .code { background: var(--add-bg); }
     tr.del .num, tr.del .code { background: var(--del-bg); }
+    tr.add .diff-word-change { background: var(--add-word-bg); }
+    tr.del .diff-word-change { background: var(--del-word-bg); }
     tr.ctx .num, tr.ctx .code { background: var(--row-bg); }
     tr.hunk .num, tr.hunk .code { background: var(--hunk-bg); color: var(--hunk-text); }
     tr.header .num, tr.header .code { background: var(--header-bg); color: var(--muted); font-weight: 700; }

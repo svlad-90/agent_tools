@@ -641,7 +641,7 @@ class Pr139ReportRegressionTests(unittest.TestCase):
 
         self.assertIn('class="to-top-button"', html)
         self.assertIn("data-story-top", html)
-        self.assertIn('const steps = Array.from(document.querySelectorAll("[data-story-index]"));', html)
+        self.assertIn('let steps = Array.from(document.querySelectorAll("[data-story-index]"));', html)
         self.assertIn("if (!steps.length)", html)
         self.assertNotIn('id="story"', html)
 

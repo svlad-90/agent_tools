@@ -114,7 +114,7 @@ def render_html_report(
     parts.append(_render_settings_launcher(" report-settings-launcher"))
     parts.append(_render_to_top_button())
     parts.append(_render_story_nav_toggle_button())
-    if comments.diagrams or comments.logs:
+    if enable_feedback_runtime or comments.diagrams or comments.logs:
         parts.append(_render_diagram_modal(comments))
     parts.append(copy_selection_script())
     parts.append(story_script())

@@ -87,6 +87,7 @@ def theme_script() -> str:
     textScaleRaf = window.requestAnimationFrame(function () {
       textScaleRaf = 0;
       root.style.setProperty("--text-scale", String(nextScale));
+      document.dispatchEvent(new Event("agent-workspace-report-text-scale"));
     });
     if (persist) {
       try {

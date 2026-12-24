@@ -715,7 +715,7 @@ def test_workspace_mcp_commit_msg_formats_title_body_and_trailers(tmp_path: Path
     assert result["isError"] is False
     assert message.startswith("agent_workspace: expose commit messages over MCP\n\n")
     assert "Signed-off-by: Example Author <author@example.com>" in message
-    assert message.rstrip().endswith("Assisted-by: Codex:gpt-5 code-map")
+    assert message.rstrip().endswith("Signed-off-by: Example Author <author@example.com>")
     assert max(len(line) for line in message.splitlines()) <= 72
     assert command_args[:4] == ["git", "-C", str(repo), "commit"]
     assert command_args[4:] == [
@@ -729,8 +729,8 @@ def test_workspace_mcp_commit_msg_formats_title_body_and_trailers(tmp_path: Path
         "-m",
         (
             "Reviewed-by: Example Reviewer <reviewer@example.com>\n"
-            "Signed-off-by: Example Author <author@example.com>\n"
-            "Assisted-by: Codex:gpt-5 code-map"
+            "Assisted-by: Codex:gpt-5 code-map\n"
+            "Signed-off-by: Example Author <author@example.com>"
         ),
     ]
     assert "git -C" in result["structuredContent"]["shell_command"]

@@ -722,18 +722,27 @@ def review_feedback_script() -> str:
     textarea.focus();
   }
 
-  function resizeEditorInput(textarea) {
+  function resizeEditorInput(textarea, minimumRows = 4, maximumRows = 10) {
+    if (!textarea.getClientRects().length) return;
     const style = getComputedStyle(textarea);
     const lineHeight = Number.parseFloat(style.lineHeight) || 23;
     const verticalChrome = Number.parseFloat(style.paddingTop)
       + Number.parseFloat(style.paddingBottom)
       + Number.parseFloat(style.borderTopWidth)
       + Number.parseFloat(style.borderBottomWidth);
-    const minimum = lineHeight * 4 + verticalChrome;
-    const maximum = lineHeight * 10 + verticalChrome;
+    const minimum = lineHeight * minimumRows + verticalChrome;
+    const maximum = lineHeight * maximumRows + verticalChrome;
+    const borders = Number.parseFloat(style.borderTopWidth) + Number.parseFloat(style.borderBottomWidth);
+    const previousScroll = textarea.scrollTop;
     textarea.style.height = "auto";
-    textarea.style.height = `${Math.max(minimum, Math.min(textarea.scrollHeight, maximum))}px`;
-    textarea.style.overflowY = textarea.scrollHeight > maximum ? "auto" : "hidden";
+    textarea.style.overflowY = "hidden";
+    const required = textarea.scrollHeight + borders;
+    textarea.style.height = `${Math.max(minimum, Math.min(required, maximum))}px`;
+    textarea.style.overflowY = required > maximum ? "auto" : "hidden";
+    if (required > maximum) {
+      const caretAtEnd = textarea.selectionStart === textarea.value.length;
+      textarea.scrollTop = caretAtEnd ? textarea.scrollHeight : previousScroll;
+    }
   }
 
   function openSelectionEditor() {
@@ -1195,6 +1204,7 @@ def review_feedback_script() -> str:
     const card = document.createElement("div");
     card.className = `review-thread-card is-${thread.status} is-${positionState}`;
     card.dataset.reviewThreadId = thread.id;
+    card.dataset.reviewFile = thread.file;
     card.id = `review-thread-${thread.id}`;
     card.tabIndex = -1;
     const head = document.createElement("button");
@@ -1219,6 +1229,8 @@ def review_feedback_script() -> str:
     function showMessages() {
       head.setAttribute("aria-expanded", String(expanded));
       card.classList.toggle("is-collapsed", !expanded);
+      const replyInput = card.querySelector(".review-thread-reply-input");
+      if (expanded && replyInput) resizeEditorInput(replyInput, 3);
     }
     head.addEventListener("click", function () {
       expanded = !expanded;
@@ -1400,6 +1412,9 @@ def review_feedback_script() -> str:
         panel.append(threadCard(thread, "outdated"));
       }
       (document.querySelector("main") || document.body).append(panel);
+    }
+    for (const input of document.querySelectorAll(".review-thread-reply-input")) {
+      resizeEditorInput(input, 3);
     }
     overviewEntries.sort(compareThreadOverviewEntries);
     renderThreadOverview(overviewEntries);
@@ -1966,19 +1981,33 @@ def review_feedback_script() -> str:
     }
   }
 
-  function reportFragmentsAreCompatible(nextDocument, selectors) {
-    return selectors.every(function (selector) {
-      return Boolean(document.querySelector(selector))
-        === Boolean(nextDocument.querySelector(selector));
-    });
+  function replaceReportSections(nextDocument, currentFiles) {
+    const selectors = ["header", ".note-section", "#diff-stats", "#summary-section", "#report-diagrams", "#report-logs"];
+    const selector = selectors.map(value => `main > ${value}`).join(", ");
+    const openInventory = new Set(Array.from(document.querySelectorAll("details.asset-inventory[open]"), node => node.id));
+    const before = document.querySelector("main > .story-sentinel, main > #story, main > #review-comments") || currentFiles;
+    for (const node of document.querySelectorAll(selector)) node.remove();
+    for (const node of nextDocument.querySelectorAll(selector)) {
+      const imported = document.importNode(node, true);
+      if (imported.matches("details.asset-inventory")) imported.open = openInventory.has(imported.id);
+      before.before(imported);
+    }
+    for (const id of ["story", "review-comments"]) {
+      const current = document.getElementById(id);
+      const next = nextDocument.getElementById(id);
+      if (current && next) current.replaceWith(document.importNode(next, true));
+      else if (current) current.remove();
+      else if (next) {
+        const anchor = id === "story" ? document.getElementById("review-comments") || currentFiles : currentFiles;
+        anchor.before(document.importNode(next, true));
+      }
+    }
+    document.title = nextDocument.title;
   }
 
-  function replaceOptionalReportFragment(nextDocument, selector) {
-    const current = document.querySelector(selector);
-    const replacement = nextDocument.querySelector(selector);
-    if (current && replacement) {
-      current.replaceWith(document.importNode(replacement, true));
-    }
+  function assetEditorOpen() {
+    return document.body.classList.contains("has-drawio-editor-open")
+      || document.body.classList.contains("has-plantuml-editor-open");
   }
 
   async function swapUpdatedReportContent(server) {
@@ -2024,7 +2053,8 @@ def review_feedback_script() -> str:
       );
       const currentFiles = document.querySelector(".diff-files");
       const nextFiles = nextDocument.querySelector(".diff-files");
-      const optionalSelectors = ["#diff-stats", "#review-comments"];
+      const currentStore = document.querySelector(".diagram-store");
+      const nextStore = nextDocument.querySelector(".diagram-store");
       if (
         !nextToken
         || nextToken.content !== tokenMeta.content
@@ -2033,17 +2063,23 @@ def review_feedback_script() -> str:
         || !nextFiles
         || (nextFiles.querySelector("tr[data-file]")
           && !nextFiles.querySelector("tr[data-file] > .num[data-review-gutter]"))
-        || !reportFragmentsAreCompatible(nextDocument, optionalSelectors)
+        || Boolean(currentStore) !== Boolean(nextStore)
+        || Boolean(document.getElementById("review-comments")) !== Boolean(nextDocument.getElementById("review-comments"))
       ) {
         throw new Error("updated report has an incompatible structure");
+      }
+      if (assetEditorOpen()) {
+        reportReloadPending = true;
+        return;
       }
       interactionController.abort();
       const viewState = captureReportViewState();
       if (!userInteractedDuringFetch && !viewState.focus) {
         viewState.focus = initialFocus;
       }
-      for (const selector of optionalSelectors) {
-        replaceOptionalReportFragment(nextDocument, selector);
+      replaceReportSections(nextDocument, currentFiles);
+      if (currentStore && nextStore) {
+        currentStore.replaceWith(document.importNode(nextStore, true));
       }
       const importedFiles = document.importNode(nextFiles, true);
       setLineGuttersFocusable(importedFiles, Boolean(feedbackServer()));
@@ -2085,6 +2121,7 @@ def review_feedback_script() -> str:
       || sendInFlight
       || threadMutationInFlight
       || reportContentSwapInFlight
+      || assetEditorOpen()
     ) {
       reportReloadPending = true;
       setStatus("Report updated. It will refresh after pending edits are finished.", false);
@@ -2098,6 +2135,8 @@ def review_feedback_script() -> str:
       fullReloadUpdatedReport();
     }
   }
+
+  document.addEventListener("agent-workspace-report-editor-closed", () => maybeReloadUpdatedReport());
 
   function maybeReloadUpdatedReport() {
     if (reportReloadPending) {
@@ -2183,6 +2222,7 @@ def review_feedback_script() -> str:
     );
     editor.append(textarea, editorActions);
     card.insertBefore(editor, actions);
+    resizeEditorInput(textarea, 3);
   }
 
   function openThreadReply(button) {
@@ -2458,6 +2498,14 @@ def review_feedback_script() -> str:
     connectThreadEvents();
   });
 
+  function resizeOpenReplyInputs() {
+    for (const input of document.querySelectorAll(".review-thread-reply-input")) {
+      resizeEditorInput(input, 3);
+    }
+  }
+  window.addEventListener("resize", resizeOpenReplyInputs);
+  document.addEventListener("agent-workspace-report-text-scale", resizeOpenReplyInputs);
+
   document.addEventListener("input", function (event) {
     if (event.target.classList.contains("review-editor-input")) {
       resizeEditorInput(event.target);
@@ -2466,6 +2514,7 @@ def review_feedback_script() -> str:
     if (!event.target.classList.contains("review-thread-reply-input")) {
       return;
     }
+    resizeEditorInput(event.target, 3);
     const card = event.target.closest(".review-thread-card");
     const draft = card && threadReplyDrafts.get(card.dataset.reviewThreadId);
     if (draft) {

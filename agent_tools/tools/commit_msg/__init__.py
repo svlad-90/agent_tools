@@ -167,11 +167,9 @@ def format_commit_message(
     body_lines = _strip_blank_edges(content_lines[1:])
     formatted_body = _format_body(body_lines, width=width)
 
-    trailers = _assisted_by_last(trailer_lines)
-    if identity is not None:
-        trailers = [line for line in trailers if not line.startswith("Signed-off-by:")]
-        trailers.append(identity.signoff)
-        trailers = _assisted_by_last(trailers)
+    if identity is not None and identity.signoff not in trailer_lines:
+        trailer_lines.append(identity.signoff)
+    trailers = _assisted_by_before_signoff(trailer_lines)
 
     result = [subject]
     if formatted_body:
@@ -221,7 +219,7 @@ def compose_commit_message(
         trailer_lines.append(trailer.strip())
 
     if trailer_lines:
-        lines.extend(["", *_assisted_by_last(trailer_lines)])
+        lines.extend(["", *_assisted_by_before_signoff(trailer_lines)])
 
     return "\n".join(lines).rstrip() + "\n"
 
@@ -280,10 +278,28 @@ def _normalize_trailer(key: str, value: str) -> str:
     return f"{key}: {value}"
 
 
-def _assisted_by_last(trailer_lines: list[str]) -> list[str]:
-    regular = [line for line in trailer_lines if not line.startswith("Assisted-by:")]
-    assisted = [line for line in trailer_lines if line.startswith("Assisted-by:")]
-    return [*regular, *assisted]
+def _assisted_by_before_signoff(trailer_lines: list[str]) -> list[str]:
+    """Keep earlier contributions paired with their own sign-offs."""
+    ordered: list[str] = []
+    pending: list[str] = []
+    last_signoff = None
+    for line in trailer_lines:
+        if line.startswith("Assisted-by: "):
+            pending.append(line)
+            continue
+        if line.startswith("Signed-off-by: "):
+            ordered.extend(pending)
+            pending.clear()
+            last_signoff = len(ordered)
+        ordered.append(line)
+    # Older drafts put attribution after the final sign-off. An unsigned
+    # draft keeps it at the end until the submitter signs it.
+    if pending:
+        if last_signoff is None:
+            ordered.extend(pending)
+        else:
+            ordered[last_signoff:last_signoff] = pending
+    return ordered
 
 
 def _read_message(message_file: str | None) -> str:

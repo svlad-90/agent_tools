@@ -3,17 +3,17 @@ from __future__ import annotations
 def story_script() -> str:
     return """<script>
 (function () {
-  const steps = Array.from(document.querySelectorAll("[data-story-index]"));
-  const storySteps = document.querySelector(".story-steps");
-  const story = document.getElementById("story");
-  const storyNavButtons = Array.from(document.querySelectorAll("[data-story-nav]"));
+  let steps = Array.from(document.querySelectorAll("[data-story-index]"));
+  let storySteps = document.querySelector(".story-steps");
+  let story = document.getElementById("story");
+  let storyNavButtons = Array.from(document.querySelectorAll("[data-story-nav]"));
   const storyMoveButtons = Array.from(document.querySelectorAll("[data-diagram-story-step]"));
   const storyToggleButtons = Array.from(document.querySelectorAll("[data-diagram-story-toggle]"));
   const storyNav = document.querySelector(".diagram-story-nav");
   const storyNavHideButton = document.querySelector("[data-story-nav-hide]");
   const storyNavShowButton = document.querySelector("[data-story-nav-show]");
-  const detailsTitle = document.getElementById("story-details-title");
-  const detailsBody = document.getElementById("story-details-body");
+  let detailsTitle = document.getElementById("story-details-title");
+  let detailsBody = document.getElementById("story-details-body");
   const jumpDurationMs = 0;
   let activeIndex = 0;
   let storyPage = 0;
@@ -33,7 +33,7 @@ def story_script() -> str:
   let topStateRaf = 0;
   let storyOffsetRaf = 0;
   let commentFlashRows = new WeakMap();
-  const storySentinel = story ? document.createElement("div") : null;
+  let storySentinel = story ? document.createElement("div") : null;
   if (story && storySentinel) {
     storySentinel.className = "story-sentinel";
     story.before(storySentinel);
@@ -1093,17 +1093,20 @@ def story_script() -> str:
     }, 220);
   }
 
+  let storyPagerObserver = null;
   function initStoryPagerResizeObserver() {
+    storyPagerObserver?.disconnect();
+    storyPagerObserver = null;
     if (!storySteps || typeof ResizeObserver === "undefined") {
       return;
     }
-    const observer = new ResizeObserver(function () {
+    storyPagerObserver = new ResizeObserver(function () {
       scheduleStoryOffsetUpdate();
       scheduleStoryPagerResize();
     });
-    observer.observe(storySteps);
+    storyPagerObserver.observe(storySteps);
     if (story) {
-      observer.observe(story);
+      storyPagerObserver.observe(story);
     }
   }
 
@@ -1251,48 +1254,9 @@ def story_script() -> str:
   }
 
   function openStoryArtifact(step) {
-    const diagramId = step.dataset.storyDiagram || "";
-    if (diagramId) {
-      const preview = document.querySelector('[data-diagram-id="' + cssEscape(diagramId) + '"]');
-      if (preview) {
-        if (step.dataset.storyDiagramFocus) {
-          preview.dataset.diagramFocus = step.dataset.storyDiagramFocus;
-        }
-        if (step.dataset.storyDiagramNotes) {
-          preview.dataset.diagramNotes = step.dataset.storyDiagramNotes;
-        }
-        if (step.dataset.storyDiagramZoom) {
-          preview.dataset.diagramZoom = step.dataset.storyDiagramZoom;
-        }
-        if (step.dataset.storyArtifactComment) {
-          preview.dataset.artifactComment = step.dataset.storyArtifactComment;
-        }
-        preview.dataset.storyTitle = step.dataset.storyTitle || "";
-        preview.dataset.storyBody = step.dataset.storyBody || "";
-        preview.click();
-        return true;
-      }
-    }
-    const logId = step.dataset.storyLog || "";
-    if (logId) {
-      const preview = document.querySelector('[data-log-id="' + cssEscape(logId) + '"]');
-      if (preview) {
-        if (step.dataset.storyLogFocus) {
-          preview.dataset.logFocus = step.dataset.storyLogFocus;
-        }
-        if (step.dataset.storyLogZoom) {
-          preview.dataset.logZoom = step.dataset.storyLogZoom;
-        }
-        if (step.dataset.storyArtifactComment) {
-          preview.dataset.artifactComment = step.dataset.storyArtifactComment;
-        }
-        preview.dataset.storyTitle = step.dataset.storyTitle || "";
-        preview.dataset.storyBody = step.dataset.storyBody || "";
-        preview.click();
-        return true;
-      }
-    }
-    return false;
+    if (!step.dataset.storyDiagram && !step.dataset.storyLog) return false;
+    document.dispatchEvent(new CustomEvent("codex-review-open-story-asset", {detail: {step}}));
+    return true;
   }
 
   function jumpToStoryTarget(step, targetId) {
@@ -1929,7 +1893,33 @@ def story_script() -> str:
 
   resetReviewNavLifecycle(true);
   document.addEventListener("agent-workspace-report-content-replaced", function () {
-    commentFlashRows = new WeakMap();
+    if (story !== document.getElementById("story")) {
+      const activeId = steps[activeIndex]?.id;
+      const openId = steps.find(step => step.classList.contains("is-open"))?.id;
+      storySentinel?.remove();
+      steps = Array.from(document.querySelectorAll("[data-story-index]"));
+      storySteps = document.querySelector(".story-steps");
+      story = document.getElementById("story");
+      storyNavButtons = Array.from(document.querySelectorAll("[data-story-nav]"));
+      detailsTitle = document.getElementById("story-details-title");
+      detailsBody = document.getElementById("story-details-body");
+      storySentinel = story ? document.createElement("div") : null;
+      document.body.classList.remove("has-pinned-story");
+      if (storySentinel) {
+        storySentinel.className = "story-sentinel";
+        story.before(storySentinel);
+      }
+      initStoryPagerResizeObserver();
+      activeIndex = Math.max(0, steps.findIndex(step => step.id === activeId));
+      if (steps.length) setActive(activeIndex);
+      else {
+        delete document.body.dataset.activeStoryTitle;
+        delete document.body.dataset.activeStoryBody;
+        updateStoryMoveButtons();
+      }
+      setOpenStep(steps.findIndex(step => step.id === openId));
+      commentFlashRows = new WeakMap();
+    }
     resetReviewNavLifecycle(false);
     scheduleStoryOffsetUpdate();
     scheduleStoryPagerUpdate(false, "auto");

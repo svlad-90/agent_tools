@@ -12,6 +12,7 @@ from pathlib import Path
 from agent_tools.tools.commit_msg import GitIdentity, format_commit_message, main as commit_msg_main
 from agent_tools.tools.commit_msg.workflow import (
     check_commits,
+    check_series,
     check_repo_identity,
     main as workflow_main,
     pushed_commit_hashes,
@@ -60,7 +61,7 @@ class CommitMessageComposeTests(unittest.TestCase):
             message,
         )
         self.assertIn("Acked-by: Example Acker <acker@example.com>", message)
-        self.assertTrue(message.rstrip().endswith("Assisted-by: Codex:gpt-5 cpp-code-map"))
+        self.assertIn("Assisted-by: Codex:gpt-5 cpp-code-map\nSigned-off-by: ", message)
         self.assertLessEqual(max(len(line) for line in message.splitlines()), 72)
 
     def test_workflow_can_commit_from_parts(self) -> None:
@@ -98,9 +99,9 @@ class CommitMessageComposeTests(unittest.TestCase):
             message,
         )
         self.assertIn("Assisted-by: Codex:gpt-5", message)
-        self.assertTrue(message.rstrip().endswith("Assisted-by: Codex:gpt-5"))
+        self.assertIn("Assisted-by: Codex:gpt-5\nSigned-off-by: ", message)
 
-    def test_assisted_by_trailer_is_last_for_arbitrary_trailers(self) -> None:
+    def test_assisted_by_precedes_explicit_signoff_in_arbitrary_trailers(self) -> None:
         stdout = io.StringIO()
 
         status = _run_stdout(
@@ -109,7 +110,7 @@ class CommitMessageComposeTests(unittest.TestCase):
                 "--title",
                 "tools: order commit trailers",
                 "--body",
-                "Keep Assisted-by at the end of the trailer block.",
+                "Place Assisted-by before the sign-off.",
                 "--trailer",
                 "Assisted-by: Codex:gpt-5 cpp-code-map",
                 "--trailer",
@@ -121,24 +122,28 @@ class CommitMessageComposeTests(unittest.TestCase):
         message = stdout.getvalue()
         self.assertEqual(0, status)
         self.assertTrue(
-            message.rstrip().endswith("Assisted-by: Codex:gpt-5 cpp-code-map")
+            message.rstrip().endswith(
+                "Assisted-by: Codex:gpt-5 cpp-code-map\nSigned-off-by: Example Author <author@example.com>"
+            )
         )
 
-    def test_format_existing_message_keeps_assisted_by_last(self) -> None:
+    def test_format_existing_message_moves_trailing_assistance_before_signoff(self) -> None:
         message = format_commit_message(
             textwrap.dedent(
                 """\
                 tools: order existing trailers
 
-                Assisted-by: Codex:gpt-5 cpp-code-map
                 Signed-off-by: Example Author <author@example.com>
+                Assisted-by: Codex:gpt-5 cpp-code-map
                 """
             ),
             identity=None,
         )
 
         self.assertTrue(
-            message.rstrip().endswith("Assisted-by: Codex:gpt-5 cpp-code-map")
+            message.rstrip().endswith(
+                "Assisted-by: Codex:gpt-5 cpp-code-map\nSigned-off-by: Example Author <author@example.com>"
+            )
         )
 
     def test_format_existing_message_deduplicates_signoff_with_blank_trailer_gap(self) -> None:
@@ -158,7 +163,78 @@ class CommitMessageComposeTests(unittest.TestCase):
         )
 
         self.assertEqual(1, message.count("Signed-off-by: Example Author <author@example.com>"))
-        self.assertTrue(message.rstrip().endswith("Assisted-by: Codex:gpt-5"))
+        self.assertIn("Assisted-by: Codex:gpt-5\nSigned-off-by: ", message)
+
+    def test_keep_existing_signoffs_and_assistance_in_contribution_order(self) -> None:
+        draft = (
+            "tools: extend a patch\n\n"
+            "Assisted-by: Agent:first\n"
+            "Signed-off-by: First <first@example.com>\n"
+            "Reviewed-by: Reviewer <reviewer@example.com>\n"
+            "Assisted-by: Agent:second\n"
+            "Assisted-by: Agent:third\n"
+        )
+        local = GitIdentity("Second", "second@example.com")
+        formatted = format_commit_message(draft, identity=local)
+        self.assertEqual(draft + local.signoff + "\n", formatted)
+        self.assertEqual(formatted, format_commit_message(formatted, identity=local))
+
+    def test_reformat_preserves_signoff_before_a_later_contributor(self) -> None:
+        draft = (
+            "tools: forward patch\n\n"
+            "Assisted-by: Agent:first\n"
+            "Signed-off-by: First <first@example.com>\n"
+            "Assisted-by: Agent:second\n"
+            "Signed-off-by: Second <second@example.com>\n"
+        )
+        self.assertEqual(draft, format_commit_message(draft, identity=GitIdentity("First", "first@example.com")))
+
+    def test_unsigned_draft_keeps_assistance_until_the_human_signs(self) -> None:
+        draft = "tools: prepare patch\n\nAssisted-by: Agent:first\n"
+        self.assertEqual(draft, format_commit_message(draft, identity=None))
+
+    def test_validate_assistance_against_the_following_signoff(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo = Path(temp_dir)
+            _git(repo, "init")
+            _git(repo, "config", "user.name", "Example Author")
+            _git(repo, "config", "user.email", "author@example.com")
+            trailers = (
+                "Signed-off-by: First <first@example.com>\n"
+                "Assisted-by: Agent:first-pass\n"
+                "Assisted-by: Agent:second\n"
+                "Signed-off-by: Example Author <author@example.com>\n"
+                "Reviewed-by: Reviewer <reviewer@example.com>\n"
+            )
+            _commit_file(repo, "ordered", "tools: preserve sign-offs\n\n" + trailers)
+            self.assertEqual(0, check_commits(repo, ["HEAD"], 72, require_assisted_by=False))
+            self.assertEqual(0, check_series(repo, "HEAD", 72))
+            separated = trailers.replace(
+                "Assisted-by: Agent:second\n",
+                "Assisted-by: Agent:second\nReviewed-by: Reviewer <reviewer@example.com>\n",
+            )
+            _commit_file(repo, "separated", "tools: separate credit and signature\n\n" + separated)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(1, check_commits(repo, ["HEAD"], 72, require_assisted_by=False))
+                self.assertEqual(1, check_series(repo, "HEAD^..HEAD", 72))
+            _commit_file(
+                repo, "late", "tools: trailing attribution\n\n" + trailers + "Assisted-by: Agent:late\n"
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                self.assertEqual(1, check_commits(repo, ["HEAD"], 72, require_assisted_by=False))
+            self.assertIn("Assisted-by must precede a Signed-off-by", stderr.getvalue())
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(1, check_series(repo, "HEAD^..HEAD", 72))
+            _commit_file(
+                repo,
+                "body",
+                "tools: discuss metadata\n\nAssisted-by: Agent:example\n"
+                "This is an example in the body.\n\nSigned-off-by: First <first@example.com>\n",
+            )
+            self.assertEqual(0, check_commits(repo, ["HEAD"], 72, require_assisted_by=False))
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(1, check_commits(repo, ["HEAD"], 72, require_assisted_by=True))
 
     def test_zephyr_assisted_by_check(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -185,8 +261,8 @@ class CommitMessageComposeTests(unittest.TestCase):
                     """\
                     good: has assisted
 
-                    Signed-off-by: Example Author <author@example.com>
                     Assisted-by: Codex:gpt-5 cpp-code-map
+                    Signed-off-by: Example Author <author@example.com>
                     """
                 ),
             )
@@ -196,10 +272,10 @@ class CommitMessageComposeTests(unittest.TestCase):
                 "wrong-order",
                 textwrap.dedent(
                     """\
-                    bad: assisted is not last
+                    bad: assisted follows the final sign-off
 
-                    Assisted-by: Codex:gpt-5 cpp-code-map
                     Signed-off-by: Example Author <author@example.com>
+                    Assisted-by: Codex:gpt-5 cpp-code-map
                     """
                 ),
             )
@@ -239,8 +315,8 @@ class CommitMessageComposeTests(unittest.TestCase):
                     """\
                     topic: local change
 
-                    Signed-off-by: Example Author <author@example.com>
                     Assisted-by: Codex:gpt-5 cpp-code-map
+                    Signed-off-by: Example Author <author@example.com>
                     """
                 ),
             )
