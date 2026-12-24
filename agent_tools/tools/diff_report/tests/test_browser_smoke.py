@@ -314,7 +314,13 @@ window.fetch = async function (url, options) {
                     const selection = window.getSelection();
                     selection.removeAllRanges();
                     selection.addRange(range);
-                    markdown.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+                    const target = range.commonAncestorContainer;
+                    target.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+                    const buttons = document.querySelectorAll("[data-copy-markdown-menu]:not([hidden]) button");
+                    const labels = Array.from(buttons, button => button.textContent);
+                    if (labels.join("|") !== "Copy|Copy as Markdown|Copy as Markdown Quote") {
+                      throw new Error("Unexpected copy menu: " + labels.join("|"));
+                    }
                     const action = document.querySelector(selector);
                     if (!action.dispatchEvent(new MouseEvent("mousedown", {bubbles: true, cancelable: true}))) {
                       action.click();

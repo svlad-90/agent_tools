@@ -135,7 +135,7 @@ def html_header(
 </div>
 <div class="copy-context-menu" data-copy-markdown-menu hidden>
   <button type="button" data-copy-plain-action>Copy</button>
-  <button type="button" data-copy-markdown-quote-action>Copy as Markdown Quote</button>
   <button type="button" data-copy-markdown-action>Copy as Markdown</button>
+  <button type="button" data-copy-markdown-quote-action>Copy as Markdown Quote</button>
 </div>
 """
