@@ -6,6 +6,7 @@ from agent_tools.tools.diff_report.html_utils import (
     anchor,
     comment_anchor,
     esc,
+    comment_markdown,
     format_text,
     line_anchor,
 )
@@ -23,6 +24,24 @@ class HtmlUtilsTests(unittest.TestCase):
 
     def test_esc_quotes_attribute_values(self) -> None:
         self.assertEqual("&lt;a href=&quot;x&quot;&gt;", esc('<a href="x">'))
+
+    def test_comment_markdown_decorates_prose_once_and_keeps_code_and_links_intact(self) -> None:
+        body = (
+            "**IRQ** and IRQ, `IRQ`, [IRQ](https://example.org) and https://example.net.\n\n"
+            "|Field|Value|\n|---|---|\n|Mask|`0x01`|\n\n"
+            "```c\nIRQ < 3\n```\n\n<script>alert(1)</script> [bad](javascript:alert(1)) ![x](https://example.org/a)"
+        )
+        html = comment_markdown(body, [VocabularyTerm("IRQ", "Interrupt")])
+        self.assertEqual(1, html.count('class="vocabulary-ref"'))
+        self.assertIn("<code>IRQ</code>", html)
+        self.assertIn('rel="noopener noreferrer">IRQ</a>', html)
+        self.assertIn('href="https://example.net"', html)
+        self.assertIn("<table>", html)
+        self.assertIn("<td><code>0x01</code></td>", html)
+        self.assertIn('class="language-c">IRQ &lt; 3', html)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("<img", html)
+        self.assertNotIn('href="javascript:', html)
 
     def test_format_text_linkifies_urls_and_keeps_trailing_punctuation(self) -> None:
         html = format_text("See https://example.test/path?q=1, then continue.")

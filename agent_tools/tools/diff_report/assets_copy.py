@@ -47,7 +47,7 @@ def copy_selection_script() -> str:
     }
     const wrapper = document.createElement("div");
     wrapper.appendChild(clipped.cloneContents());
-    for (const asset of wrapper.querySelectorAll(".diagram-preview-wrap, .log-preview")) {
+    for (const asset of wrapper.querySelectorAll(".diagram-preview-wrap, .log-preview, .vocabulary-popover")) {
       asset.remove();
     }
     return wrapper.textContent.trim();
@@ -55,7 +55,16 @@ def copy_selection_script() -> str:
 
   function commentText(comment, range) {
     const body = comment.classList.contains("file-comment") ? comment : comment.querySelector(".body");
-    return body ? selectedTextWithin(range, body) : "";
+    if (!body) return "";
+    const markdown = body.querySelector(":scope > [data-markdown]");
+    if (!markdown) return selectedTextWithin(range, body);
+    const whole = document.createRange();
+    whole.selectNodeContents(markdown);
+    const selected = selectedTextWithin(range, markdown);
+    const text = selected && selected === selectedTextWithin(whole, markdown) ? markdown.dataset.markdown : selected;
+    const label = comment.querySelector(":scope > strong");
+    const prefix = label ? selectedTextWithin(range, label) : "";
+    return [prefix, text].filter(Boolean).join("\\n\\n");
   }
 
   function quoteMarkdown(text) {
