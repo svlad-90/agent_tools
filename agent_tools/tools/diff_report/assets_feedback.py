@@ -296,6 +296,7 @@ def feedback_script() -> str:
     editorState = null;
     updateEditButton();
     setEditStatus("");
+    document.dispatchEvent(new Event("agent-workspace-report-editor-closed"));
   }
 
   function ensureAgentDiagramEditorShell() {
@@ -1514,6 +1515,7 @@ def feedback_script() -> str:
     editorState = null;
     updateEditButton();
     setEditStatus("");
+    document.dispatchEvent(new Event("agent-workspace-report-editor-closed"));
   }
 
   async function saveAgentDiagramEditor() {

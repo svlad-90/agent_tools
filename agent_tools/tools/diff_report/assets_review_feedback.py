@@ -1980,19 +1980,33 @@ def review_feedback_script() -> str:
     }
   }
 
-  function reportFragmentsAreCompatible(nextDocument, selectors) {
-    return selectors.every(function (selector) {
-      return Boolean(document.querySelector(selector))
-        === Boolean(nextDocument.querySelector(selector));
-    });
+  function replaceReportSections(nextDocument, currentFiles) {
+    const selectors = ["header", ".note-section", "#diff-stats", "#summary-section", "#report-diagrams", "#report-logs"];
+    const selector = selectors.map(value => `main > ${value}`).join(", ");
+    const openInventory = new Set(Array.from(document.querySelectorAll("details.asset-inventory[open]"), node => node.id));
+    const before = document.querySelector("main > .story-sentinel, main > #story, main > #review-comments") || currentFiles;
+    for (const node of document.querySelectorAll(selector)) node.remove();
+    for (const node of nextDocument.querySelectorAll(selector)) {
+      const imported = document.importNode(node, true);
+      if (imported.matches("details.asset-inventory")) imported.open = openInventory.has(imported.id);
+      before.before(imported);
+    }
+    for (const id of ["story", "review-comments"]) {
+      const current = document.getElementById(id);
+      const next = nextDocument.getElementById(id);
+      if (current && next) current.replaceWith(document.importNode(next, true));
+      else if (current) current.remove();
+      else if (next) {
+        const anchor = id === "story" ? document.getElementById("review-comments") || currentFiles : currentFiles;
+        anchor.before(document.importNode(next, true));
+      }
+    }
+    document.title = nextDocument.title;
   }
 
-  function replaceOptionalReportFragment(nextDocument, selector) {
-    const current = document.querySelector(selector);
-    const replacement = nextDocument.querySelector(selector);
-    if (current && replacement) {
-      current.replaceWith(document.importNode(replacement, true));
-    }
+  function assetEditorOpen() {
+    return document.body.classList.contains("has-drawio-editor-open")
+      || document.body.classList.contains("has-plantuml-editor-open");
   }
 
   async function swapUpdatedReportContent(server) {
@@ -2038,7 +2052,8 @@ def review_feedback_script() -> str:
       );
       const currentFiles = document.querySelector(".diff-files");
       const nextFiles = nextDocument.querySelector(".diff-files");
-      const optionalSelectors = ["#diff-stats", "#review-comments"];
+      const currentStore = document.querySelector(".diagram-store");
+      const nextStore = nextDocument.querySelector(".diagram-store");
       if (
         !nextToken
         || nextToken.content !== tokenMeta.content
@@ -2047,17 +2062,23 @@ def review_feedback_script() -> str:
         || !nextFiles
         || (nextFiles.querySelector("tr[data-file]")
           && !nextFiles.querySelector("tr[data-file] > .num[data-review-gutter]"))
-        || !reportFragmentsAreCompatible(nextDocument, optionalSelectors)
+        || Boolean(currentStore) !== Boolean(nextStore)
+        || Boolean(document.getElementById("review-comments")) !== Boolean(nextDocument.getElementById("review-comments"))
       ) {
         throw new Error("updated report has an incompatible structure");
+      }
+      if (assetEditorOpen()) {
+        reportReloadPending = true;
+        return;
       }
       interactionController.abort();
       const viewState = captureReportViewState();
       if (!userInteractedDuringFetch && !viewState.focus) {
         viewState.focus = initialFocus;
       }
-      for (const selector of optionalSelectors) {
-        replaceOptionalReportFragment(nextDocument, selector);
+      replaceReportSections(nextDocument, currentFiles);
+      if (currentStore && nextStore) {
+        currentStore.replaceWith(document.importNode(nextStore, true));
       }
       const importedFiles = document.importNode(nextFiles, true);
       setLineGuttersFocusable(importedFiles, Boolean(feedbackServer()));
@@ -2099,6 +2120,7 @@ def review_feedback_script() -> str:
       || sendInFlight
       || threadMutationInFlight
       || reportContentSwapInFlight
+      || assetEditorOpen()
     ) {
       reportReloadPending = true;
       setStatus("Report updated. It will refresh after pending edits are finished.", false);
@@ -2112,6 +2134,8 @@ def review_feedback_script() -> str:
       fullReloadUpdatedReport();
     }
   }
+
+  document.addEventListener("agent-workspace-report-editor-closed", () => maybeReloadUpdatedReport());
 
   function maybeReloadUpdatedReport() {
     if (reportReloadPending) {

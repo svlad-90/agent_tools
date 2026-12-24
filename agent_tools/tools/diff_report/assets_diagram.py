@@ -37,6 +37,7 @@ def diagram_script() -> str:
   let panStartLeft = 0;
   let panStartTop = 0;
   let activeExportName = "asset";
+  let activeAsset = null;
   let scaleAnimation = 0;
 
   function diagramFeedbackDetail(template, id, nextMode) {
@@ -1242,11 +1243,26 @@ def diagram_script() -> str:
     showSearchMatch();
   }
 
-  function openTemplate(prefix, id, nextMode, focusTerms, notes, nextStoryContext, storyZoom) {
+  function openTemplate(prefix, id, trigger) {
     const template = document.getElementById(prefix + "-template-" + id);
-    if (!template) {
+    if (!template || !trigger) {
+      closeDiagram();
       return;
     }
+    const nextMode = prefix;
+    const data = trigger.dataset;
+    const fromStory = data.storyIndex !== undefined;
+    const focusTerms = parseFocus(fromStory ? data.storyDiagramFocus || data.storyLogFocus : data[prefix + "Focus"]);
+    const notes = parseNotes(fromStory ? data.storyDiagramNotes : data.diagramNotes);
+    const nextStoryContext = storyContextFromTrigger(trigger);
+    const storyZoom = parseZoom(fromStory ? data.storyDiagramZoom || data.storyLogZoom : data[prefix + "Zoom"]);
+    const selector = fromStory ? "#" + CSS.escape(trigger.id) : '[data-' + prefix + '-id="' + CSS.escape(id) + '"]';
+    const ordinal = Array.from(document.querySelectorAll(selector)).indexOf(trigger);
+    const context = JSON.stringify([focusTerms, notes, nextStoryContext, storyZoom]);
+    if (activeAsset && activeAsset.id === id && activeAsset.prefix === prefix
+        && activeAsset.markup === template.outerHTML && activeAsset.context === context
+        && activeAsset.selector === selector && activeAsset.ordinal === ordinal) return;
+    activeAsset = {prefix, id, selector, ordinal, context, markup: template.outerHTML};
     title.textContent = template.dataset.title || "Diagram";
     activeExportName = template.dataset.title || id || nextMode || "asset";
     content.innerHTML = "";
@@ -1329,7 +1345,7 @@ def diagram_script() -> str:
   function storyContextFromTrigger(trigger) {
     const triggerTitle = trigger ? trigger.dataset.storyTitle || "" : "";
     const triggerBody = trigger ? trigger.dataset.storyBody || "" : "";
-    const artifactComment = trigger ? trigger.dataset.artifactComment || "" : "";
+    const artifactComment = trigger ? trigger.dataset.storyArtifactComment || "" : "";
     const storyIndex = trigger && trigger.dataset.storyIndex ? Number(trigger.dataset.storyIndex) : null;
     return {
       title: triggerTitle,
@@ -1339,9 +1355,9 @@ def diagram_script() -> str:
     };
   }
 
-  function openDiagram(id, focusTerms, notes, nextStoryContext, storyZoom) {
-    openTemplate("diagram", id, "diagram", focusTerms, notes, nextStoryContext, storyZoom);
-    if (searchInput) {
+  function openPreview(prefix, id, trigger) {
+    openTemplate(prefix, id, trigger);
+    if (prefix === "diagram" && searchInput) {
       window.setTimeout(function () {
         searchInput.focus();
         searchInput.select();
@@ -1349,11 +1365,14 @@ def diagram_script() -> str:
     }
   }
 
-  function openLog(id, focusTerms, nextStoryContext, storyZoom) {
-    openTemplate("log", id, "log", focusTerms, undefined, nextStoryContext, storyZoom);
-  }
+  document.addEventListener("codex-review-open-story-asset", function (event) {
+    const step = event.detail.step;
+    if (step.dataset.storyDiagram) openPreview("diagram", step.dataset.storyDiagram, step);
+    else if (step.dataset.storyLog) openPreview("log", step.dataset.storyLog, step);
+  });
 
   function closeDiagram() {
+    activeAsset = null;
     modal.hidden = true;
     content.innerHTML = "";
     content.style.removeProperty("--asset-log-scale");
@@ -1376,26 +1395,33 @@ def diagram_script() -> str:
     clearSearch();
   }
 
+  document.addEventListener("agent-workspace-report-content-replaced", function () {
+    if (!activeAsset || modal.hidden) return;
+    const asset = activeAsset;
+    const trigger = document.querySelectorAll(asset.selector)[asset.ordinal];
+    if (!trigger || (trigger.dataset.storyIndex !== undefined
+        && trigger.dataset[asset.prefix === "diagram" ? "storyDiagram" : "storyLog"] !== asset.id)) {
+      closeDiagram();
+      return;
+    }
+    const query = searchInput?.value || "";
+    openTemplate(asset.prefix, asset.id, trigger);
+    if (!activeAsset || activeAsset === asset) return;
+    if (searchInput && query) {
+      searchInput.value = query;
+      scheduleSearch(true);
+    }
+  });
+
   document.addEventListener("click", function (event) {
     const preview = event.target.closest("[data-diagram-id]");
     if (preview) {
-      openDiagram(
-        preview.dataset.diagramId,
-        parseFocus(preview.dataset.diagramFocus),
-        parseNotes(preview.dataset.diagramNotes),
-        storyContextFromTrigger(preview),
-        parseZoom(preview.dataset.diagramZoom)
-      );
+      openPreview("diagram", preview.dataset.diagramId, preview);
       return;
     }
     const logPreview = event.target.closest("[data-log-id]");
     if (logPreview) {
-      openLog(
-        logPreview.dataset.logId,
-        parseFocus(logPreview.dataset.logFocus),
-        storyContextFromTrigger(logPreview),
-        parseZoom(logPreview.dataset.logZoom)
-      );
+      openPreview("log", logPreview.dataset.logId, logPreview);
       return;
     }
     if (event.target.closest("[data-diagram-close]")) {
