@@ -134,7 +134,8 @@ class RenderDiffTests(unittest.TestCase):
         )
 
         self.assertIn('<article class="file" id="src-app.py"', html)
-        self.assertIn("<strong>File review note:</strong> File note<span>src/app.py</span>", html)
+        self.assertIn('<strong>File review note:</strong> <div class="review-thread-markdown"', html)
+        self.assertIn("<p>File note</p>\n</div><span>src/app.py</span>", html)
         self.assertIn(
             '<tr class="add comment-target comment-target-start comment-target-end comment-target-single"',
             html,
@@ -223,7 +224,7 @@ class RenderDiffTests(unittest.TestCase):
         html = render_diff(diff_text, comments, file_order=["src/app.py", "src/other.py"])
 
         self.assertEqual(1, html.count('<article class="file" id="src-app.py"'))
-        self.assertEqual(1, html.count("<strong>File review note:</strong> File note"))
+        self.assertEqual(1, html.count("<strong>File review note:</strong>"))
         self.assertIn("@@ -1 +1 @@", html)
         self.assertIn("@@ -10 +10 @@", html)
         self.assertLess(html.index("src/app.py"), html.index("src/other.py"))

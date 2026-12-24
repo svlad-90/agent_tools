@@ -176,7 +176,12 @@ class BrowserSmokeTests(unittest.TestCase):
                 "diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old()\n+new()\n",
                 encoding="utf-8",
             )
-            generate_report(output_path=output, title="Feedback reconnect", diff_file=source)
+            comments_path = root / "notes.json"
+            comments_path.write_text(json.dumps({
+                "files": {"app.py": "**File** note"},
+                "inline": [{"file": "app.py", "line": 1, "body": "See `value` and **details**."}],
+            }), encoding="utf-8")
+            generate_report(output_path=output, title="Feedback reconnect", diff_file=source, comments_file=comments_path)
             marker = "<script>\n(function () {\n  const ports = [8765, 8766, 8767, 8768, 8769];"
             document = output.read_text(encoding="utf-8")
             self.assertIn(marker, document)
@@ -309,7 +314,13 @@ window.fetch = async function (url, options) {
                     const selection = window.getSelection();
                     selection.removeAllRanges();
                     selection.addRange(range);
-                    markdown.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+                    const target = range.commonAncestorContainer;
+                    target.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+                    const buttons = document.querySelectorAll("[data-copy-markdown-menu]:not([hidden]) button");
+                    const labels = Array.from(buttons, button => button.textContent);
+                    if (labels.join("|") !== "Copy|Copy as Markdown|Copy as Markdown Quote") {
+                      throw new Error("Unexpected copy menu: " + labels.join("|"));
+                    }
                     const action = document.querySelector(selector);
                     if (!action.dispatchEvent(new MouseEvent("mousedown", {bubbles: true, cancelable: true}))) {
                       action.click();
@@ -324,6 +335,12 @@ window.fetch = async function (url, options) {
                   partial.selectNodeContents(cell);
                   copyRange(partial, "[data-copy-markdown-quote-action]");
                   copyRange(partial, "[data-copy-markdown-action]");
+                  for (const selector of [".file-comment strong + div", ".review-comment .body > div", ".review-comment .body code"]) {
+                    const note = document.createRange();
+                    note.selectNodeContents(document.querySelector(selector));
+                    copyRange(note, "[data-copy-markdown-action]");
+                    copyRange(note, "[data-copy-markdown-quote-action]");
+                  }
                   const comment = document.createElement("div");
                   comment.className = "review-comment";
                   comment.innerHTML = '<div class="title">Note</div><div class="body">Details</div>';
@@ -368,6 +385,12 @@ window.fetch = async function (url, options) {
                 "|Guest ID|`0x0f`|\n\nNext paragraph.",
                 "### `app.py`\n\n> Guest ID",
                 "Guest ID",
+                "**File** note",
+                "### `app.py`\n\n> **File** note",
+                "See `value` and **details**.",
+                "### `app.py`\n\n> See `value` and **details**.",
+                "value",
+                "### `app.py`\n\n> value",
                 "### `app.py`\n\n> **Note**",
                 "**Note**",
             ],
@@ -2603,7 +2626,7 @@ window.fetch = async function (url) {
             comments["logs"] = {"runtime": {"title": "Runtime log", "path": str(log_path)}}
             comments["story"] = [{"title": "Old story step", "body": "Old story details", "diagram": "flow"}]
             comments["commit"] = {"message": "Old subject\n\nOld commit body"}
-            comments["inline"] = [{"file": "src/demo.py", "line": 1, "title": "Old AI note", "body": "Old AI body"}]
+            comments["inline"] = [{"file": "src/demo.py", "line": 1, "title": "Old AI note", "body": "**Old AI body**"}]
             comments_path.write_text(json.dumps(comments), encoding="utf-8")
             generate_report(
                 output_path=output,
@@ -2731,7 +2754,7 @@ window.fetch = async function (url) {
                   const commitUpdated = Array.from(document.querySelectorAll(".report-note")).some(node => node.textContent.includes("New commit body"));
                   const subjectUpdated = Array.from(document.querySelectorAll(".report-note")).some(node => node.textContent.includes("New subject"));
                   const aiCommentUpdated = document.querySelector(".comment-row").textContent.includes("New AI note")
-                    && document.querySelector(".comment-row").textContent.includes("New AI body");
+                    && document.querySelector(".review-comment .body strong")?.textContent === "New AI body";
                   const wordHighlight = document.querySelector("tr.add .diff-word-change").textContent === "new"
                     && document.querySelector("tr.del .diff-word-change").textContent === "old"
                     && document.querySelector("tr.add .code").textContent === '+call_service(alpha, "new", shared_parameter);';

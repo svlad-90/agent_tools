@@ -6,7 +6,7 @@ from difflib import SequenceMatcher
 from itertools import groupby
 
 from .diff_parse import DiffLine, FileDiffMetadata, file_diff_metadata, iter_diff_lines
-from .html_utils import anchor, comment_anchor, esc, format_text, line_anchor
+from .html_utils import anchor, comment_anchor, comment_markdown, esc, line_anchor
 from .models import DiffReportError, InlineComment, ReviewComments, VocabularyTerm
 from .render_state import (
     active_delete_target_after_line,
@@ -68,7 +68,7 @@ def render_diff(
             if current_file in comments.file_comments:
                 parts.append(
                     f'    <div class="file-comment"><strong>File review note:</strong> '
-                    f'{format_text(comments.file_comments[current_file], comments.vocabulary)}'
+                    f'{comment_markdown(comments.file_comments[current_file], comments.vocabulary)}'
                     f'{file_comment_assets(current_file)}'
                     "</div>\n"
                 )
@@ -316,7 +316,7 @@ def _render_inline_comments(
             f' data-comment-file="{esc(file_path)}" data-comment-range-start="{start}"'
             f' data-comment-range-end="{end}">'
             f'<div class="title">{esc(comment.title)} on {esc(location)}</div>'
-            f'<div class="body">{format_text(comment.body, vocabulary)}'
+            f'<div class="body">{comment_markdown(comment.body, vocabulary)}'
             f'{render_assets(comment)}</div>'
             "</div></td></tr>\n"
         )

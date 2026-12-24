@@ -20,13 +20,12 @@ from typing import cast
 from urllib.parse import parse_qs
 from urllib.parse import urlparse
 
-from markdown_it import MarkdownIt
-
 from agent_tools.tools.diff_report.agent_diagram import agent_diagram_artifacts
 from agent_tools.tools.diff_report.agent_diagram import compile_agent_diagram
 from agent_tools.tools.diff_report.agent_diagram import merge_agent_diagram_variant
 from agent_tools.tools.diff_report.agent_diagram import parse_agent_diagram_source
 from agent_tools.tools.diff_report.agent_diagram import render_plantuml_source_svg
+from agent_tools.tools.diff_report.html_utils import review_markdown
 from agent_tools.tools.diff_report.models import DiffReportError
 
 from .review_feedback import ReviewFeedbackDelivery
@@ -76,7 +75,7 @@ _MAX_REVIEW_FEEDBACK_BYTES = 256 * 1024
 _MAX_REVIEW_REPORT_BYTES = 64 * 1024 * 1024
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _ARTIFACT_ROOTS = ("tasks/*/report/drawio",)
-_REVIEW_MESSAGE_MARKDOWN = MarkdownIt("js-default", {"breaks": True}).disable("image")
+_REVIEW_MESSAGE_MARKDOWN = review_markdown()
 
 
 @lru_cache(maxsize=256)

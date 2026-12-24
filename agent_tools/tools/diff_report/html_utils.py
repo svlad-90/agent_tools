@@ -4,6 +4,8 @@ import html
 import re
 from collections.abc import Sequence
 
+from markdown_it import MarkdownIt
+
 from .models import VocabularyTerm
 
 
@@ -24,12 +26,19 @@ def esc(value: object) -> str:
 
 
 def format_text(value: object, vocabulary: Sequence[VocabularyTerm] = ()) -> str:
-    text = str(value)
+    term_re, term_lookup = vocabulary_matcher(vocabulary)
+    return _linkify_text(str(value), term_re, term_lookup, set())
+
+
+def _linkify_text(
+    text: str,
+    term_re: re.Pattern[str] | None,
+    term_lookup: dict[str, VocabularyTerm],
+    seen_terms: set[str],
+) -> str:
     url_re = re.compile(r"https?://[^\s<>'\"`]+")
     parts: list[str] = []
     last = 0
-    term_re, term_lookup = vocabulary_matcher(vocabulary)
-    seen_terms: set[str] = set()
 
     def repl(match: re.Match[str]) -> str:
         nonlocal last
@@ -105,3 +114,35 @@ def format_plain_text(
         last = match.end()
     parts.append(esc(text[last:]))
     return "".join(parts)
+
+
+def review_markdown() -> MarkdownIt:
+    return MarkdownIt("js-default", {"html": False, "breaks": True}).disable("image")
+
+
+def _render_prose(renderer, tokens, index, options, env) -> str:
+    return _linkify_text(tokens[index].content, env["pattern"], env["terms"], env["seen"])
+
+
+_COMMENT_MARKDOWN = review_markdown()
+_COMMENT_MARKDOWN.add_render_rule("review_prose", _render_prose)
+
+
+def comment_markdown(source: str, vocabulary: Sequence[VocabularyTerm]) -> str:
+    pattern, terms = vocabulary_matcher(vocabulary)
+    env = {"pattern": pattern, "terms": terms, "seen": set()}
+    tokens = _COMMENT_MARKDOWN.parse(source, env)
+    # Decorate prose only. Link labels must never contain a second link or button.
+    for block in tokens:
+        in_link = False
+        for token in block.children or ():
+            if token.type == "link_open":
+                in_link = True
+                token.attrSet("target", "_blank")
+                token.attrSet("rel", "noopener noreferrer")
+            elif token.type == "link_close":
+                in_link = False
+            elif token.type == "text" and not in_link:
+                token.type = "review_prose"
+    body = _COMMENT_MARKDOWN.renderer.render(tokens, _COMMENT_MARKDOWN.options, env)
+    return f'<div class="review-thread-markdown" data-markdown="{esc(source)}">{body}</div>'
