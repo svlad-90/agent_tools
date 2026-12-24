@@ -1204,6 +1204,7 @@ def review_feedback_script() -> str:
     const card = document.createElement("div");
     card.className = `review-thread-card is-${thread.status} is-${positionState}`;
     card.dataset.reviewThreadId = thread.id;
+    card.dataset.reviewFile = thread.file;
     card.id = `review-thread-${thread.id}`;
     card.tabIndex = -1;
     const head = document.createElement("button");

@@ -287,7 +287,7 @@ window.fetch = async function (url, options) {
                     code: "new()", anchor_format: "source-v1",
                     delivery_status: "answered", processing_message_id: null,
                     messages: [{
-                      id: "answer", author: "assistant", body: "Finished while `hidden`.",
+                      id: "answer", author: "assistant", body: "Finished while `hidden`.\n\n|Field|Mask|\n|---|---|\n|Guest ID|`0x0f`|\n\nNext paragraph.",
                       body_html: "<p>Finished while <code>hidden</code>.</p>"
                         + "<table><thead><tr><th>Field</th><th>Mask</th></tr></thead>"
                         + "<tbody><tr><td>Guest ID</td><td><code>0x0f</code></td></tr></tbody></table>"
@@ -301,7 +301,29 @@ window.fetch = async function (url, options) {
                   const table = markdown?.querySelector("table");
                   const header = table?.querySelector("th");
                   const cell = table?.querySelector("td");
+                  const clipboardWrites = [];
+                  Object.defineProperty(navigator, "clipboard", {value: {
+                    writeText: async text => clipboardWrites.push(text),
+                  }});
+                  function copyRange(range) {
+                    const selection = window.getSelection();
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    markdown.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
+                    const action = document.querySelector("[data-copy-markdown-action]");
+                    if (!action.dispatchEvent(new MouseEvent("mousedown", {bubbles: true, cancelable: true}))) {
+                      action.click();
+                    }
+                    selection.removeAllRanges();
+                  }
+                  const whole = document.createRange();
+                  whole.selectNodeContents(markdown);
+                  copyRange(whole);
+                  const partial = document.createRange();
+                  partial.selectNodeContents(cell);
+                  copyRange(partial);
                   return {
+                    clipboardWrites,
                     aborted: window.__handshakeAborted,
                     port: window.agentWorkspaceDiffFeedbackServer?.port,
                     attempts: window.__handshakeAttempts,
@@ -328,6 +350,14 @@ window.fetch = async function (url, options) {
                 await_promise=True,
             )
 
+        self.assertEqual(
+            [
+                "### `app.py`\n\n> Finished while `hidden`.\n>\n> |Field|Mask|\n> |---|---|\n"
+                "> |Guest ID|`0x0f`|\n>\n> Next paragraph.",
+                "### `app.py`\n\n> Guest ID",
+            ],
+            result["clipboardWrites"],
+        )
         self.assertTrue(result["aborted"], result)
         self.assertEqual(8765, result["port"], result)
         self.assertGreaterEqual(result["attempts"], 2, result)

@@ -103,7 +103,9 @@ def copy_selection_script() -> str:
   }
 
   function buildMarkdown(range) {
-    const nodes = Array.from(document.querySelectorAll("article.file .file-comment, article.file tr"));
+    const nodes = Array.from(document.querySelectorAll(
+      "article.file .file-comment, article.file tr[data-diff-kind], article.file .review-comment, .review-thread-message"
+    ));
     const selectedNodes = nodes.filter(function (node) {
       return intersects(range, node);
     });
@@ -114,6 +116,18 @@ def copy_selection_script() -> str:
     const parts = [];
     const state = { file: null, inFence: false };
     for (const row of selectedNodes) {
+      if (row.classList.contains("review-thread-message")) {
+        const body = row.querySelector(":scope > div");
+        const selected = body && selectedTextWithin(range, body);
+        if (!selected) continue;
+        const source = row._reviewMessage?.body;
+        const wholeMessage = selected === body.textContent.trim() && typeof source === "string";
+        appendFile(parts, state, row.closest(".review-thread-card")?.dataset.reviewFile || rowFile(row));
+        closeFence(parts, state);
+        appendBlank(parts);
+        parts.push(quoteMarkdown(wholeMessage ? source : selected));
+        continue;
+      }
       const file = rowFile(row);
       appendFile(parts, state, file);
       if (row.dataset.diffKind) {
@@ -125,12 +139,7 @@ def copy_selection_script() -> str:
         continue;
       }
 
-      const comment = row.classList.contains("file-comment")
-        ? row
-        : row.querySelector(".review-comment");
-      if (!comment) {
-        continue;
-      }
+      const comment = row;
       closeFence(parts, state);
       const title = comment.classList.contains("file-comment") ? null : comment.querySelector(".title");
       appendBlank(parts);
@@ -217,6 +226,11 @@ def copy_selection_script() -> str:
     }
     event.preventDefault();
     showMenu(event, markdown);
+  });
+
+  menu?.addEventListener("mousedown", function (event) {
+    // Keep the source selection while the menu button receives the click.
+    event.preventDefault();
   });
 
   document.addEventListener("selectionchange", function () {
