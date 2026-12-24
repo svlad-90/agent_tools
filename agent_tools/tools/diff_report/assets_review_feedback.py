@@ -722,18 +722,27 @@ def review_feedback_script() -> str:
     textarea.focus();
   }
 
-  function resizeEditorInput(textarea) {
+  function resizeEditorInput(textarea, minimumRows = 4, maximumRows = 10) {
+    if (!textarea.getClientRects().length) return;
     const style = getComputedStyle(textarea);
     const lineHeight = Number.parseFloat(style.lineHeight) || 23;
     const verticalChrome = Number.parseFloat(style.paddingTop)
       + Number.parseFloat(style.paddingBottom)
       + Number.parseFloat(style.borderTopWidth)
       + Number.parseFloat(style.borderBottomWidth);
-    const minimum = lineHeight * 4 + verticalChrome;
-    const maximum = lineHeight * 10 + verticalChrome;
+    const minimum = lineHeight * minimumRows + verticalChrome;
+    const maximum = lineHeight * maximumRows + verticalChrome;
+    const borders = Number.parseFloat(style.borderTopWidth) + Number.parseFloat(style.borderBottomWidth);
+    const previousScroll = textarea.scrollTop;
     textarea.style.height = "auto";
-    textarea.style.height = `${Math.max(minimum, Math.min(textarea.scrollHeight, maximum))}px`;
-    textarea.style.overflowY = textarea.scrollHeight > maximum ? "auto" : "hidden";
+    textarea.style.overflowY = "hidden";
+    const required = textarea.scrollHeight + borders;
+    textarea.style.height = `${Math.max(minimum, Math.min(required, maximum))}px`;
+    textarea.style.overflowY = required > maximum ? "auto" : "hidden";
+    if (required > maximum) {
+      const caretAtEnd = textarea.selectionStart === textarea.value.length;
+      textarea.scrollTop = caretAtEnd ? textarea.scrollHeight : previousScroll;
+    }
   }
 
   function openSelectionEditor() {
@@ -1219,6 +1228,8 @@ def review_feedback_script() -> str:
     function showMessages() {
       head.setAttribute("aria-expanded", String(expanded));
       card.classList.toggle("is-collapsed", !expanded);
+      const replyInput = card.querySelector(".review-thread-reply-input");
+      if (expanded && replyInput) resizeEditorInput(replyInput, 3);
     }
     head.addEventListener("click", function () {
       expanded = !expanded;
@@ -1400,6 +1411,9 @@ def review_feedback_script() -> str:
         panel.append(threadCard(thread, "outdated"));
       }
       (document.querySelector("main") || document.body).append(panel);
+    }
+    for (const input of document.querySelectorAll(".review-thread-reply-input")) {
+      resizeEditorInput(input, 3);
     }
     overviewEntries.sort(compareThreadOverviewEntries);
     renderThreadOverview(overviewEntries);
@@ -2183,6 +2197,7 @@ def review_feedback_script() -> str:
     );
     editor.append(textarea, editorActions);
     card.insertBefore(editor, actions);
+    resizeEditorInput(textarea, 3);
   }
 
   function openThreadReply(button) {
@@ -2458,6 +2473,14 @@ def review_feedback_script() -> str:
     connectThreadEvents();
   });
 
+  function resizeOpenReplyInputs() {
+    for (const input of document.querySelectorAll(".review-thread-reply-input")) {
+      resizeEditorInput(input, 3);
+    }
+  }
+  window.addEventListener("resize", resizeOpenReplyInputs);
+  document.addEventListener("agent-workspace-report-text-scale", resizeOpenReplyInputs);
+
   document.addEventListener("input", function (event) {
     if (event.target.classList.contains("review-editor-input")) {
       resizeEditorInput(event.target);
@@ -2466,6 +2489,7 @@ def review_feedback_script() -> str:
     if (!event.target.classList.contains("review-thread-reply-input")) {
       return;
     }
+    resizeEditorInput(event.target, 3);
     const card = event.target.closest(".review-thread-card");
     const draft = card && threadReplyDrafts.get(card.dataset.reviewThreadId);
     if (draft) {

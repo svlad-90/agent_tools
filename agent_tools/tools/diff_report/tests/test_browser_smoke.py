@@ -1066,6 +1066,29 @@ window.fetch = async function (url) {
                     ".review-thread-card.is-current [data-review-action='open-thread-reply']"
                   ).click();
                   const threadReplyInput = document.querySelector(".review-thread-reply-input");
+                  const initialReplyHeight = threadReplyInput.getBoundingClientRect().height;
+                  threadReplyInput.value = Array.from({length: 8}, (_, index) => `Line ${index}`).join("\n");
+                  threadReplyInput.dispatchEvent(new Event("input", {bubbles: true}));
+                  const grownReplyHeight = threadReplyInput.getBoundingClientRect().height;
+                  const replyStyle = getComputedStyle(threadReplyInput);
+                  const replyLineHeight = parseFloat(replyStyle.lineHeight);
+                  const replyPadding = parseFloat(replyStyle.paddingTop) + parseFloat(replyStyle.paddingBottom);
+                  let replyCaretVisible = true;
+                  for (let line = 9; line <= 24; line++) {
+                    threadReplyInput.dispatchEvent(new KeyboardEvent("keydown", {
+                      key: "Enter", shiftKey: true, bubbles: true, cancelable: true,
+                    }));
+                    replyCaretVisible &&= threadReplyInput.selectionStart === threadReplyInput.value.length
+                      && threadReplyInput.scrollHeight - threadReplyInput.scrollTop <= threadReplyInput.clientHeight + 1;
+                  }
+                  const replyScrolledAtCap = replyStyle.overflowY === "auto"
+                    && threadReplyInput.scrollHeight > threadReplyInput.clientHeight
+                    && Math.abs(threadReplyInput.clientHeight - replyPadding - 10 * replyLineHeight) <= 1;
+                  const replyAutoGrew = grownReplyHeight > initialReplyHeight + 4 * replyLineHeight;
+                  threadReplyInput.value = "";
+                  threadReplyInput.dispatchEvent(new Event("input", {bubbles: true}));
+                  const replyShrank = threadReplyInput.getBoundingClientRect().height < grownReplyHeight;
+
                   threadReplyInput.value = "Reply line";
                   threadReplyInput.setSelectionRange(
                     threadReplyInput.value.length, threadReplyInput.value.length
@@ -1221,6 +1244,7 @@ window.fetch = async function (url) {
                     activeThreadStartsExpanded,
                     activeThreadCanCollapse,
                     replyCtrlJPrevented,
+                    replyAutoGrew, replyScrolledAtCap, replyCaretVisible, replyShrank,
                     replyCtrlJInsertedLineBreak,
                     replyShiftEnterPrevented,
                     replyShiftEnterInsertedLineBreak,
@@ -1316,6 +1340,10 @@ window.fetch = async function (url) {
         self.assertTrue(result.get("activeThreadStartsExpanded"), result)
         self.assertTrue(result.get("activeThreadCanCollapse"), result)
         self.assertTrue(result.get("replyCtrlJPrevented"), result)
+        self.assertTrue(result.get("replyAutoGrew"), result)
+        self.assertTrue(result.get("replyScrolledAtCap"), result)
+        self.assertTrue(result.get("replyCaretVisible"), result)
+        self.assertTrue(result.get("replyShrank"), result)
         self.assertTrue(result.get("replyCtrlJInsertedLineBreak"), result)
         self.assertTrue(result.get("replyShiftEnterPrevented"), result)
         self.assertTrue(result.get("replyShiftEnterInsertedLineBreak"), result)
