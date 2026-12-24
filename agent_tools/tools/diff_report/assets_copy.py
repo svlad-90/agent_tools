@@ -6,7 +6,7 @@ def copy_selection_script() -> str:
   const menu = document.querySelector("[data-copy-markdown-menu]");
   const plainAction = document.querySelector("[data-copy-plain-action]");
   const action = document.querySelector("[data-copy-markdown-action]");
-  let activeMarkdown = "";
+  let activeMarkdown = null;
 
   function selectionRange() {
     const selection = window.getSelection ? window.getSelection() : null;
@@ -102,7 +102,7 @@ def copy_selection_script() -> str:
     state.file = file;
   }
 
-  function buildMarkdown(range) {
+  function buildMarkdown(range, quote) {
     const nodes = Array.from(document.querySelectorAll(
       "article.file .file-comment, article.file tr[data-diff-kind], article.file .review-comment, .review-thread-message"
     ));
@@ -113,6 +113,7 @@ def copy_selection_script() -> str:
       return "";
     }
 
+    const includeFile = quote || selectedNodes.some(node => node.dataset.diffKind);
     const parts = [];
     const state = { file: null, inFence: false };
     for (const row of selectedNodes) {
@@ -122,14 +123,15 @@ def copy_selection_script() -> str:
         if (!selected) continue;
         const source = row._reviewMessage?.body;
         const wholeMessage = selected === body.textContent.trim() && typeof source === "string";
-        appendFile(parts, state, row.closest(".review-thread-card")?.dataset.reviewFile || rowFile(row));
+        if (includeFile) appendFile(parts, state, row.closest(".review-thread-card")?.dataset.reviewFile || rowFile(row));
         closeFence(parts, state);
         appendBlank(parts);
-        parts.push(quoteMarkdown(wholeMessage ? source : selected));
+        const message = wholeMessage ? source : selected;
+        parts.push(quote ? quoteMarkdown(message) : message);
         continue;
       }
       const file = rowFile(row);
-      appendFile(parts, state, file);
+      if (includeFile) appendFile(parts, state, file);
       if (row.dataset.diffKind) {
         const code = row.querySelector(".code");
         if (code) {
@@ -140,20 +142,20 @@ def copy_selection_script() -> str:
       }
 
       const comment = row;
+      const body = commentText(comment, range);
       closeFence(parts, state);
       const title = comment.classList.contains("file-comment") ? null : comment.querySelector(".title");
       appendBlank(parts);
       if (title && intersects(range, title) && title.textContent.trim()) {
-        parts.push("> **" + title.textContent.trim() + "**");
-        parts.push(">");
+        parts.push((quote ? "> " : "") + "**" + title.textContent.trim() + "**");
+        if (body) parts.push(quote ? ">" : "");
       }
-      const body = quoteMarkdown(commentText(comment, range));
       if (body) {
-        parts.push(body);
+        parts.push(quote ? quoteMarkdown(body) : body);
       }
     }
     closeFence(parts, state);
-    return parts.join("\\n").replace(/\\n{3,}/g, "\\n\\n").trim();
+    return parts.join("\\n");
   }
 
   function hideMenu() {
@@ -161,7 +163,7 @@ def copy_selection_script() -> str:
       return;
     }
     menu.hidden = true;
-    activeMarkdown = "";
+    activeMarkdown = null;
   }
 
   function fallbackCopy(text) {
@@ -200,7 +202,7 @@ def copy_selection_script() -> str:
       menu.hidden = true;
     }
     document.execCommand("copy");
-    activeMarkdown = "";
+    activeMarkdown = null;
   }
 
   function showMenu(event, markdown) {
@@ -219,13 +221,13 @@ def copy_selection_script() -> str:
 
   document.addEventListener("contextmenu", function (event) {
     const range = selectionRange();
-    const markdown = range ? buildMarkdown(range) : "";
+    const markdown = range ? buildMarkdown(range, false) : "";
     if (!markdown) {
       hideMenu();
       return;
     }
     event.preventDefault();
-    showMenu(event, markdown);
+    showMenu(event, {text: markdown, quote: buildMarkdown(range, true)});
   });
 
   menu?.addEventListener("mousedown", function (event) {
@@ -257,13 +259,15 @@ def copy_selection_script() -> str:
       copyPlainSelection();
     });
   }
-  if (action) {
-    action.addEventListener("click", function () {
-      const markdown = activeMarkdown;
-      hideMenu();
-      copyMarkdown(markdown);
-    });
+  function copyActiveMarkdown(key) {
+    const markdown = activeMarkdown?.[key];
+    hideMenu();
+    if (markdown) copyMarkdown(markdown);
   }
+  action?.addEventListener("click", () => copyActiveMarkdown("text"));
+  document.querySelector("[data-copy-markdown-quote-action]")?.addEventListener(
+    "click", () => copyActiveMarkdown("quote")
+  );
 }());
 </script>
 """

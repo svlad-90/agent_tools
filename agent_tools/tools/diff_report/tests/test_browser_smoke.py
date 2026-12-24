@@ -305,12 +305,12 @@ window.fetch = async function (url, options) {
                   Object.defineProperty(navigator, "clipboard", {value: {
                     writeText: async text => clipboardWrites.push(text),
                   }});
-                  function copyRange(range) {
+                  function copyRange(range, selector) {
                     const selection = window.getSelection();
                     selection.removeAllRanges();
                     selection.addRange(range);
                     markdown.dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}));
-                    const action = document.querySelector("[data-copy-markdown-action]");
+                    const action = document.querySelector(selector);
                     if (!action.dispatchEvent(new MouseEvent("mousedown", {bubbles: true, cancelable: true}))) {
                       action.click();
                     }
@@ -318,10 +318,20 @@ window.fetch = async function (url, options) {
                   }
                   const whole = document.createRange();
                   whole.selectNodeContents(markdown);
-                  copyRange(whole);
+                  copyRange(whole, "[data-copy-markdown-quote-action]");
+                  copyRange(whole, "[data-copy-markdown-action]");
                   const partial = document.createRange();
                   partial.selectNodeContents(cell);
-                  copyRange(partial);
+                  copyRange(partial, "[data-copy-markdown-quote-action]");
+                  copyRange(partial, "[data-copy-markdown-action]");
+                  const comment = document.createElement("div");
+                  comment.className = "review-comment";
+                  comment.innerHTML = '<div class="title">Note</div><div class="body">Details</div>';
+                  document.querySelector("article.file").appendChild(comment);
+                  const titleOnly = document.createRange();
+                  titleOnly.selectNodeContents(comment.querySelector(".title"));
+                  copyRange(titleOnly, "[data-copy-markdown-quote-action]");
+                  copyRange(titleOnly, "[data-copy-markdown-action]");
                   return {
                     clipboardWrites,
                     aborted: window.__handshakeAborted,
@@ -354,7 +364,12 @@ window.fetch = async function (url, options) {
             [
                 "### `app.py`\n\n> Finished while `hidden`.\n>\n> |Field|Mask|\n> |---|---|\n"
                 "> |Guest ID|`0x0f`|\n>\n> Next paragraph.",
+                "Finished while `hidden`.\n\n|Field|Mask|\n|---|---|\n"
+                "|Guest ID|`0x0f`|\n\nNext paragraph.",
                 "### `app.py`\n\n> Guest ID",
+                "Guest ID",
+                "### `app.py`\n\n> **Note**",
+                "**Note**",
             ],
             result["clipboardWrites"],
         )
