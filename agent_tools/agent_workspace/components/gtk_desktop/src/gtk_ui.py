@@ -6,8 +6,10 @@ from pathlib import Path
 import argparse
 import os
 import re
+import secrets
 import signal
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -5791,6 +5793,12 @@ class WorkspaceGtkGui:
         self._profile_widget(f"vte-{kind}-{session_id}", terminal)
         terminal.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK)
         terminal.connect("button-press-event", self._on_terminal_button_press)
+        if kind == "shell":
+            # A local application can opt in to explicit Copy requests while it
+            # owns the screen. No payload or keystrokes travel through the PTY.
+            token = secrets.token_hex(16)
+            terminal._workspace_copy_token = token
+            env = dict(env, AGENT_WORKSPACE_COPY=f"{os.getpid()}:{token}")
         terminal.connect("popup-menu", self._on_terminal_popup_menu)
         terminal.connect("key-press-event", self._on_terminal_key_press)
         terminal.connect("child-exited", self._on_terminal_child_exited)
@@ -6706,6 +6714,21 @@ class WorkspaceGtkGui:
         )
         return True
 
+    def _copy_shell_selection(self, terminal: Vte.Terminal) -> None:
+        """Prefer VTE selections, then an active local scrollback owner."""
+        token = getattr(terminal, "_workspace_copy_token", "")
+        if token and not terminal.get_has_selection():
+            try:
+                # Linux abstract sockets disappear when the client closes.
+                # Never block the GTK loop or inject input into a shell.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+                    sender.setblocking(False)
+                    sender.sendto(b"copy", "\0workspace-copy-" + token)
+                return
+            except OSError:
+                pass
+        _copy_terminal_selection(terminal)
+
     def _on_terminal_key_press(self, terminal: Vte.Terminal, event: Gdk.EventKey) -> bool:
         if event.keyval == Gdk.KEY_F1:
             self.open_agent_status_manual()
@@ -6720,7 +6743,7 @@ class WorkspaceGtkGui:
             getattr(event, "hardware_keycode", None),
         )
         if shortcut == "copy":
-            _copy_terminal_selection(terminal)
+            self._copy_shell_selection(terminal)
             return True
         if shortcut == "paste":
             terminal.paste_clipboard()
@@ -6900,7 +6923,7 @@ class WorkspaceGtkGui:
         if session is None or session.exited:
             return False
         if action == "copy":
-            _copy_terminal_selection(terminal)
+            self._copy_shell_selection(terminal)
         elif action == "paste":
             terminal.paste_clipboard()
         elif action == "select_all":

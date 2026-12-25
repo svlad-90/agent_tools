@@ -3581,6 +3581,30 @@ def test_gtk_terminal_context_menu_reference_released_on_deactivate() -> None:
     assert gui.active_terminal_context_menus == []
 
 
+def test_shell_copy_never_sends_keys_and_prefers_vte_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    gui = WorkspaceGtkGui.__new__(WorkspaceGtkGui)
+    terminal = mock.Mock()
+    terminal._workspace_copy_token = "a" * 32
+    terminal.get_has_selection.return_value = True
+    native = mock.Mock()
+    monkeypatch.setattr(gtk_ui_module, "_copy_terminal_selection", native)
+    with mock.patch.object(gtk_ui_module.socket, "socket") as factory:
+        gui._copy_shell_selection(terminal)
+        native.assert_called_once_with(terminal)
+        factory.assert_not_called()
+        terminal.get_has_selection.return_value = False
+        sender = factory.return_value.__enter__.return_value
+        gui._copy_shell_selection(terminal)
+        sender.setblocking.assert_called_once_with(False)
+        sender.sendto.assert_called_once_with(b"copy", "\0workspace-copy-" + "a" * 32)
+        native.assert_called_once_with(terminal)
+        sender.sendto.side_effect = ConnectionRefusedError()
+        gui._copy_shell_selection(terminal)
+        assert native.call_count == 2
+    terminal.feed_child.assert_not_called()
+    terminal.get_window_title.assert_not_called()
+
+
 def test_gtk_terminal_context_menu_copy_runs_after_popup_closes(monkeypatch: pytest.MonkeyPatch) -> None:
     task = Path("/tmp/task")
     terminal = object()
