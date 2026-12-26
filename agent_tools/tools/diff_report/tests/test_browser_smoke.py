@@ -341,6 +341,37 @@ window.fetch = async function (url, options) {
                     copyRange(note, "[data-copy-markdown-action]");
                     copyRange(note, "[data-copy-markdown-quote-action]");
                   }
+                  const fragment = document.createRange();
+                  fragment.setStart(markdown.querySelector("p").firstChild, 9);
+                  fragment.setEnd(markdown.querySelector("code").firstChild, 3);
+                  copyRange(fragment, "[data-copy-markdown-action]");
+                  copyRange(fragment, "[data-copy-markdown-quote-action]");
+                  fragment.setStart(table.querySelector("th:last-child").firstChild, 1);
+                  fragment.setEnd(cell.firstChild, 3);
+                  copyRange(fragment, "[data-copy-markdown-action]");
+                  copyRange(fragment, "[data-copy-markdown-quote-action]");
+                  fragment.setStart(cell.firstChild, 0);
+                  fragment.setEnd(markdown.querySelector("p:last-child").firstChild, 4);
+                  copyRange(fragment, "[data-copy-markdown-action]");
+                  markdown.insertAdjacentHTML("beforeend", "<ol><li>one</li><li><strong>two words here</strong></li></ol>");
+                  const bold = markdown.querySelector("li strong").firstChild;
+                  fragment.setStart(bold, 0);
+                  fragment.setEnd(bold, 10);
+                  copyRange(fragment, "[data-copy-markdown-action]");
+                  copyRange(fragment, "[data-copy-markdown-quote-action]");
+                  markdown.insertAdjacentHTML("beforeend", "<ul><li>parent<ul><li><code>x foo y</code></li></ul></li></ul>");
+                  const nested = markdown.querySelector("ul li");
+                  fragment.setStart(nested.firstChild, 0);
+                  fragment.setEnd(nested.querySelector("code").firstChild, 6);
+                  copyRange(fragment, "[data-copy-markdown-action]");
+                  fragment.setStart(nested.querySelector("code").firstChild, 1);
+                  copyRange(fragment, "[data-copy-markdown-action]");
+                  markdown.insertAdjacentHTML("beforeend", "<p>a<code>   </code>b end</p>");
+                  const spaced = markdown.lastElementChild;
+                  fragment.setStart(spaced.firstChild, 0);
+                  fragment.setEnd(spaced.lastChild, 1);
+                  copyRange(fragment, "[data-copy-markdown-action]");
+                  copyRange(fragment, "[data-copy-markdown-quote-action]");
                   const comment = document.createElement("div");
                   comment.className = "review-comment";
                   comment.innerHTML = '<div class="title">Note</div><div class="body">Details</div>';
@@ -389,8 +420,19 @@ window.fetch = async function (url, options) {
                 "### `app.py`\n\n> **File** note",
                 "See `value` and **details**.",
                 "### `app.py`\n\n> See `value` and **details**.",
-                "value",
-                "### `app.py`\n\n> value",
+                "`value`",
+                "### `app.py`\n\n> `value`",
+                "while `hid`",
+                "### `app.py`\n\n> while `hid`",
+                "ask\nGue",
+                "### `app.py`\n\n> ask\n> Gue",
+                "|Guest ID|`0x0f`|\n\nNext",
+                "2. **two words**",
+                "### `app.py`\n\n> 2. **two words**",
+                "- parent\n  - `x foo `",
+                "- `  foo  `",
+                "a`   `b",
+                "### `app.py`\n\n> a`   `b",
                 "### `app.py`\n\n> **Note**",
                 "**Note**",
             ],
